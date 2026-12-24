@@ -5365,7 +5365,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             | "first" | "last" | "take" | "drop" | "distinct" | "OrderBy" | "orderBy" | "sortedBy" | "OrderByDescending" | "orderByDescending"
             | "sortedDescending" | "takeLast" | "lastIndexOf" | "removeAt" | "filterNot" | "takeWhile" | "dropWhile"
             | "split" | "Split" | "splitlines" | "toSet" | "toList" | "reversed" | "concat" | "slice"
-            | "Where" | "Select" | "Sum" | "First" | "Last" | "Count" | "Any" | "All"
+            | "Where" | "Select" | "Sum" | "First" | "Last" | "Count" | "Any" | "All" | "Aggregate" | "aggregate" | "Fold" | "fold"
             | "asFlow" | "onEach" | "onStart" | "onCompletion" | "distinctUntilChanged" | "single" | "singleOrNull"
             | "firstOrNull" | "lastOrNull" | "flatMapConcat" | "flatMapMerge" | "zip" | "chunked" | "scan" | "runningFold"
             | "collectIndexed" | "collect" | "emptyFlow" | "reduce" | "catch" | "flowOn" | "conflate"
@@ -8601,6 +8601,30 @@ fn emit_builtin_method(
                 "contains" => {
                     if av.len() != 1 { return Ok(None); }
                     return Ok(Some(b.builtin(B::Contains, &[recv, av[0]], Ty::Bool)));
+                }
+                "Aggregate" | "aggregate" | "Fold" | "fold" if av.len() == 2 => {
+                    // xs.Aggregate(seed, (acc, x) => ...): fold with a 2-arg lambda.
+                    let seed = av[0];
+                    let f = av[1];
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    b.define("__ag_acc", seed);
+                    b.define("__ag_i", zero);
+                    b.while_loop(
+                        |bb| { let i = bb.load("__ag_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__ag_i").map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[recv, i]);
+                            let acc = bb.load("__ag_acc").map_err(|e| alloc::format!("{}", e))?;
+                            let r = bb.call_ind2(f, acc, x);
+                            bb.define("__ag_acc", r);
+                            let i2 = bb.bin(BinOp::Add, i, one);
+                            bb.define("__ag_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load("__ag_acc").map_err(|e| alloc::format!("{}", e))?));
                 }
                 "map" | "filter" | "forEach" | "Select" | "Where" | "mapToInt" | "mapToLong" | "mapToDouble"
                     | "where" | "every" | "any" | "some" => {
@@ -17438,9 +17462,23 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if (target == "Map.entry" || target == "java.util.Map.entry") && av.len() == 2 {
                 return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &av));
             }
-            // Java `String.join(sep, a, b, ...)` / C# `String.Join(sep, ...)`.
-            if (target == "String.join" || target == "String.Join") && av.len() >= 2 {
+            // Java `String.join(sep, a, b, ...)` / C# `String.Join(sep, ...)` (also the C#-style
+            // lowercase `string.Join(sep, list)` spelling).
+            if (target == "String.join" || target == "String.Join" || target == "string.Join" || target == "string.join") && av.len() >= 2 {
                 let sep = av[0];
+                // C# `string.Join(sep, IEnumerable)`: a single list argument joins its elements.
+                if av.len() == 2 && matches!(&args[1], Expr::Var(_) | Expr::List(_) | Expr::Call(..) | Expr::Method(..)) {
+                    // heuristic: if the argument is a list-valued expression, B::Join over it; else
+                    // treat it as a single scalar item list.
+                    let arg1 = av[1];
+                    let kind = recv_kind_of(em, &args[1]);
+                    let is_list = matches!(kind, RecvKind::List) || matches!(&args[1], Expr::List(_))
+                        || matches!(&args[1], Expr::Call(n, _) if matches!(n.as_str(), "OrderBy" | "Where" | "Select" | "toList" | "split" | "ToList") || n.starts_with("__new_"))
+                        || matches!(&args[1], Expr::Method(_, m, _) if matches!(m.as_str(), "OrderBy" | "Where" | "Select" | "toList" | "ToList" | "split"));
+                    if is_list {
+                        return Ok(b.builtin(easy_lang_ir::B::Join, &[sep, arg1], Ty::Str));
+                    }
+                }
                 let mut items = alloc::vec![av[1]];
                 for v in av.iter().skip(2) { items.push(*v); }
                 let lst = b.coll_op(easy_lang_ir::CollOp::NewList, &items);
