@@ -6764,6 +6764,7 @@ fn jamo_net_class_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
                 "ServerSocket" => String::from("ServerSocket"), "Socket" => String::from("Socket"),
                 "OutputStream" => String::from("OutputStream"), "InputStream" => String::from("InputStream"),
                 "String" => String::from("JString"), "InetSocketAddress" => String::from("InetSocketAddress"),
+                "InetAddress" => String::from("InetAddress"),
                 "HttpURLConnection" => String::from("HttpURLConnection"),
                 "HttpsURLConnection" => String::from("HttpsURLConnection"),
                 "URLConnection" => String::from("URLConnection"),
@@ -6776,7 +6777,22 @@ fn jamo_net_class_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
             (_, "openConnection") if jamo_net_class_of(em, r) == Some("URL") => String::from("URLConnection"),
             (Expr::Var(c), _) if c == "Locale" && matches!(m.as_str(), "getDefault" | "forLanguageTag" | "getAvailableLocales") => String::from("Locale"),
             (Expr::Var(c), _) if c == "Currency" && m.as_str() == "getInstance" => String::from("Currency"),
-            _ => return None,
+            // Chained java.net result types: `s.getOutputStream()` -> OutputStream,
+            // `s.getInputStream()` -> InputStream, `socket/serverSocket.getInetAddress()` ->
+            // InetAddress, `inetSocketAddress.getAddress()` -> InetAddress, etc.
+            _ => {
+                let rc = jamo_net_class_of(em, r)?;
+                match (rc, m.as_str()) {
+                    ("Socket", "getOutputStream") => String::from("OutputStream"),
+                    ("Socket" | "ServerSocket", "getInputStream") => String::from("InputStream"),
+                    ("Socket" | "ServerSocket" | "InetSocketAddress", "getInetAddress" | "getAddress") => String::from("InetAddress"),
+                    ("URL", "openStream") => String::from("InputStream"),
+                    ("URLConnection" | "HttpURLConnection" | "HttpsURLConnection", "getInputStream") => String::from("InputStream"),
+                    ("URLConnection" | "HttpURLConnection" | "HttpsURLConnection", "getOutputStream") => String::from("OutputStream"),
+                    ("URLConnection" | "HttpURLConnection" | "HttpsURLConnection", "getURL") => String::from("URL"),
+                    _ => return None,
+                }
+            }
         },
         Expr::Call(n, _) => {
             let raw = n.strip_prefix("__new_").unwrap_or(n);
@@ -6801,6 +6817,7 @@ fn jamo_net_class_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
         "ServerSocket" => "ServerSocket", "Socket" => "Socket",
         "OutputStream" => "OutputStream", "InputStream" => "InputStream",
         "JString" => "JString", "InetSocketAddress" => "InetSocketAddress",
+        "InetAddress" => "InetAddress",
         "HttpURLConnection" => "HttpURLConnection",
         "HttpsURLConnection" => "HttpsURLConnection",
         "URLConnection" => "URLConnection",
@@ -6985,12 +7002,22 @@ fn jamo_net_method(
             "shutdownOutput" if av.is_empty() => { obj(b, "java/net/Socket", "shutdownOutput", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
             "getPort" if av.is_empty() => return Ok(Some(obj(b, "java/net/Socket", "getPort", "()I", &[recv], Ty::I64))),
             "getSoTimeout" if av.is_empty() => return Ok(Some(obj(b, "java/net/Socket", "getSoTimeout", "()I", &[recv], Ty::I64))),
+            "getInetAddress" if av.is_empty() => return Ok(Some(obj(b, "java/net/Socket", "getInetAddress", "()Ljava/net/InetAddress;", &[recv], Ty::I64))),
+            _ => {}
+        },
+        "InetAddress" => match name {
+            "getHostAddress" | "getHostName" | "getCanonicalHostName" | "toString" if av.is_empty() =>
+                return Ok(Some(obj(b, "java/net/InetAddress", name, "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "isLoopbackAddress" | "isAnyLocalAddress" if av.is_empty() =>
+                return Ok(Some(obj(b, "java/net/InetAddress", name, "()Z", &[recv], Ty::Bool))),
             _ => {}
         },
         "OutputStream" => match name {
             "write" if av.len() == 1 => {
                 let a = av[0];
-                obj(b, "java/io/OutputStream", "write", "([B)V", &[recv, a], Ty::Unit);
+                // `write(int)` writes one byte; `write(byte[])` writes the whole array.
+                let desc = if matches!(b.ty_of(a), Ty::Str) { "([B)V" } else { "(I)V" };
+                obj(b, "java/io/OutputStream", "write", desc, &[recv, a], Ty::Unit);
                 return Ok(Some(b.const_i64(0)));
             }
             "flush" if av.is_empty() => { obj(b, "java/io/OutputStream", "flush", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
@@ -6998,6 +7025,7 @@ fn jamo_net_method(
             _ => {}
         },
         "InputStream" => match name {
+            "read" if av.is_empty() => return Ok(Some(obj(b, "java/io/InputStream", "read", "()I", &[recv], Ty::I64))),
             "read" if av.len() == 1 => {
                 let a = av[0];
                 return Ok(Some(obj(b, "java/io/InputStream", "read", "([B)I", &[recv, a], Ty::I64)));
@@ -7041,7 +7069,10 @@ fn jamo_net_method(
         },
         "InetSocketAddress" => match name {
             "getPort" if av.is_empty() => return Ok(Some(obj(b, "java/net/InetSocketAddress", "getPort", "()I", &[recv], Ty::I64))),
-            "getHostString" if av.is_empty() => return Ok(Some(obj(b, "java/net/InetSocketAddress", "getHostString", "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "getHostString" | "getHostName" if av.is_empty() => return Ok(Some(obj(b, "java/net/InetSocketAddress", name, "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "getAddress" if av.is_empty() => return Ok(Some(obj(b, "java/net/InetSocketAddress", "getAddress", "()Ljava/net/InetAddress;", &[recv], Ty::Str))),
+            "isUnresolved" if av.is_empty() => return Ok(Some(obj(b, "java/net/InetSocketAddress", "isUnresolved", "()Z", &[recv], Ty::Bool))),
+            "toString" if av.is_empty() => return Ok(Some(obj(b, "java/net/InetSocketAddress", "toString", "()Ljava/lang/String;", &[recv], Ty::Str))),
             _ => {}
         },
         "SqlTimestamp" => match name {
@@ -7645,6 +7676,7 @@ fn jamo_jdbc_method(
             "close" if av.is_empty() => { iface(b, "java/sql/Statement", "close", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
             "isClosed" if av.is_empty() => return Ok(Some(iface(b, "java/sql/Statement", "isClosed", "()Z", &[recv], Ty::Bool))),
             "getUpdateCount" if av.is_empty() => return Ok(Some(iface(b, "java/sql/Statement", "getUpdateCount", "()I", &[recv], Ty::I64))),
+            "getResultSet" if av.is_empty() => return Ok(Some(iface(b, "java/sql/Statement", "getResultSet", "()Ljava/sql/ResultSet;", &[recv], Ty::I64))),
             "setInt" if av.len() == 2 => { iface(b, "java/sql/PreparedStatement", "setInt", "(II)V", &[recv, av[0], av[1]], Ty::Unit); return Ok(Some(b.const_i64(0))); }
             "setLong" if av.len() == 2 => { iface(b, "java/sql/PreparedStatement", "setLong", "(IJ)V", &[recv, av[0], av[1]], Ty::Unit); return Ok(Some(b.const_i64(0))); }
             "setDouble" | "setFloat" if av.len() == 2 => {
