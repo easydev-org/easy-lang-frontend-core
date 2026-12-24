@@ -64,7 +64,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
         // atoms: lowercase-start ident (Erlang atoms), or quoted 'atom'
         if c.is_lowercase() || c == '_' {
             let mut s = String::new();
-            while i < b.len() && (b[i].is_alphanumeric() || b[i] == '_' || b[i] == ':' || b[i] == '@') { s.push(b[i]); i += 1; }
+            while i < b.len() && (b[i].is_alphanumeric() || b[i] == '_' || b[i] == '@' || (b[i] == ':' && i + 1 < b.len() && (b[i + 1].is_lowercase() || b[i + 1] == '_'))) { s.push(b[i]); i += 1; }
             out.push(Tok::Atom(s));
             continue;
         }
@@ -296,7 +296,86 @@ impl P {
         if self.at_kw_or_atom("case") { return self.parse_case_expr(); }
         if self.at_kw_or_atom("receive") { return self.parse_receive_expr(); }
         if self.at_kw_or_atom("begin") { return self.parse_begin_expr(); }
+        if self.at_kw_or_atom("try") { return self.parse_try_expr(); }
         self.expr()
+    }
+
+    /// `try Body catch Class:Reason -> Handler; Class2:Reason2 -> ... end`
+    /// Desugar to a zero-arg thunk: the body is wrapped in `Stmt::Try` with a single catch arm
+    /// whose handler binds the caught value (`Class:Reason`) and runs the first matching pattern
+    /// (our demo subset matches `throw`/`error`/`exit`/`_` and a bound `Reason`/`E` variable).
+    fn parse_try_expr(&mut self) -> Result<Expr, String> {
+        self.i += 1; // try
+        let body = self.parse_clause_body()?;
+        if !self.at_atom("catch") { return Err("erl: expected catch in try".into()); }
+        self.i += 1;
+        // Collect arms: `Class:Pattern -> Body ; ...` (the `Class:` prefix is optional in our
+        // subset; `throw:E -> B` and `E -> B` both bind the thrown value to `E`).
+        let mut arms: Vec<(LambdaPat, Vec<Stmt>)> = Vec::new();
+        loop {
+            if self.at_atom("end") { self.i += 1; break; }
+            // Skip a leading `Class :` (throw: / error: / exit:) if the next token is `:`.
+            if matches!(self.peek(), Some(Tok::Atom(_)) | Some(Tok::Id(_))) && matches!(self.peek_n(1), Some(Tok::Op(o)) if o == ":") {
+                self.i += 2;
+            }
+            let (pat, _) = if self.at_op("{") { self.parse_arg_pat()? }
+                else if matches!(self.peek(), Some(Tok::Id(_))) {
+                    let v = match self.bump() { Some(Tok::Id(v)) => v, _ => String::new() };
+                    (LambdaPat::Bind(v), Vec::new())
+                } else if matches!(self.peek(), Some(Tok::Atom(a)) if a != "_" && a.chars().next().map(|c| c.is_uppercase()).unwrap_or(false)) {
+                    // Erlang variables are uppercase atoms in our tokenizer; a catch pattern
+                    // `throw:E` binds the exception value to `E`.
+                    let v = match self.bump() { Some(Tok::Atom(v)) => v, _ => String::new() };
+                    (LambdaPat::Bind(v), Vec::new())
+                } else if matches!(self.peek(), Some(Tok::Atom(a)) if a == "_") {
+                    self.i += 1; (LambdaPat::Wild, Vec::new())
+                } else {
+                    let lit = self.expr()?;
+                    (LambdaPat::Lit(lit), Vec::new())
+                };
+            if !self.at_op("->") { return Err("erl: expected -> in try catch".into()); }
+            self.i += 1;
+            let hbody = self.parse_clause_body()?;
+            arms.push((pat, hbody));
+            if self.at_op(";") { self.i += 1; continue; }
+            if self.at_atom("end") { self.i += 1; }
+            break;
+        }
+        // Lower to a thunk lambda: Stmt::Try body with a handler that dispatches over the arms
+        // via a case-like match on the caught value.
+        let mut cvar: Option<String> = None;
+        let handler: Vec<Stmt> = if arms.len() == 1 {
+            let (pat, hbody) = arms.into_iter().next().unwrap();
+            match pat {
+                LambdaPat::Bind(v) => { cvar = Some(v); }
+                _ => { cvar = Some(String::from("__exc")); }
+            }
+            hbody
+        } else {
+            cvar = Some(String::from("__exc"));
+            // Multiple arms: dispatch through a multi-clause lambda applied to the caught value.
+            let cases: Vec<(LambdaPat, Vec<Stmt>)> = arms;
+            let disp = Expr::Call(String::from("__apply"), alloc::vec![
+                Expr::LambdaCases(cases), Expr::Var(String::from("__exc")),
+            ]);
+            alloc::vec![Stmt::Return(disp)]
+        };
+        fn to_throw_stmts(body: Vec<Stmt>) -> Vec<Stmt> {
+            body.into_iter().map(|st| match st {
+                Stmt::Return(Expr::Call(n, mut a)) if n == "__erl_throw" && a.len() == 1 => Stmt::Throw(a.remove(0)),
+                Stmt::ExprStmt(Expr::Call(n, mut a)) if n == "__erl_throw" && a.len() == 1 => Stmt::Throw(a.remove(0)),
+                Stmt::If(c, t, e) => Stmt::If(c, to_throw_stmts(t), to_throw_stmts(e)),
+                Stmt::While(c, b) => Stmt::While(c, to_throw_stmts(b)),
+                Stmt::Block(b) => Stmt::Block(to_throw_stmts(b)),
+                Stmt::Try(t, cv, ct, h, fin) => Stmt::Try(to_throw_stmts(t), cv, ct, to_throw_stmts(h), to_throw_stmts(fin)),
+                other => other,
+            }).collect()
+        }
+        let body = to_throw_stmts(body);
+        let handler = to_throw_stmts(handler);
+        let cvar = Some(cvar.unwrap_or_else(|| String::from("__exc")));
+        let lam = Expr::Lambda(Vec::new(), alloc::vec![Stmt::Try(body, cvar, None, handler, Vec::new())]);
+        Ok(Expr::Call(String::from("__apply"), alloc::vec![lam]))
     }
 
     /// `begin E1, E2, ... end` — sequence of expressions; value is the last.
@@ -663,6 +742,7 @@ impl P {
             }
             let e = if self.at_kw_or_atom("case") { self.parse_case_expr()? }
                     else if self.at_kw_or_atom("receive") { self.parse_receive_expr()? }
+                    else if self.at_kw_or_atom("try") { self.parse_try_expr()? }
                     else { self.expr()? };
             if self.at_op(",") {
                 out.push(Stmt::ExprStmt(e));
@@ -873,6 +953,7 @@ impl P {
                 Ok(Expr::Call(String::from("__proc_self"), Vec::new()))
             }
             Some(Tok::Atom(a)) if a == "begin" => self.parse_begin(),
+            Some(Tok::Atom(a)) if a == "try" => { self.i -= 1; self.parse_try_expr() }
             Some(Tok::Atom(a)) if a == "case" => { self.i -= 1; self.parse_case_expr() }
             Some(Tok::Atom(a)) if a == "fun" => {
                 // `fun(X) -> Body end` — anonymous function.
@@ -900,6 +981,12 @@ impl P {
             }
             Some(Tok::Atom(a)) => {
                 // a parenthesised application: `f(...)`, or `io:format(...)`, or `io:puts(...)`
+                if a == "throw" && self.at_op("(") {
+                    self.i += 1;
+                    let v = self.expr()?;
+                    self.expect_op(")")?;
+                    return Ok(Expr::Call(String::from("__erl_throw"), alloc::vec![v]));
+                }
                 if self.at_op("(") {
                     self.i += 1;
                     let mut args = Vec::new();

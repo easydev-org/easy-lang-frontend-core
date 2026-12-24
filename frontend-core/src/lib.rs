@@ -10033,7 +10033,10 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             // expression is a string (e.g. `throw "X"`), the payload is not meaningful to the
             // handler — only the TAG is — so carry 0 to keep register types consistent across
             // backends (a string payload would make `__exc`'s declared i64 type wrong).
-            let v = if matches!(b.ty_of(v0), easy_lang_ir::Ty::Str) { b.const_i64(0) } else { v0 };
+            // Erlang `throw(Value)` carries the thrown value itself (atoms are strings), so the
+            // payload is preserved there; text-style throws (Java/C#/Dart) only need the tag.
+            let text_style = em.host_jvm || em.host_clr || em.kotlin || em.dart;
+            let v = if text_style && matches!(b.ty_of(v0), easy_lang_ir::Ty::Str) { b.const_i64(0) } else { v0 };
             // The tag names the thrown exception's type: a string value, a `new Type()` /
             // `Type(...)` construction, or a bare class name; else a generic "Exception".
             let tag_name: String = match e {
@@ -14985,6 +14988,30 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if (name == "tuple_size" || name == "erlang:tuple_size") && args.len() == 1 {
                 let t = emit_expr(em, b, &args[0])?;
                 return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[t]));
+            }
+            // `byte_size(B)` on a bit string `[value, bit_width]` (our binary representation):
+            // number of whole bytes = (bit_width + 7) / 8.
+            if (name == "byte_size" || name == "erlang:byte_size") && args.len() == 1 {
+                let bv = emit_expr(em, b, &args[0])?;
+                let one = b.const_i64(1);
+                let bits = b.coll_op(easy_lang_ir::CollOp::ListGet, &[bv, one]);
+                let seven = b.const_i64(7);
+                let eight = b.const_i64(8);
+                let r = b.bin(BinOp::Add, bits, seven);
+                let bytes = b.bin(BinOp::Div, r, eight);
+                return Ok(bytes);
+            }
+            // `bit_size(B)` on a bit string returns its exact bit width.
+            if (name == "bit_size" || name == "erlang:bit_size") && args.len() == 1 {
+                let bv = emit_expr(em, b, &args[0])?;
+                let one = b.const_i64(1);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[bv, one]));
+            }
+            // `string:join(List, Sep)` — join a list of strings with a separator.
+            if (name == "string:join" || name == "erlang:string:join") && args.len() == 2 {
+                let xs = emit_expr(em, b, &args[0])?;
+                let sep = emit_expr(em, b, &args[1])?;
+                return Ok(b.builtin(easy_lang_ir::B::Join, &[sep, xs], Ty::Str));
             }
             // `is_process_alive(Pid)` — real liveness query on the cooperative process scheduler.
             if (name == "is_process_alive" || name == "erlang:is_process_alive") && args.len() == 1 {
