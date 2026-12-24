@@ -5298,7 +5298,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
     match e {
         Expr::Str(_) => RecvKind::Str,
         Expr::List(_) => RecvKind::List,
-        Expr::Dict(_) => RecvKind::Dict,
+        Expr::Dict(_) | Expr::Record(_) => RecvKind::Dict,
         Expr::Var(n) => {
             if let Some(k) = em.var_kinds.borrow().get(n) { return *k; }
             if let Some(cls) = em.var_types.borrow().get(n) {
@@ -5348,6 +5348,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             "mapOf" | "mutableMapOf" | "hashMapOf" | "linkedMapOf" | "__new_Map" => RecvKind::Dict,
             "__mirror_members" | "__mirror_instance_members" | "keys" | "Keys" => RecvKind::Dict,
             "__mirror_class_symbol" | "__mirror_get_name" | "Symbol" | "__symbol_lit" => RecvKind::Str,
+            "Object.keys" | "Object.values" | "Object.entries" | "Array.from" => RecvKind::List,
             _ => RecvKind::Unknown,
         },
         Expr::Field(_, f) => match f.as_str() {
@@ -5358,18 +5359,24 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
         },
         Expr::Method(r, m, _) if matches!(m.as_str(), "reverse" | "append" | "insert" | "delete" | "setLength") => recv_kind_of(em, r),
         Expr::Method(_, m, _) if matches!(m.as_str(), "onReceive" | "onAwait") => RecvKind::Unknown,
+        // `concat`/`slice`/`reverse` exist on both strings and lists: follow the receiver kind.
+        Expr::Method(r, m, _) if matches!(m.as_str(), "concat" | "slice") => match recv_kind_of(em, r) {
+            RecvKind::List => RecvKind::List,
+            RecvKind::Str => RecvKind::Str,
+            _ => if m == "concat" { RecvKind::Str } else { RecvKind::List },
+        },
         Expr::Method(_, m, args) if m == "collect" && is_joining_collector(args.first()) => RecvKind::Str,
         Expr::Method(r, m, _) if matches!(m.as_str(), "count" | "sum" | "reduce" | "anyMatch" | "allMatch" | "noneMatch") && jamo_stream_class_of(em, r).is_some() => RecvKind::Unknown,
         Expr::Method(_, m, _) => match m.as_str() {
             "toString" | "toUpperCase" | "toLowerCase" | "trim" | "substring" | "replace"
-            | "charAt" | "upper" | "lower" | "strip" | "concat" | "uppercase" | "lowercase" | "replaceAll" => RecvKind::Str,
+            | "charAt" | "upper" | "lower" | "strip" | "uppercase" | "lowercase" | "replaceAll" => RecvKind::Str,
             "keys" | "Keys" | "instanceMembers" => RecvKind::Dict,
             "keySet" | "values" | "entrySet" | "toArray" | "asList" | "subList" => RecvKind::List,
             "stream" | "filter" | "map" | "mapToInt" | "mapToLong" | "mapToDouble" | "sorted"
             | "reversed" | "toList" | "toSet" | "where" | "every" | "any" | "count" | "fold" | "joinToString"
             | "first" | "last" | "take" | "drop" | "distinct" | "OrderBy" | "orderBy" | "sortedBy" | "OrderByDescending" | "orderByDescending"
             | "sortedDescending" | "takeLast" | "lastIndexOf" | "removeAt" | "filterNot" | "takeWhile" | "dropWhile"
-            | "split" | "Split" | "splitlines" | "toSet" | "toList" | "reversed" | "concat" | "slice"
+            | "split" | "Split" | "splitlines" | "toSet" | "toList" | "reversed"
             | "Where" | "Select" | "Sum" | "First" | "Last" | "Count" | "Any" | "All" | "Aggregate" | "aggregate" | "Fold" | "fold"
             | "asFlow" | "onEach" | "onStart" | "onCompletion" | "distinctUntilChanged" | "single" | "singleOrNull"
             | "firstOrNull" | "lastOrNull" | "flatMapConcat" | "flatMapMerge" | "zip" | "chunked" | "scan" | "runningFold"
@@ -8878,6 +8885,22 @@ fn emit_builtin_method(
                         return Ok(Some(b.bin(BO::Eq, n, total)));
                     }
                     return Ok(None);
+                }
+                "slice" => {
+                    // Array/Object slice: `xs.slice(start)` / `xs.slice(start, end)` (negative
+                    // indices count from the end, per JS semantics).
+                    if av.is_empty() || av.len() > 2 { return Ok(None); }
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let zero = b.const_i64(0);
+                    let mut norm_from = |start: u32| -> u32 {
+                        let neg = b.bin(BO::Lt, start, zero);
+                        let plus = b.bin(BO::Add, n, start);
+                        let cl = b.if_else_value(neg, |_| Ok(plus), |_| Ok(start)).map_err(|e| alloc::format!("{}", e)).unwrap();
+                        cl
+                    };
+                    let from = norm_from(av[0]);
+                    let to = if av.len() == 2 { norm_from(av[1]) } else { n };
+                    return Ok(Some(emit_list_slice(em, b, recv, from, to)?));
                 }
                 "concat" => {
                     if av.len() != 1 { return Ok(None); }
@@ -14946,6 +14969,138 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // only `{"k": int, ...}` flat objects and integer/string values are recognised.
             if name == "JSON.parse" && args.len() == 1 {
                 return emit_json_parse(em, b, &args[0]);
+            }
+            if name == "JSON.stringify" && args.len() == 1 {
+                // Record literals with literal fields are encoded directly (`{"k":v,...}`); other
+                // values go through the runtime JsonEncode builtin.
+                if let Expr::Record(fs) = &args[0] {
+                    let mut pieces: Vec<u32> = Vec::new();
+                    pieces.push(b.const_str("{"));
+                    for (i, (k, v)) in fs.iter().enumerate() {
+                        if i > 0 { pieces.push(b.const_str(",")); }
+                        let kq = alloc::format!("\"{}\":", k);
+                        pieces.push(b.const_str(&kq));
+                        match v {
+                            Expr::Str(s) => { let esc = alloc::format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")); pieces.push(b.const_str(&esc)); }
+                            Expr::Int(n) => { let t = alloc::format!("{}", n); pieces.push(b.const_str(&t)); }
+                            Expr::Bool(v2) => { pieces.push(b.const_str(if *v2 { "true" } else { "false" })); }
+                            _ => { let vv = emit_expr(em, b, v)?; let sv = b.builtin(easy_lang_ir::B::Str, &[vv], Ty::Str); pieces.push(sv); }
+                        }
+                    }
+                    pieces.push(b.const_str("}"));
+                    let mut acc = pieces[0];
+                    for pv in &pieces[1..] { acc = b.bin(BinOp::Add, acc, *pv); }
+                    return Ok(acc);
+                }
+                let v = emit_expr(em, b, &args[0])?;
+                return Ok(b.builtin(easy_lang_ir::B::JsonEncode, &[v], Ty::Str));
+            }
+            if (name == "Math.floor" || name == "Math.ceil" || name == "Math.round" || name == "Math.trunc") && args.len() == 1 {
+                let a = emit_expr(em, b, &args[0])?;
+                // JS Math.floor/ceil on ints is identity; use runtime NumFloor/NumCeil/NumRound
+                // which round numeric values and return ints.
+                let bop = match name { "Math.floor" => easy_lang_ir::B::NumFloor, "Math.ceil" => easy_lang_ir::B::NumCeil, "Math.round" | "Math.trunc" => easy_lang_ir::B::NumRound, _ => unreachable!() };
+                return Ok(b.builtin(bop, &[a], Ty::I64));
+            }
+            if (name == "Object.keys" || name == "Object.values" || name == "Object.entries") && args.len() == 1 {
+                // Record/object literals lower to Obj values, which the Keys/Values builtins do not
+                // introspect; collect their fields directly at compile time.
+                if let Expr::Record(fs) = &args[0] {
+                    if name == "Object.keys" {
+                        let mut ks = Vec::new();
+                        for (k, _) in fs { ks.push(b.const_str(k)); }
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &ks));
+                    }
+                    if name == "Object.values" {
+                        let mut vs = Vec::new();
+                        for (_, v) in fs { vs.push(emit_expr(em, b, v)?); }
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &vs));
+                    }
+                    let mut ps = Vec::new();
+                    for (k, v) in fs {
+                        let kv = b.const_str(k);
+                        let vv = emit_expr(em, b, v)?;
+                        ps.push(b.coll_op(easy_lang_ir::CollOp::NewList, &[kv, vv]));
+                    }
+                    return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &ps));
+                }
+                let o = emit_expr(em, b, &args[0])?;
+                if name == "Object.keys" {
+                    return Ok(b.builtin(easy_lang_ir::B::Keys, &[o], Ty::Unit));
+                }
+                if name == "Object.values" {
+                    return Ok(b.builtin(easy_lang_ir::B::Values, &[o], Ty::Unit));
+                }
+                // Object.entries(o) -> [[k, v], ...]
+                let ks = b.builtin(easy_lang_ir::B::Keys, &[o], Ty::Unit);
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[ks]);
+                let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                b.define("__oe_i", zero);
+                b.define("__oe_out", out);
+                b.while_loop(
+                    |bb| { let i = bb.load("__oe_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__oe_i").map_err(|e| alloc::format!("{}", e))?;
+                        let k = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[ks, i]);
+                        let v = bb.coll_op(easy_lang_ir::CollOp::DictGet, &[o, k]);
+                        let pair = bb.coll_op(easy_lang_ir::CollOp::NewList, &[k, v]);
+                        let cur = bb.load("__oe_out").map_err(|e| alloc::format!("{}", e))?;
+                        let nxt = bb.builtin(easy_lang_ir::B::Append, &[cur, pair], Ty::Unit);
+                        bb.define("__oe_out", nxt);
+                        let i2 = bb.bin(BinOp::Add, i, one);
+                        bb.define("__oe_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(b.load("__oe_out").map_err(|e| alloc::format!("{}", e))?);
+            }
+            if name == "Array.from" && !args.is_empty() {
+                // Array.from({length: n}, fn) / Array.from(list) / Array.from(string)
+                let len_expr: Option<Expr> = match &args[0] {
+                    Expr::Record(fs) => fs.iter().find(|(k, _)| k == "length").map(|(_, v)| v.clone()),
+                    Expr::Dict(fs) => fs.iter().find(|(k, _)| matches!(k, Expr::Str(s) if s == "length")).map(|(_, v)| v.clone()),
+                    _ => None,
+                };
+                if let Some(le) = len_expr {
+                    let len = emit_expr(em, b, &le)?;
+                    let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    b.define("__af_i", zero);
+                    b.define("__af_out", out);
+                    let mapper = if args.len() >= 2 { Some(emit_expr(em, b, &args[1])?) } else { None };
+                    b.while_loop(
+                        |bb| { let i = bb.load("__af_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, len)) },
+                        |bb| {
+                            let i = bb.load("__af_i").map_err(|e| alloc::format!("{}", e))?;
+                            let v = match mapper {
+                                Some(f) => bb.call_ind2(f, i, i),
+                                None => i,
+                            };
+                            let cur = bb.load("__af_out").map_err(|e| alloc::format!("{}", e))?;
+                            let nxt = bb.builtin(easy_lang_ir::B::Append, &[cur, v], Ty::Unit);
+                            bb.define("__af_out", nxt);
+                            let i2 = bb.bin(BinOp::Add, i, one);
+                            bb.define("__af_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(b.load("__af_out").map_err(|e| alloc::format!("{}", e))?);
+                }
+                return emit_expr(em, b, &args[0]);
+            }
+            if (name == "Array.isArray" || name == "Array.of") && !args.is_empty() {
+                if name == "Array.isArray" { return Ok(b.const_bool(true)); }
+                let mut vs = Vec::new();
+                for a in args { vs.push(emit_expr(em, b, a)?); }
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &vs));
+            }
+            if name == "Number" && args.len() == 1 {
+                let a = emit_expr(em, b, &args[0])?;
+                if matches!(&args[0], Expr::Str(_)) { return Ok(b.builtin(easy_lang_ir::B::StrToInt, &[a], Ty::I64)); }
+                return Ok(a);
             }
             if (name == "Math.abs" || name == "Math.Abs" || name == "math.abs") && args.len() == 1 {
                 let a = emit_expr(em, b, &args[0])?;
