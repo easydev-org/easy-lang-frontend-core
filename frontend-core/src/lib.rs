@@ -5750,6 +5750,7 @@ fn jamo_time_simple(c: &str) -> Option<&'static str> {
         "Selector" => "Selector", "SocketChannel" => "SocketChannel", "ServerSocketChannel" => "ServerSocketChannel",
         "FileChannel" => "FileChannel", "SelectionKey" => "SelectionKey",
         "AsynchronousFileChannel" => "AsynchronousFileChannel",
+        "MappedByteBuffer" => "MappedByteBuffer",
         _ => return None,
     })
 }
@@ -5813,7 +5814,8 @@ fn jamo_time_method_result(cls: &str, m: &str) -> Option<&'static str> {
         "SelectionKey" => match m { "channel" => "SocketChannel", _ => return None },
         "SocketChannel" => match m { "socket" => "Socket", _ => return None },
         "ServerSocketChannel" => match m { "accept" => "SocketChannel", "socket" => "ServerSocket", "getLocalAddress" => "InetSocketAddress", _ => return None },
-        "FileChannel" => match m { "position" | "size" | "write" | "read" => "FileChannel", _ => return None },
+        "FileChannel" => match m { "position" | "size" | "write" | "read" | "transferTo" | "transferFrom" => "FileChannel", "map" => "MappedByteBuffer", _ => return None },
+        "MappedByteBuffer" => match m { "force" | "load" | "asReadOnlyBuffer" | "duplicate" | "slice" | "putInt" | "putLong" | "putShort" | "put" | "flip" | "clear" | "rewind" | "position" | "limit" | "getBytes" => "MappedByteBuffer", _ => return None },
         _ => return None,
     })
 }
@@ -6909,6 +6911,7 @@ fn jamo_net_class_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
                 "InetAddress" => String::from("InetAddress"),
                 "DatagramSocket" => String::from("DatagramSocket"), "DatagramPacket" => String::from("DatagramPacket"),
                 "ByteBuffer" => String::from("ByteBuffer"),
+                "MappedByteBuffer" => String::from("MappedByteBuffer"),
                 "HttpURLConnection" => String::from("HttpURLConnection"),
                 "HttpsURLConnection" => String::from("HttpsURLConnection"),
                 "URLConnection" => String::from("URLConnection"),
@@ -6938,6 +6941,8 @@ fn jamo_net_class_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
                     ("DatagramPacket", "getData") => String::from("JString"),
                     ("ByteBuffer", "flip" | "clear" | "rewind" | "put" | "putInt" | "putLong" | "putShort") => String::from("ByteBuffer"),
                     ("ByteBuffer", "getBytes") => String::from("JString"),
+                    ("MappedByteBuffer", "force" | "load" | "asReadOnlyBuffer" | "duplicate" | "slice" | "putInt" | "putLong" | "putShort" | "put" | "flip" | "clear" | "rewind") => String::from("MappedByteBuffer"),
+                    ("MappedByteBuffer", "getBytes") => String::from("JString"),
                     _ => return None,
                 }
             }
@@ -6969,7 +6974,7 @@ fn jamo_net_class_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
         "JString" => "JString", "InetSocketAddress" => "InetSocketAddress",
         "InetAddress" => "InetAddress",
         "DatagramSocket" => "DatagramSocket", "DatagramPacket" => "DatagramPacket",
-        "ByteBuffer" => "ByteBuffer",
+        "ByteBuffer" => "ByteBuffer", "MappedByteBuffer" => "MappedByteBuffer",
         "HttpURLConnection" => "HttpURLConnection",
         "HttpsURLConnection" => "HttpsURLConnection",
         "URLConnection" => "URLConnection",
@@ -7180,6 +7185,41 @@ fn jamo_net_method(
             "getPort" if av.is_empty() => return Ok(Some(obj(b, "java/net/DatagramPacket", "getPort", "()I", &[recv], Ty::I64))),
             "setPort" if av.len() == 1 => { obj(b, "java/net/DatagramPacket", "setPort", "(I)V", &[recv, av[0]], Ty::Unit); return Ok(Some(b.const_i64(0))); }
             "setAddress" if av.len() == 1 => { obj(b, "java/net/DatagramPacket", "setAddress", "(Ljava/net/InetAddress;)V", &[recv, av[0]], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            _ => {}
+        },
+        "MappedByteBuffer" => match name {
+            "getInt" if av.len() == 1 => return Ok(Some(obj(b, "java/nio/MappedByteBuffer", "getInt", "(I)I", &[recv, av[0]], Ty::I64))),
+            "getLong" if av.len() == 1 => return Ok(Some(obj(b, "java/nio/MappedByteBuffer", "getLong", "(I)J", &[recv, av[0]], Ty::I64))),
+            "getShort" if av.len() == 1 => return Ok(Some(obj(b, "java/nio/MappedByteBuffer", "getShort", "(I)S", &[recv, av[0]], Ty::I64))),
+            "get" if av.len() == 1 && matches!(margs[0], Expr::Int(_)) => return Ok(Some(obj(b, "java/nio/MappedByteBuffer", "get", "(I)B", &[recv, av[0]], Ty::I64))),
+            "putInt" if av.len() == 2 => { obj(b, "java/nio/MappedByteBuffer", "putInt", "(II)Ljava/nio/ByteBuffer;", &[recv, av[0], av[1]], Ty::Unit); return Ok(Some(recv)); }
+            "putLong" if av.len() == 2 => { obj(b, "java/nio/MappedByteBuffer", "putLong", "(IJ)Ljava/nio/ByteBuffer;", &[recv, av[0], av[1]], Ty::Unit); return Ok(Some(recv)); }
+            "put" if av.len() == 2 => { obj(b, "java/nio/MappedByteBuffer", "put", "(IB)Ljava/nio/ByteBuffer;", &[recv, av[0], av[1]], Ty::Unit); return Ok(Some(recv)); }
+            "putInt" if av.len() == 1 => { obj(b, "java/nio/MappedByteBuffer", "putInt", "(I)Ljava/nio/ByteBuffer;", &[recv, av[0]], Ty::Unit); return Ok(Some(recv)); }
+            "putLong" if av.len() == 1 => { obj(b, "java/nio/MappedByteBuffer", "putLong", "(J)Ljava/nio/ByteBuffer;", &[recv, av[0]], Ty::Unit); return Ok(Some(recv)); }
+            "putShort" if av.len() == 1 => { obj(b, "java/nio/MappedByteBuffer", "putShort", "(S)Ljava/nio/ByteBuffer;", &[recv, av[0]], Ty::Unit); return Ok(Some(recv)); }
+            "put" if av.len() == 1 => {
+                let is_arr = matches!(b.ty_of(av[0]), Ty::Str) || matches!(&margs[0], Expr::Call(n, _) if n == "getBytes" || n == "__newbytes");
+                let desc = if is_arr { "([B)Ljava/nio/ByteBuffer;" } else { "(B)Ljava/nio/ByteBuffer;" };
+                obj(b, "java/nio/MappedByteBuffer", "put", desc, &[recv, av[0]], Ty::Unit); return Ok(Some(recv));
+            }
+            "getInt" if av.is_empty() => return Ok(Some(obj(b, "java/nio/MappedByteBuffer", "getInt", "()I", &[recv], Ty::I64))),
+            "getLong" if av.is_empty() => return Ok(Some(obj(b, "java/nio/MappedByteBuffer", "getLong", "()J", &[recv], Ty::I64))),
+            "getShort" if av.is_empty() => return Ok(Some(obj(b, "java/nio/MappedByteBuffer", "getShort", "()S", &[recv], Ty::I64))),
+            "get" if av.is_empty() => return Ok(Some(obj(b, "java/nio/MappedByteBuffer", "get", "()B", &[recv], Ty::I64))),
+            "get" if av.len() == 1 => return Ok(Some(obj(b, "java/nio/MappedByteBuffer", "get", "([B)I", &[recv, av[0]], Ty::I64))),
+            "flip" | "clear" | "rewind" if av.is_empty() => { obj(b, "java/nio/MappedByteBuffer", name, "()Ljava/nio/ByteBuffer;", &[recv], Ty::Unit); return Ok(Some(recv)); }
+            "remaining" if av.is_empty() => return Ok(Some(obj(b, "java/nio/MappedByteBuffer", "remaining", "()I", &[recv], Ty::I64))),
+            "capacity" if av.is_empty() => return Ok(Some(obj(b, "java/nio/MappedByteBuffer", "capacity", "()I", &[recv], Ty::I64))),
+            "position" if av.is_empty() => return Ok(Some(obj(b, "java/nio/MappedByteBuffer", "position", "()I", &[recv], Ty::I64))),
+            "position" if av.len() == 1 => { obj(b, "java/nio/MappedByteBuffer", "position", "(I)Ljava/nio/ByteBuffer;", &[recv, av[0]], Ty::Unit); return Ok(Some(recv)); }
+            "limit" if av.is_empty() => return Ok(Some(obj(b, "java/nio/MappedByteBuffer", "limit", "()I", &[recv], Ty::I64))),
+            "limit" if av.len() == 1 => { obj(b, "java/nio/MappedByteBuffer", "limit", "(I)Ljava/nio/ByteBuffer;", &[recv, av[0]], Ty::Unit); return Ok(Some(recv)); }
+            "hasRemaining" if av.is_empty() => return Ok(Some(obj(b, "java/nio/MappedByteBuffer", "hasRemaining", "()Z", &[recv], Ty::Bool))),
+            "force" if av.is_empty() => { obj(b, "java/nio/MappedByteBuffer", "force", "()Ljava/nio/MappedByteBuffer;", &[recv], Ty::Unit); return Ok(Some(recv)); }
+            "load" if av.is_empty() => { obj(b, "java/nio/MappedByteBuffer", "load", "()Ljava/nio/MappedByteBuffer;", &[recv], Ty::Unit); return Ok(Some(recv)); }
+            "isLoaded" if av.is_empty() => return Ok(Some(obj(b, "java/nio/MappedByteBuffer", "isLoaded", "()Z", &[recv], Ty::Bool))),
+            "asReadOnlyBuffer" | "duplicate" | "slice" if av.is_empty() => return Ok(Some(obj(b, "java/nio/MappedByteBuffer", name, "()Ljava/nio/MappedByteBuffer;", &[recv], Ty::I64))),
             _ => {}
         },
         "ByteBuffer" => match name {
@@ -20366,6 +20406,16 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
         Expr::Field(a, fname) => {
+            // Java NIO `FileChannel.MapMode` constants (READ_ONLY/READ_WRITE/PRIVATE) used as
+            // map-mode markers (encoded as 0/1/2).
+            if em.host_jvm {
+                if let Expr::Field(base, inner) = &**a {
+                    if matches!(&**base, Expr::Var(v) if v == "FileChannel") && inner == "MapMode" {
+                        let v = match fname.as_str() { "READ_ONLY" => 0i64, "READ_WRITE" => 1, "PRIVATE" => 2, _ => 0 };
+                        return Ok(b.const_i64(v));
+                    }
+                }
+            }
             // Java NIO constants used as integer bit masks (`StandardOpenOption.CREATE`,
             // `SelectionKey.OP_ACCEPT`, `StandardOpenOption.WRITE`, ...).
             if em.host_jvm {
