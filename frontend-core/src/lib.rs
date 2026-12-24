@@ -15331,6 +15331,99 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         let m = emit_expr(em, b, &args[0])?;
                         return Ok(b.builtin(easy_lang_ir::B::Values, &[m], Ty::Unit));
                     }
+                    ("maps", "to_list") if args.len() == 1 => {
+                        // `maps:to_list(M)` -> list of `{Key, Value}` 2-tuples (lists).
+                        let m = emit_expr(em, b, &args[0])?;
+                        let ks = b.builtin(easy_lang_ir::B::Keys, &[m], Ty::Unit);
+                        let n = b.coll_op(easy_lang_ir::CollOp::Len, &[ks]);
+                        let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                        let zero = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        b.define("__mtl_i", zero);
+                        b.define("__mtl_out", out);
+                        b.while_loop(
+                            |bb| { let i = bb.load("__mtl_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                            |bb| {
+                                let i = bb.load("__mtl_i").map_err(|e| alloc::format!("{}", e))?;
+                                let k = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[ks, i]);
+                                let v = bb.coll_op(easy_lang_ir::CollOp::DictGet, &[m, k]);
+                                let pair = bb.coll_op(easy_lang_ir::CollOp::NewList, &[k, v]);
+                                let cur = bb.load("__mtl_out").map_err(|e| alloc::format!("{}", e))?;
+                                let out2 = bb.builtin(easy_lang_ir::B::Append, &[cur, pair], Ty::Unit);
+                                bb.define("__mtl_out", out2);
+                                let i2 = bb.bin(BinOp::Add, i, one);
+                                bb.define("__mtl_i", i2);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(b.load("__mtl_out").map_err(|e| alloc::format!("{}", e))?);
+                    }
+                    ("lists", "seq") if args.len() == 2 => {
+                        let a = emit_expr(em, b, &args[0])?;
+                        let c = emit_expr(em, b, &args[1])?;
+                        let one = b.const_i64(1);
+                        let end = b.bin(BinOp::Add, c, one);
+                        return Ok(b.builtin(easy_lang_ir::B::Range, &[a, end], Ty::Unit));
+                    }
+                    ("lists", "flatmap") if args.len() == 2 => {
+                        // `lists:flatmap(Fun, List)`: map then concatenate the resulting lists.
+                        let f = emit_expr(em, b, &args[0])?;
+                        let l = emit_expr(em, b, &args[1])?;
+                        let n = b.coll_op(easy_lang_ir::CollOp::Len, &[l]);
+                        let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                        let zero = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        b.define("__fm_i", zero);
+                        b.define("__fm_out", out);
+                        b.while_loop(
+                            |bb| { let i = bb.load("__fm_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                            |bb| {
+                                let i = bb.load("__fm_i").map_err(|e| alloc::format!("{}", e))?;
+                                let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[l, i]);
+                                let sub = bb.call_ind(f, x);
+                                let cur = bb.load("__fm_out").map_err(|e| alloc::format!("{}", e))?;
+                                let out2 = bb.coll_op(easy_lang_ir::CollOp::Concat, &[cur, sub]);
+                                bb.define("__fm_out", out2);
+                                let i2 = bb.bin(BinOp::Add, i, one);
+                                bb.define("__fm_i", i2);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(b.load("__fm_out").map_err(|e| alloc::format!("{}", e))?);
+                    }
+                    ("lists", "sublist") if args.len() == 2 || args.len() == 3 => {
+                        let l = emit_expr(em, b, &args[0])?;
+                        let start = emit_expr(em, b, &args[1])?;
+                        let one = b.const_i64(1);
+                        let start0 = b.bin(BinOp::Sub, start, one);
+                        let len = if args.len() == 3 { Some(emit_expr(em, b, &args[2])?) } else { None };
+                        let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                        let z0 = b.const_i64(0);
+                        b.define("__sl_i", z0);
+                        b.define("__sl_out", out);
+                        b.while_loop(
+                            |bb| {
+                                let i = bb.load("__sl_i").map_err(|e| alloc::format!("{}", e))?;
+                                let lim = match len {
+                                    Some(lv) => lv,
+                                    None => bb.coll_op(easy_lang_ir::CollOp::Len, &[l]),
+                                };
+                                Ok(bb.bin(BinOp::Lt, i, lim))
+                            },
+                            |bb| {
+                                let i = bb.load("__sl_i").map_err(|e| alloc::format!("{}", e))?;
+                                let idx = bb.bin(BinOp::Add, start0, i);
+                                let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[l, idx]);
+                                let cur = bb.load("__sl_out").map_err(|e| alloc::format!("{}", e))?;
+                                let out2 = bb.builtin(easy_lang_ir::B::Append, &[cur, x], Ty::Unit);
+                                bb.define("__sl_out", out2);
+                                let i2 = bb.bin(BinOp::Add, i, one);
+                                bb.define("__sl_i", i2);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(b.load("__sl_out").map_err(|e| alloc::format!("{}", e))?);
+                    }
                     ("lists", "filter") if args.len() == 2 => {
                         let f = emit_expr(em, b, &args[0])?;
                         let l = emit_expr(em, b, &args[1])?;
