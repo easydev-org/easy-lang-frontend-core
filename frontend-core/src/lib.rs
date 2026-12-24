@@ -1143,8 +1143,13 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 // then runs the continuation inline with the settled value.
                 Stmt::If(eq(idx(v("sched"), 8), iv(1)), alloc::vec![
                     Stmt::If(eq(len(v("box")), iv(4)), alloc::vec![
-                        Stmt::ExprStmt(E::Call(String::from("__kt_sleep"), alloc::vec![idx(v("box"), 3)])),
-                        Stmt::ExprStmt(call("__apply", alloc::vec![v("cont"), iv(0)])),
+                        // Delay on a worker dispatcher: release this worker OS thread and let the
+                        // runtime timer re-submit the continuation to the work-stealing pool once
+                        // the delay elapses (no blocking sleep on the worker).
+                        letset("__dcont", E::Lambda(Vec::new(), alloc::vec![
+                            Stmt::ExprStmt(call("__kt_worker_cont_run", alloc::vec![v("sched"), v("cbox"), v("cont"), v("scope")])),
+                        ])),
+                        Stmt::ExprStmt(call("__kt_delay_cont", alloc::vec![idx(v("box"), 3), v("__dcont")])),
                         Stmt::Return(iv(0)),
                     ], alloc::vec![]),
                     // Condition-variable wait on the awaited box's monitor: `__coro_settle`
@@ -1211,6 +1216,22 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 // If still pending (body never settled, e.g. cancellation), settle with 0.
                 Stmt::If(land(eq(idx(v("box"), 0), iv(2)), eq(idx(v("box"), 4), iv(0))), alloc::vec![
                     Stmt::ExprStmt(call("__coro_settle", alloc::vec![v("__ws"), v("box"), iv(0)])),
+                ], alloc::vec![]),
+                Stmt::Return(iv(0)),
+            ]));
+
+            // __kt_worker_cont_run(sched, cbox, cont, scope) -> 0: resume a suspended worker
+            // coroutine continuation on whichever pool worker picks it up (after a delay timer).
+            ordered.push(mkfn("__kt_worker_cont_run", alloc::vec![("sched", Ty::I64), ("cbox", Ty::I64), ("cont", Ty::I64), ("scope", Ty::I64)], alloc::vec![
+                letset("__ws", call("__kt_wsched", alloc::vec![v("sched"), E::Str(String::from("DefaultDispatcher-worker-1"))])),
+                set(v("__ws"), 7, v("cbox")),
+                letset("__wsaved", call("__kt_ctx_apply", alloc::vec![v("cbox")])),
+                Stmt::If(eq(idx(v("cbox"), 0), iv(2)), alloc::vec![
+                    Stmt::ExprStmt(call("__apply", alloc::vec![v("cont"), iv(0)])),
+                ], alloc::vec![]),
+                Stmt::ExprStmt(call("__kt_ctx_restore", alloc::vec![v("__wsaved")])),
+                Stmt::If(land(eq(idx(v("cbox"), 0), iv(2)), eq(idx(v("cbox"), 4), iv(0))), alloc::vec![
+                    Stmt::ExprStmt(call("__coro_settle", alloc::vec![v("__ws"), v("cbox"), iv(0)])),
                 ], alloc::vec![]),
                 Stmt::Return(iv(0)),
             ]));
@@ -1616,14 +1637,18 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                         letset("__ws", call("__kt_wsched", alloc::vec![v("sched"), E::Str(String::from("DefaultDispatcher-worker-1"))])),
                         set(v("__ws"), 5, v("__wsb_cn")),
                         set(v("__ws"), 6, v("__wsb_ctx")),
-                        Stmt::ExprStmt(call("__apply", alloc::vec![v("fn"), E::Index(Box::new(v("__wcell")), Box::new(iv(0))), v("__ws"), iv(0)])),
-                        letset("__wsb0", E::Index(Box::new(v("__wcell")), Box::new(iv(0)))),
-                        Stmt::If(eq(idx(v("__wsb0"), 0), iv(3)), alloc::vec![
-                            Stmt::ExprStmt(call("__coro_settle", alloc::vec![v("__ws"), v("__wsb0"), idx(v("__wsb0"), 3)])),
-                        ], alloc::vec![]),
-                        Stmt::If(eq(idx(v("__wsb0"), 0), iv(2)), alloc::vec![
-                            Stmt::ExprStmt(call("__coro_settle", alloc::vec![v("__ws"), v("__wsb0"), iv(0)])),
-                        ], alloc::vec![]),
+                        // Dedicated body box: the body settles it on completion; a reaction
+                        // propagates its result to the scope box. This keeps the scope pending
+                        // across asynchronous worker suspensions (delay resumes later), unlike
+                        // settling right after `__apply` returns.
+                        letset("__bbw", call("__promise_make_ctx", alloc::vec![iv(2), iv(0), E::Str(String::from("DefaultDispatcher-worker-1")), v("__wsb_cn")])),
+                        set(v("__bbw"), 7, v("__wsb_ctx")),
+                        letset("__breactw", E::Lambda(Vec::new(), alloc::vec![
+                            Stmt::ExprStmt(call("__coro_settle", alloc::vec![v("__ws"), E::Index(Box::new(v("__wcell")), Box::new(iv(0))), idx(v("__bbw"), 1)])),
+                        ])),
+                        letset("__q", call("__list_push", alloc::vec![idx(v("__bbw"), 2), v("__breactw")])),
+                        set(v("__bbw"), 2, v("__q")),
+                        Stmt::ExprStmt(call("__apply", alloc::vec![v("fn"), v("__bbw"), v("__ws"), iv(0)])),
                     ])),
                     Stmt::ExprStmt(E::Call(String::from("__kt_dispatch"), alloc::vec![v("__wrun")])),
                     letset("__wguard", iv(0)),
@@ -16098,6 +16123,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if name == "__kt_dispatch" && args.len() == 1 {
                 let v = emit_expr(em, b, &args[0])?;
                 return Ok(b.builtin(easy_lang_ir::B::KtDispatch, &[v], Ty::I64));
+            }
+            if name == "__kt_delay_cont" && args.len() == 2 {
+                let ms = emit_expr(em, b, &args[0])?;
+                let clo = emit_expr(em, b, &args[1])?;
+                let _ = b.builtin(easy_lang_ir::B::KtScheduleDelayed, &[ms, clo], Ty::I64);
+                return Ok(b.const_i64(0));
             }
             if name == "__newbytes" && args.len() == 1 {
                 let n = emit_expr(em, b, &args[0])?;
