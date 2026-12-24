@@ -4807,6 +4807,7 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
                 // internal hosted cursor protocol uses the simple names `Iterator`/`ListIterator`
                 // so keep those (the semantic class is `java.util.Iterator` → `java/util/Iterator`).
                 let norm = match cls.as_str() {
+                    "Thread.Builder.OfVirtual" | "java/lang/Thread$Builder$OfVirtual" | "Thread.Builder" | "OfVirtual" | "VirtualBuilder" => "VirtualBuilder",
                     "java/util/Iterator" => "Iterator",
                     "java/util/ListIterator" => "ListIterator",
                     "java/util/Set" => "Set",
@@ -4824,6 +4825,7 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
                 // Specialised host handles (e.g. `__JavaList` for `Files.readAllLines`) carry their
                 // own dispatch protocol; keep them instead of collapsing to the interface name.
                 if cur.as_deref().map(|c| c.starts_with("__")).unwrap_or(false) { return; }
+                if cur.as_deref() == Some("VirtualBuilder") && norm == "VirtualBuilder" { return; }
                 if !matches!(norm, "int" | "long" | "boolean" | "double" | "float" | "char") {
                     em.var_types.borrow_mut().insert(var.to_string(), norm.to_string());
                 }
