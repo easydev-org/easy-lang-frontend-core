@@ -578,6 +578,82 @@ fn stmt_uses_dart_lib(s: &Stmt) -> bool {
     }
 }
 
+/// Constant-fold a default-argument expression into an `i64` word: integers and booleans
+/// directly, floats as their IEEE-754 bit pattern (`f64::to_bits`); arithmetic, comparison,
+/// logical, bitwise and ternary expressions over constants are folded. Returns `None` when the
+/// expression is not a compile-time constant (identifier, call, ...) so the backend leaves the
+/// default unexpanded rather than guessing.
+fn fold_const_default(e: &Expr) -> Option<i64> {
+    enum V { I(i64), F(f64), B(bool) }
+    fn ev(e: &Expr) -> Option<V> {
+        match e {
+            Expr::Int(n) => Some(V::I(*n)),
+            Expr::Float(x) => Some(V::F(*x)),
+            Expr::Bool(b) => Some(V::B(*b)),
+            Expr::Neg(a) => match ev(a)? {
+                V::I(n) => Some(V::I(n.wrapping_neg())),
+                V::F(x) => Some(V::F(-x)),
+                V::B(b) => Some(V::I(if b { -1 } else { 0 })),
+            },
+            Expr::Not(a) => match ev(a)? {
+                V::B(b) => Some(V::B(!b)),
+                V::I(n) => Some(V::B(n == 0)),
+                V::F(x) => Some(V::B(x == 0.0)),
+            },
+            Expr::Call(n, a) if n == "__ternary" && a.len() == 3 => {
+                let c = ev(&a[0])?;
+                let truth = match c { V::I(n) => n != 0, V::F(x) => x != 0.0, V::B(b) => b };
+                ev(if truth { &a[1] } else { &a[2] })
+            }
+            Expr::Bin(op, a, b) => {
+                use easy_lang_ir::BinOp as BO;
+                let (av, bv) = (ev(a)?, ev(b)?);
+                // String-free numeric/boolean folding: promote ints to float when either side is.
+                let num = |v: &V| -> Option<(f64, bool)> { match v {
+                    V::I(n) => Some((*n as f64, false)),
+                    V::F(x) => Some((*x, true)),
+                    V::B(b) => Some((if *b { 1.0 } else { 0.0 }, false)),
+                } };
+                let truth = |v: &V| -> bool { match v { V::I(n) => *n != 0, V::F(x) => *x != 0.0, V::B(b) => *b } };
+                match op {
+                    BO::And => return Some(V::B(truth(&av) && truth(&bv))),
+                    BO::Or => return Some(V::B(truth(&av) || truth(&bv))),
+                    BO::Eq | BO::Ne | BO::Lt | BO::Gt | BO::Le | BO::Ge => {
+                        let (x, fx) = num(&av)?; let (y, fy) = num(&bv)?;
+                        let r = match op { BO::Eq => x == y, BO::Ne => x != y, BO::Lt => x < y, BO::Gt => x > y, BO::Le => x <= y, BO::Ge => x >= y, _ => false };
+                        let _ = (fx, fy);
+                        return Some(V::B(r));
+                    }
+                    _ => {}
+                }
+                let (x, fx) = num(&av)?; let (y, fy) = num(&bv)?;
+                let isf = fx || fy;
+                // Bitwise ops only apply to integers.
+                if matches!(op, BO::BitAnd | BO::BitOr | BO::BitXor | BO::Shl | BO::Shr) {
+                    if isf { return None; }
+                    let (xi, yi) = (av_i(&av)?, av_i(&bv)?);
+                    let r = match op { BO::BitAnd => xi & yi, BO::BitOr => xi | yi, BO::BitXor => xi ^ yi, BO::Shl => xi.wrapping_shl(yi as u32), BO::Shr => xi.wrapping_shr(yi as u32), _ => 0 };
+                    return Some(V::I(r));
+                }
+                let r = match op {
+                    BO::Add => x + y, BO::Sub => x - y, BO::Mul => x * y,
+                    BO::Div => if y == 0.0 { return None; } else if isf { x / y } else { (x as i64 / y as i64) as f64 },
+                    BO::Mod => if y == 0.0 { return None; } else if isf { x % y } else { (x as i64 % y as i64) as f64 },
+                    _ => return None,
+                };
+                if isf { Some(V::F(r)) } else { Some(V::I(r as i64)) }
+            }
+            _ => None,
+        }
+    }
+    fn av_i(v: &V) -> Option<i64> { match v { V::I(n) => Some(*n), V::B(b) => Some(if *b { 1 } else { 0 }), V::F(_) => None } }
+    match ev(e)? {
+        V::I(n) => Some(n),
+        V::B(b) => Some(if b { 1 } else { 0 }),
+        V::F(x) => Some(x.to_bits() as i64),
+    }
+}
+
 pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     // Static-type check first (no-op for dynamic/weak languages). e.g. `int x = true` is rejected
     // by a statically-typed demo, accepted by a dynamic one.
@@ -2390,14 +2466,13 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     em.funcs = ordered.clone();
     for f in &ordered {
         let mut func = emit_func(&em, f)?;
-        // Propagate literal default argument values into the IR Func so backends can expand
-        // omitted call-site arguments (`int b = 5`, Kotlin `fun f(a: Int = 1)`).
+        // Propagate constant-folded default argument values into the IR Func so backends can
+        // expand omitted call-site arguments (`int b = 5`, `int c = 2 * 3`, `double d = 1.5`,
+        // Kotlin `fun f(a: Int = 1)`). Expressions that fold to a constant are stored as i64
+        // (float defaults as their IEEE-754 bit pattern, matching MIR `Const { ty: F64 }`).
         if !f.defaults.is_empty() {
-            let vals: alloc::vec::Vec<Option<i64>> = f.defaults.iter().map(|d| match d {
-                Some(Expr::Int(n)) => Some(*n),
-                Some(Expr::Bool(v)) => Some(if *v { 1 } else { 0 }),
-                Some(Expr::Neg(inner)) => match &**inner { Expr::Int(n) => Some(-*n), _ => None },
-                _ => None,
+            let vals: alloc::vec::Vec<Option<i64>> = f.defaults.iter().map(|d| {
+                d.as_ref().and_then(|e| fold_const_default(e))
             }).collect();
             if vals.iter().any(|v| v.is_some()) { func.defaults = vals; }
         }
