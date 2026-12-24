@@ -496,6 +496,8 @@ struct Emitter {
     /// Semantic-analysis type hints per function (`semantic::emit_type_hints`), consumed by the
     /// emitter to type `var` locals, generic results and loop/lambda variables.
     sem_hints: BTreeMap<String, Vec<(String, String)>>,
+    /// The source function currently being emitted (key into `sem_hints`).
+    current_fn: core::cell::RefCell<String>,
     /// Semantic-analysis lambda parameter hints per enclosing source function (`__lambda_N`
     /// bodies consult their origin function's entry).
     sem_lambda_hints: BTreeMap<String, Vec<(String, String)>>,
@@ -634,6 +636,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         jamo_closure_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         kt_captured_types: core::cell::RefCell::new(BTreeMap::new()),
         sem_hints: BTreeMap::new(),
+        current_fn: core::cell::RefCell::new(String::new()),
         sem_lambda_hints: BTreeMap::new(),
         lambda_origin: BTreeMap::new(),
         jamo_iter_src: core::cell::RefCell::new(BTreeMap::new()),
@@ -4789,7 +4792,44 @@ fn jamo_jdbc_method_result(cls: &str, m: &str) -> Option<&'static str> {
     }
 }
 
+/// Semantic-analysis-driven lowering: a variable's class inferred by `semantic::Analysis`
+/// (`emit_type_hints`) overrides the emitter's heuristic tables for `var_types`, so method
+/// dispatch on params, locals, loop variables and lambda parameters follows the shared
+/// semantic layer rather than ad-hoc expression heuristics. Heuristic recording still runs for
+/// variables the semantic layer leaves unknown (e.g. Kotlin runtime shims, Dart objects).
 fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
+    record_var_class_inner(em, var, rhs);
+    if em.host_jvm && !em.kotlin && !em.dart {
+        let fn_name = em.current_fn.borrow().clone();
+        if let Some(hints) = em.sem_hints.get(&fn_name) {
+            if let Some((_, cls)) = hints.iter().find(|(n, _)| n == var) {
+                // The semantic layer's `Iterator`/`ListIterator` are JDK interfaces; the emitter's
+                // internal hosted cursor protocol uses the simple names `Iterator`/`ListIterator`
+                // so keep those (the semantic class is `java.util.Iterator` → `java/util/Iterator`).
+                let norm = match cls.as_str() {
+                    "java/util/Iterator" => "Iterator",
+                    "java/util/ListIterator" => "ListIterator",
+                    "java/util/Set" => "Set",
+                    "java/util/Deque" => "Deque",
+                    "java/util/ArrayDeque" => "ArrayDeque",
+                    _ => cls.as_str(),
+                };
+                // Keep a concrete constructed/declared collection class (e.g. `HashSet` from
+                // `new HashSet<>()`, `ArrayDeque` for `Deque`), which carries host-specific
+                // dispatch, when the semantic type is only its interface (`Set`/`List`/`Map`/
+                // `Collection`/`Deque`).
+                let cur = em.var_types.borrow().get(var).cloned();
+                let concrete = cur.as_deref().map(|c| matches!(c.rsplit('/').next().unwrap_or(c), "HashSet" | "LinkedHashSet" | "TreeSet" | "ArrayList" | "HashMap" | "TreeMap" | "LinkedHashMap" | "ArrayDeque" | "Deque" | "LinkedList" | "ConcurrentHashMap" | "CopyOnWriteArrayList")).unwrap_or(false);
+                if concrete && matches!(norm, "Set" | "List" | "Map" | "Collection" | "Deque" | "java/util/List" | "java/util/Set" | "java/util/Map" | "java/util/Collection") { return; }
+                if !matches!(norm, "int" | "long" | "boolean" | "double" | "float" | "char") {
+                    em.var_types.borrow_mut().insert(var.to_string(), norm.to_string());
+                }
+            }
+        }
+    }
+}
+
+fn record_var_class_inner(em: &Emitter, var: &str, rhs: &Expr) {
     if em.host_jvm {
         if matches!(rhs, Expr::ClosureRef(..) | Expr::FnRef(_) | Expr::Lambda(..) | Expr::NamedLambda(..)) {
             em.jamo_closure_vars.borrow_mut().insert(var.to_string());
@@ -9329,6 +9369,7 @@ fn emit_array_method(em: &Emitter, b: &mut FnBuilder, which: &str, xs: u32, f: u
 }
 
 fn emit_func(em: &Emitter, f: &Func) -> Result<easy_lang_ir::Func, String> {
+    *em.current_fn.borrow_mut() = f.name.clone();
     em.var_types.borrow_mut().clear();
     if let Some(hints) = em.kt_captured_types.borrow().get(&f.name).cloned() {
         for h in hints {
