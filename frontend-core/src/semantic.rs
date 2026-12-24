@@ -188,6 +188,8 @@ pub fn qualify(name: &str) -> String {
         "Statement" => "java.sql.Statement",
         "PreparedStatement" => "java.sql.PreparedStatement",
         "ResultSet" => "java.sql.ResultSet",
+        "ResultSetMetaData" => "java.sql.ResultSetMetaData",
+        "DatabaseMetaData" => "java.sql.DatabaseMetaData",
         other => other,
     }
     .to_string()
@@ -1697,6 +1699,7 @@ pub fn emitter_class_of(t: &TyInfo) -> Option<String> {
                     "OutputStream" | "InputStream" => Some(alloc::format!("java/io/{}", simple)),
                     "Locale" | "Currency" => Some(alloc::format!("java/util/{}", simple)),
                     "DriverManager" | "Connection" | "Statement" | "PreparedStatement" | "ResultSet"
+                    | "ResultSetMetaData" | "DatabaseMetaData"
                     | "Date" | "Time" | "Timestamp" => Some(alloc::format!("java/sql/{}", simple)),
                     _ => Some(alloc::format!("java/util/{}", simple)),
                 }

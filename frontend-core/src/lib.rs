@@ -4803,15 +4803,41 @@ fn jamo_jdbc_simple(c: &str) -> Option<&'static str> {
     Some(match last {
         "Connection" => "Connection", "Statement" => "Statement", "PreparedStatement" => "PreparedStatement",
         "CallableStatement" => "PreparedStatement", "ResultSet" => "ResultSet",
-        "ResultSetMetaData" => "ResultSetMetaData", "DriverManager" => "DriverManager",
+        "ResultSetMetaData" => "ResultSetMetaData", "DatabaseMetaData" => "DatabaseMetaData",
+        "DriverManager" => "DriverManager",
         _ => return None,
     })
+}
+
+/// Class of a hosted JDBC expression (DriverManager factory or chained JDBC method result):
+/// returns the semantic `jamo_jdbc_*` class for `DriverManager.getConnection(...)`, a variable
+/// typed as a JDBC class, or a nested JDBC method chain.
+fn jamo_driver_manager_class_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
+    match e {
+        Expr::Var(v) => {
+            let c = em.var_types.borrow().get(v).cloned()?;
+            jamo_jdbc_simple(&c)
+        }
+        Expr::Call(n, a) if n == "__cast" && a.len() == 2 => {
+            if let Expr::Str(t) = &a[0] {
+                if let Some(r) = t.strip_prefix("ref:") { return jamo_jdbc_simple(r); }
+            }
+            jamo_driver_manager_class_of(em, &a[1])
+        }
+        Expr::Call(n, _) if n == "DriverManager.getConnection" => Some("Connection"),
+        Expr::Method(r, m, _) => {
+            let rc = jamo_driver_manager_class_of(em, r)?;
+            jamo_jdbc_method_result(rc, m)
+        }
+        _ => None,
+    }
 }
 
 /// JDBC result class of a method on a JDBC receiver.
 fn jamo_jdbc_method_result(cls: &str, m: &str) -> Option<&'static str> {
     match (cls, m) {
         ("DriverManager", "getConnection") => Some("Connection"),
+        ("Connection", "getMetaData") => Some("DatabaseMetaData"),
         ("Connection", "createStatement") => Some("Statement"),
         ("Connection", "prepareStatement" | "prepareCall") => Some("PreparedStatement"),
         ("Statement" | "PreparedStatement", "executeQuery") => Some("ResultSet"),
@@ -5052,7 +5078,7 @@ fn record_var_class_inner(em: &Emitter, var: &str, rhs: &Expr) {
                 return;
             }
             if m == "openConnection" && jamo_net_class_of(em, r) == Some("URL") {
-                em.var_types.borrow_mut().insert(var.to_string(), String::from("java/net/HttpURLConnection"));
+                em.var_types.borrow_mut().insert(var.to_string(), String::from("java/net/URLConnection"));
                 return;
             }
             if m == "getInputStream" && matches!(jamo_net_class_of(em, r), Some("HttpURLConnection" | "HttpsURLConnection")) {
@@ -6640,12 +6666,14 @@ fn jamo_net_class_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
                 "String" => String::from("JString"), "InetSocketAddress" => String::from("InetSocketAddress"),
                 "HttpURLConnection" => String::from("HttpURLConnection"),
                 "HttpsURLConnection" => String::from("HttpsURLConnection"),
+                "URLConnection" => String::from("URLConnection"),
                 "Locale" => String::from("Locale"),
                 "Currency" => String::from("Currency"),
                 _ => return None,
             }
         }
         Expr::Method(r, m, _) => match (&**r, m.as_str()) {
+            (_, "openConnection") if jamo_net_class_of(em, r) == Some("URL") => String::from("URLConnection"),
             (Expr::Var(c), _) if c == "Locale" && matches!(m.as_str(), "getDefault" | "forLanguageTag" | "getAvailableLocales") => String::from("Locale"),
             (Expr::Var(c), _) if c == "Currency" && m.as_str() == "getInstance" => String::from("Currency"),
             _ => return None,
@@ -6675,6 +6703,7 @@ fn jamo_net_class_of(em: &Emitter, e: &Expr) -> Option<&'static str> {
         "JString" => "JString", "InetSocketAddress" => "InetSocketAddress",
         "HttpURLConnection" => "HttpURLConnection",
         "HttpsURLConnection" => "HttpsURLConnection",
+        "URLConnection" => "URLConnection",
         "Locale" => "Locale",
         "Currency" => "Currency",
         _ => return None,
@@ -6692,6 +6721,7 @@ fn jamo_net_class_of_simple(simple: &str) -> Option<&'static str> {
         "JString" => "JString", "InetSocketAddress" => "InetSocketAddress",
         "HttpURLConnection" => "HttpURLConnection",
         "HttpsURLConnection" => "HttpsURLConnection",
+        "URLConnection" => "URLConnection",
         "Locale" => "Locale",
         "Currency" => "Currency",
         _ => return None,
@@ -6825,6 +6855,15 @@ fn jamo_net_method(
             "toString" if av.is_empty() => return Ok(Some(obj(b, "java/sql/Time", "toString", "()Ljava/lang/String;", &[recv], Ty::Str))),
             _ => {}
         },
+        "URLConnection" => match name {
+            "getURL" if av.is_empty() => return Ok(Some(obj(b, "java/net/URLConnection", "getURL", "()Ljava/net/URL;", &[recv], Ty::I64))),
+            "getContentType" | "getContentEncoding" if av.is_empty() => return Ok(Some(obj(b, "java/net/URLConnection", name, "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "getContentLength" | "getContentLengthLong" if av.is_empty() => return Ok(Some(obj(b, "java/net/URLConnection", name, "()I", &[recv], Ty::I64))),
+            "setRequestProperty" if av.len() == 2 => { obj(b, "java/net/URLConnection", "setRequestProperty", "(Ljava/lang/String;Ljava/lang/String;)V", &[recv, av[0], av[1]], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            "setConnectTimeout" | "setReadTimeout" if av.len() == 1 => { obj(b, "java/net/URLConnection", name, "(I)V", &[recv, av[0]], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            "connect" if av.is_empty() => { obj(b, "java/net/URLConnection", "connect", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            _ => {}
+        },
         "ServerSocket" => match name {
             "getLocalPort" if av.is_empty() => return Ok(Some(obj(b, "java/net/ServerSocket", "getLocalPort", "()I", &[recv], Ty::I64))),
             "accept" if av.is_empty() => return Ok(Some(obj(b, "java/net/ServerSocket", "accept", "()Ljava/net/Socket;", &[recv], Ty::I64))),
@@ -6845,6 +6884,7 @@ fn jamo_net_method(
             "setTcpNoDelay" if av.len() == 1 => { obj(b, "java/net/Socket", "setTcpNoDelay", "(Z)V", &[recv, av[0]], Ty::Unit); return Ok(Some(b.const_i64(0))); }
             "shutdownOutput" if av.is_empty() => { obj(b, "java/net/Socket", "shutdownOutput", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
             "getPort" if av.is_empty() => return Ok(Some(obj(b, "java/net/Socket", "getPort", "()I", &[recv], Ty::I64))),
+            "getSoTimeout" if av.is_empty() => return Ok(Some(obj(b, "java/net/Socket", "getSoTimeout", "()I", &[recv], Ty::I64))),
             _ => {}
         },
         "OutputStream" => match name {
@@ -7467,6 +7507,7 @@ fn jamo_jdbc_method(
     let sarg = |b: &mut FnBuilder, v: u32| -> u32 { b.call_extern("ext/jvm/box-str(J)J", &[v], Ty::I64) };
     match cls {
         "Connection" => match name {
+            "getMetaData" if av.is_empty() => return Ok(Some(iface(b, "java/sql/Connection", "getMetaData", "()Ljava/sql/DatabaseMetaData;", &[recv], Ty::I64))),
             "createStatement" if av.is_empty() => return Ok(Some(iface(b, "java/sql/Connection", "createStatement", "()Ljava/sql/Statement;", &[recv], Ty::I64))),
             "prepareStatement" if av.len() == 1 => {
                 let s = sarg(b, av[0]);
@@ -7553,6 +7594,13 @@ fn jamo_jdbc_method(
             }
             _ => {}
         },
+        "DatabaseMetaData" => match name {
+            "getDatabaseProductName" | "getDatabaseProductVersion" | "getDriverName" | "getDriverVersion" | "getURL" | "getUserName" if av.is_empty() =>
+                return Ok(Some(iface(b, "java/sql/DatabaseMetaData", name, "()Ljava/lang/String;", &[recv], Ty::Str))),
+            "getDatabaseMajorVersion" | "getDatabaseMinorVersion" | "getDriverMajorVersion" | "getDriverMinorVersion" if av.is_empty() =>
+                return Ok(Some(iface(b, "java/sql/DatabaseMetaData", name, "()I", &[recv], Ty::I64))),
+            _ => {}
+        },
         "ResultSetMetaData" => match name {
             "getColumnCount" if av.is_empty() => return Ok(Some(iface(b, "java/sql/ResultSetMetaData", "getColumnCount", "()I", &[recv], Ty::I64))),
             "getColumnLabel" | "getColumnName" if av.len() == 1 => {
@@ -7615,6 +7663,16 @@ fn emit_host_jvm_method(
             }
         }
         _ => None,
+    };
+    // Chained JDBC calls (`DriverManager.getConnection(...).createStatement().executeQuery(...)`):
+    // a receiver that is itself a JDBC expression/method chain gets its result class from the
+    // semantic-derived tables (no variable hint exists for a temporary).
+    let recv_class: Option<String> = if recv_class.is_some() { recv_class } else {
+        match recv_expr {
+            Expr::Call(n, _) if n == "DriverManager.getConnection" => Some(String::from("Connection")),
+            Expr::Method(_, _, _) => jamo_driver_manager_class_of(em, recv_expr).map(String::from),
+            _ => None,
+        }
     };
     // jamo iterator objects: 2-element internal list `[list, nextIndex]` over an internal list.
     if !em.kotlin && recv_class.as_deref().map(|c| { let b = c.rsplit('.').next().unwrap_or(c); b.split('<').next().unwrap_or(b).trim_end_matches("<>") }) == Some("Iterator") {
