@@ -1,0 +1,6 @@
+[workspace]
+resolver = "2"
+members = ["demos-core", "sdk/easy-lang-sdk"]
+
+# Shared frontend spine (parser/emitter/semantic) + plugin SDK for the easy-lang demo frontends.
+# Each language frontend lives in its own repo (easy-lang-frontend-*).
