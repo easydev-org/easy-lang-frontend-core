@@ -156,6 +156,38 @@ pub fn qualify(name: &str) -> String {
         "LinkedHashSet" => "java.util.LinkedHashSet",
         "TreeMap" => "java.util.TreeMap",
         "LinkedHashMap" => "java.util.LinkedHashMap",
+        // java.time / java.nio.file / java.net / java.sql: the semantic layer resolves
+        // factory returns and chained instance methods for the jamo lowering hints.
+        "LocalDate" => "java.time.LocalDate",
+        "LocalTime" => "java.time.LocalTime",
+        "LocalDateTime" => "java.time.LocalDateTime",
+        "Instant" => "java.time.Instant",
+        "Duration" => "java.time.Duration",
+        "Period" => "java.time.Period",
+        "ZoneId" => "java.time.ZoneId",
+        "ZoneOffset" => "java.time.ZoneOffset",
+        "DayOfWeek" => "java.time.DayOfWeek",
+        "Month" => "java.time.Month",
+        "DateTimeFormatter" => "java.time.format.DateTimeFormatter",
+        "Path" => "java.nio.file.Path",
+        "Paths" => "java.nio.file.Paths",
+        "Files" => "java.nio.file.Files",
+        "URI" => "java.net.URI",
+        "URL" => "java.net.URL",
+        "InetSocketAddress" => "java.net.InetSocketAddress",
+        "ServerSocket" => "java.net.ServerSocket",
+        "Socket" => "java.net.Socket",
+        "HttpURLConnection" => "java.net.HttpURLConnection",
+        "HttpsURLConnection" => "javax.net.ssl.HttpsURLConnection",
+        "OutputStream" => "java.io.OutputStream",
+        "InputStream" => "java.io.InputStream",
+        "Locale" => "java.util.Locale",
+        "Currency" => "java.util.Currency",
+        "DriverManager" => "java.sql.DriverManager",
+        "Connection" => "java.sql.Connection",
+        "Statement" => "java.sql.Statement",
+        "PreparedStatement" => "java.sql.PreparedStatement",
+        "ResultSet" => "java.sql.ResultSet",
         other => other,
     }
     .to_string()
@@ -432,6 +464,44 @@ impl TypeTable {
     pub fn lookup_static(&self, cls: &str, name: &str, argc: usize) -> Option<ExtMethod> {
         let ent = self.classes.get(cls)?;
         ent.methods.get(name)?.iter().find(|m| m.params.len() == argc).cloned()
+    }
+    /// Variadic-tolerant static lookup: a JDK method whose trailing parameter is an array
+    /// (`String...`, `OpenOption...`, `FileAttribute...`) matches `argc >= fixed - 1`.
+    pub fn lookup_static_varargs(&self, cls: &str, name: &str, argc: usize) -> Option<ExtMethod> {
+        let ent = self.classes.get(cls)?;
+        ent.methods.get(name)?.iter().find(|m| {
+            let n = m.params.len();
+            if n == 0 || argc + 1 < n { return false; }
+            let last_arr = matches!(m.params.last(), Some(TyInfo::Array(_)));
+            last_arr && argc >= n - 1
+        }).cloned()
+    }
+    pub fn lookup_method_varargs(&self, cls: &str, name: &str, argc: usize) -> Option<(ExtClass, ExtMethod)> {
+        let mut seen: Vec<String> = Vec::new();
+        self.lookup_method_varargs_rec(cls, name, argc, &mut seen)
+    }
+    fn lookup_method_varargs_rec(&self, cls: &str, name: &str, argc: usize, seen: &mut Vec<String>) -> Option<(ExtClass, ExtMethod)> {
+        if seen.iter().any(|c| c == cls) { return None; }
+        seen.push(cls.to_string());
+        let ent = self.classes.get(cls)?;
+        if let Some(ms) = ent.methods.get(name) {
+            if let Some(m) = ms.iter().find(|m| {
+                let n = m.params.len();
+                if n == 0 || argc + 1 < n { return false; }
+                matches!(m.params.last(), Some(TyInfo::Array(_))) && argc >= n - 1
+            }) { return Some((ent.clone(), m.clone())); }
+        }
+        if let Some(sup) = &ent.super_ty {
+            if let TyInfo::Class(sn, _) = sup {
+                if let Some(r) = self.lookup_method_varargs_rec(sn, name, argc, seen) { return Some(r); }
+            }
+        }
+        for ifc in &ent.ifaces {
+            if let TyInfo::Class(in_, _) = ifc {
+                if let Some(r) = self.lookup_method_varargs_rec(in_, name, argc, seen) { return Some(r); }
+            }
+        }
+        None
     }
     /// Resolve a functional interface (SAM): returns `(params, ret)` in terms of the interface's
     /// type parameters (usually the single method).
@@ -1095,6 +1165,14 @@ impl<'a> Ctx<'a> {
             if let Some(m) = self.table.lookup_static(&owner_q, method, args.len()).or_else(|| self.table.lookup_method(&owner_q, method, args.len()).map(|(_, m)| m)) {
                 return self.invoke_ext(&owner_q, None, &m, args, expected);
             }
+            // Static JDK calls with variadic trailing parameters (`Paths.get(String, String...)`,
+            // `Files.writeString(Path, CharSequence, OpenOption...)`): match up to the non-varargs
+            // arity; the semantic result is the declared return class.
+            if let Some(m) = self.table.lookup_static_varargs(&owner_q, method, args.len())
+                .or_else(|| self.table.lookup_method_varargs(&owner_q, method, args.len()).map(|(_, m)| m))
+            {
+                return self.invoke_ext(&owner_q, None, &m, args, expected);
+            }
             // enum-like / user class statics
             if let Some(sd) = self.find_struct(owner) {
                 if let Some(m) = sd.methods.iter().find(|m| m.name == method && m.params.len() == args.len()) {
@@ -1607,6 +1685,19 @@ pub fn emitter_class_of(t: &TyInfo) -> Option<String> {
                     | "ConcurrentLinkedDeque" | "ReentrantLock" | "Semaphore" | "TimeUnit"
                     | "ExecutorService" | "Future" | "ThreadPoolExecutor" | "ScheduledExecutorService" => Some(simple.to_string()),
                     "Entry" | "Map$Entry" => Some(String::from("MapEntry")),
+                    // java.time / java.nio.file / java.net / java.sql / java.io: the emitter
+                    // dispatches these through its own class tables (jamo_time_*/jamo_net_*/
+                    // jamo_jdbc_*), so emit the simple class name with its expected prefix.
+                    "LocalDate" | "LocalTime" | "LocalDateTime" | "Instant" | "Duration" | "Period"
+                    | "DateTimeFormatter" | "DayOfWeek" | "Month" | "ZoneId" | "ZoneOffset" => Some(alloc::format!("java/time/{}", simple)),
+                    "Path" | "Paths" | "Files" => Some(alloc::format!("java/nio/file/{}", simple)),
+                    "URI" | "URL" | "InetSocketAddress" | "ServerSocket" | "Socket"
+                    | "HttpURLConnection" | "URLConnection" => Some(alloc::format!("java/net/{}", simple)),
+                    "HttpsURLConnection" => Some(String::from("java/net/HttpsURLConnection")),
+                    "OutputStream" | "InputStream" => Some(alloc::format!("java/io/{}", simple)),
+                    "Locale" | "Currency" => Some(alloc::format!("java/util/{}", simple)),
+                    "DriverManager" | "Connection" | "Statement" | "PreparedStatement" | "ResultSet"
+                    | "Date" | "Time" | "Timestamp" => Some(alloc::format!("java/sql/{}", simple)),
                     _ => Some(alloc::format!("java/util/{}", simple)),
                 }
             } else {

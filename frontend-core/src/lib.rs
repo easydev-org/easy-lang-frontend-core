@@ -4794,7 +4794,9 @@ fn jamo_jdbc_method_result(cls: &str, m: &str) -> Option<&'static str> {
 
 /// Semantic-analysis-driven lowering: a variable's class inferred by `semantic::Analysis`
 /// (normalized for JDK generic/nested spellings: `Map$Entry` -> `MapEntry`, `Iterator`/`ListIterator`,
-/// `Set`/`Deque`/`ArrayDeque`/`Queue`/`Stack`, `Thread.Builder.OfVirtual` -> `VirtualBuilder`)
+/// `Set`/`Deque`/`ArrayDeque`/`Queue`/`Stack`, `Thread.Builder.OfVirtual` -> `VirtualBuilder`;
+/// package prefixes `java/time/`, `java/nio/file/`, `java/net/`, `java/sql/`, `java/io/` are
+/// stripped to the emitter's simple class names)
 /// (`emit_type_hints`) overrides the emitter's heuristic tables for `var_types`, so method
 /// dispatch on params, locals, loop variables and lambda parameters follows the shared
 /// semantic layer rather than ad-hoc expression heuristics. Heuristic recording still runs for
@@ -4808,7 +4810,14 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
                 // The semantic layer's `Iterator`/`ListIterator` are JDK interfaces; the emitter's
                 // internal hosted cursor protocol uses the simple names `Iterator`/`ListIterator`
                 // so keep those (the semantic class is `java.util.Iterator` → `java/util/Iterator`).
-                let norm = match cls.as_str() {
+                // java.time / java.nio.file / java.net / java.sql / java.io classes are dispatched
+                // by their simple class name (the emitter's jamo_time_*/jamo_net_*/jamo_jdbc_*
+                // tables); strip the semantic layer's package prefix.
+                let stripped: String = ["java/time/", "java/nio/file/", "java/net/", "java/sql/", "java/io/"]
+                    .iter().find_map(|p| cls.strip_prefix(p)).map(|r| r.to_string()).unwrap_or_default();
+                let norm = if !stripped.is_empty() {
+                    stripped.as_str()
+                } else { match cls.as_str() {
                     "Thread.Builder.OfVirtual" | "java/lang/Thread$Builder$OfVirtual" | "Thread.Builder" | "OfVirtual" | "VirtualBuilder" => "VirtualBuilder",
                     // `Map.Entry<K,V>` is represented as `java/util/Map$Entry` (nested class name);
                     // the emitter dispatches entry methods through the `MapEntry` class path.
@@ -4821,7 +4830,7 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
                     "java/util/Deque" => "Deque",
                     "java/util/ArrayDeque" => "ArrayDeque",
                     _ => cls.as_str(),
-                };
+                } };
                 // Keep a concrete constructed/declared collection class (e.g. `HashSet` from
                 // `new HashSet<>()`, `ArrayDeque` for `Deque`), which carries host-specific
                 // dispatch, when the semantic type is only its interface (`Set`/`List`/`Map`/
@@ -5623,7 +5632,8 @@ fn jamo_time_method_result(cls: &str, m: &str) -> Option<&'static str> {
             _ => return None,
         },
         "Period" => match m {
-            "plus" | "minus" | "negated" | "multipliedBy" | "withYears" | "withMonths" | "withDays" | "normalized" => "Period",
+            "plus" | "minus" | "negated" | "multipliedBy" | "withYears" | "withMonths" | "withDays" | "normalized"
+            | "plusDays" | "minusDays" | "plusMonths" | "minusMonths" | "plusYears" | "minusYears" => "Period",
             _ => return None,
         },
         "DayOfWeek" | "Month" => match m { "plus" | "minus" => if cls == "DayOfWeek" { "DayOfWeek" } else { "Month" }, _ => return None },
@@ -5641,7 +5651,9 @@ fn jamo_time_class_of(em: &Emitter, e: &Expr) -> Option<String> {
             jamo_time_simple(&simple).map(|x| String::from(x))
         }
         Expr::Call(n, _) => jamo_time_factory_class(n).map(String::from),
-        Expr::Method(r, m, _) if m == "getDayOfWeek" || m == "getMonth" || m == "toLocalDate" || m == "toLocalTime" || m == "atStartOfDay" || m == "atTime" || m == "resolve" || m == "getParent" || m == "getFileName" || m == "plus" || m == "minus" || m == "negated" || m == "abs" || m == "multipliedBy" || m == "dividedBy" || m == "plusDays" || m == "minusDays" || m == "plusHours" || m == "minusHours" || m == "plusMinutes" || m == "minusMinutes" || m == "plusSeconds" || m == "minusSeconds" => {
+        Expr::Method(r, m, _) => {
+            // Chained java.time / path method results: consult the receiver's class and the
+            // method-result table (covers plusDays/plusMonths/plusMillis/resolve/...).
             let rc = jamo_time_class_of(em, r)?;
             jamo_time_method_result(&rc, m).map(String::from)
         }
@@ -5880,6 +5892,10 @@ fn jamo_time_method(em: &Emitter, b: &mut FnBuilder, cls: &str, mname: &str, rec
         },
         "Period" => match mname {
             "getYears" | "getMonths" | "getDays" if av.is_empty() => return Ok(Some(obj_call(b, "java/time/Period", mname, "()I", &[], Ty::I64))),
+            "plusDays" | "minusDays" | "plusMonths" | "minusMonths" | "plusYears" | "minusYears" if av.len() == 1 =>
+                return Ok(Some(obj_call(b, "java/time/Period", mname, "(J)Ljava/time/Period;", &av[..1], Ty::I64))),
+            "withYears" | "withMonths" | "withDays" if av.len() == 1 =>
+                return Ok(Some(obj_call(b, "java/time/Period", mname, "(I)Ljava/time/Period;", &av[..1], Ty::I64))),
             "plus" | "minus" if av.len() == 1 =>
                 return Ok(Some({ let _ba = boxed_args(b); obj_call(b, "java/time/Period", mname, "(Ljava/time/temporal/TemporalAmount;)Ljava/time/Period;", &_ba, Ty::I64) })),
             "negated" | "normalized" if av.is_empty() => return Ok(Some(obj_call(b, "java/time/Period", mname, "()Ljava/time/Period;", &[], Ty::I64))),
