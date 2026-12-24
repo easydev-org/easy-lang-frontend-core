@@ -6164,6 +6164,9 @@ fn jamo_time_method(em: &Emitter, b: &mut FnBuilder, cls: &str, mname: &str, rec
             "close" if av.is_empty() => { obj_call(b, "java/nio/channels/FileChannel", "close", "()V", &[], Ty::Unit); return Ok(Some(b.const_i64(0))); }
             "isOpen" if av.is_empty() => return Ok(Some(obj_call(b, "java/nio/channels/FileChannel", "isOpen", "()Z", &[], Ty::Bool))),
             "register" if av.len() >= 2 => return Ok(Some(obj_call(b, "java/nio/channels/FileChannel", "register", "(Ljava/nio/channels/Selector;I)Ljava/nio/channels/SelectionKey;", &av[..2], Ty::I64))),
+            "transferTo" if av.len() == 3 => return Ok(Some(obj_call(b, "java/nio/channels/FileChannel", "transferTo", "(JJLjava/nio/channels/WritableByteChannel;)J", &av[..3], Ty::I64))),
+            "transferFrom" if av.len() == 3 => return Ok(Some(obj_call(b, "java/nio/channels/FileChannel", "transferFrom", "(Ljava/nio/channels/ReadableByteChannel;JJ)J", &av[..3], Ty::I64))),
+            "map" if av.len() >= 3 => return Ok(Some(obj_call(b, "java/nio/channels/FileChannel", "map", "(Ljava/nio/channels/FileChannel$MapMode;JJ)Ljava/nio/MappedByteBuffer;", &av[..3], Ty::I64))),
             _ => {}
         },
         "SelectionKey" => match mname {
