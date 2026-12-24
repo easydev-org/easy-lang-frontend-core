@@ -2501,6 +2501,14 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
             }).collect();
             if vals.iter().any(|v| v.is_some()) { func.defaults = vals; }
         }
+        // Semantic parameter type names (declared struct/class params) for backends that lower
+        // by-value aggregates (`struct P p` -> param_types[k] = "P").
+        if !f.params.is_empty() {
+            let ptys: alloc::vec::Vec<String> = f.params.iter().map(|(pn, _)| {
+                em.var_type_names.get(pn).cloned().unwrap_or_default()
+            }).collect();
+            if ptys.iter().any(|t| !t.is_empty()) { func.param_types = ptys; }
+        }
         pb.add(func);
     }
     // Preserve semantic type metadata from the frontend for backends/optimizers: user types
