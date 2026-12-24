@@ -1606,7 +1606,7 @@ pub fn emitter_class_of(t: &TyInfo) -> Option<String> {
                     | "ConcurrentLinkedQueue" | "LinkedBlockingQueue" | "ArrayBlockingQueue"
                     | "ConcurrentLinkedDeque" | "ReentrantLock" | "Semaphore" | "TimeUnit"
                     | "ExecutorService" | "Future" | "ThreadPoolExecutor" | "ScheduledExecutorService" => Some(simple.to_string()),
-                    "Entry" => Some(String::from("MapEntry")),
+                    "Entry" | "Map$Entry" => Some(String::from("MapEntry")),
                     _ => Some(alloc::format!("java/util/{}", simple)),
                 }
             } else {

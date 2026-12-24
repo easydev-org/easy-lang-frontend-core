@@ -4793,6 +4793,8 @@ fn jamo_jdbc_method_result(cls: &str, m: &str) -> Option<&'static str> {
 }
 
 /// Semantic-analysis-driven lowering: a variable's class inferred by `semantic::Analysis`
+/// (normalized for JDK generic/nested spellings: `Map$Entry` -> `MapEntry`, `Iterator`/`ListIterator`,
+/// `Set`/`Deque`/`ArrayDeque`/`Queue`/`Stack`, `Thread.Builder.OfVirtual` -> `VirtualBuilder`)
 /// (`emit_type_hints`) overrides the emitter's heuristic tables for `var_types`, so method
 /// dispatch on params, locals, loop variables and lambda parameters follows the shared
 /// semantic layer rather than ad-hoc expression heuristics. Heuristic recording still runs for
@@ -4808,6 +4810,11 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
                 // so keep those (the semantic class is `java.util.Iterator` → `java/util/Iterator`).
                 let norm = match cls.as_str() {
                     "Thread.Builder.OfVirtual" | "java/lang/Thread$Builder$OfVirtual" | "Thread.Builder" | "OfVirtual" | "VirtualBuilder" => "VirtualBuilder",
+                    // `Map.Entry<K,V>` is represented as `java/util/Map$Entry` (nested class name);
+                    // the emitter dispatches entry methods through the `MapEntry` class path.
+                    "java/util/Map$Entry" | "java/util/Map.Entry" | "java/util/Entry" | "Map$Entry" | "Entry" => "MapEntry",
+                    "java/util/Queue" => "Queue",
+                    "java/util/Stack" => "java/util/Stack",
                     "java/util/Iterator" => "Iterator",
                     "java/util/ListIterator" => "ListIterator",
                     "java/util/Set" => "Set",
@@ -4821,7 +4828,7 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
                 // `Collection`/`Deque`).
                 let cur = em.var_types.borrow().get(var).cloned();
                 let concrete = cur.as_deref().map(|c| matches!(c.rsplit('/').next().unwrap_or(c), "HashSet" | "LinkedHashSet" | "TreeSet" | "ArrayList" | "HashMap" | "TreeMap" | "LinkedHashMap" | "ArrayDeque" | "Deque" | "LinkedList" | "ConcurrentHashMap" | "CopyOnWriteArrayList")).unwrap_or(false);
-                if concrete && matches!(norm, "Set" | "List" | "Map" | "Collection" | "Deque" | "java/util/List" | "java/util/Set" | "java/util/Map" | "java/util/Collection") { return; }
+                if concrete && matches!(norm, "Set" | "List" | "Map" | "Collection" | "Deque" | "Queue" | "java/util/List" | "java/util/Set" | "java/util/Map" | "java/util/Collection") { return; }
                 // Specialised host handles (e.g. `__JavaList` for `Files.readAllLines`) carry their
                 // own dispatch protocol; keep them instead of collapsing to the interface name.
                 if cur.as_deref().map(|c| c.starts_with("__")).unwrap_or(false) { return; }
@@ -4963,8 +4970,9 @@ fn record_var_class_inner(em: &Emitter, var: &str, rhs: &Expr) {
                     | "AtomicInteger" | "AtomicLong" | "AtomicBoolean" | "AtomicReference" | "CountDownLatch"
                     | "ConcurrentHashMap" | "CopyOnWriteArrayList" | "CopyOnWriteArraySet" | "ConcurrentLinkedQueue"
                     | "LinkedBlockingQueue" | "ArrayBlockingQueue" | "ConcurrentLinkedDeque" | "ReentrantLock" | "Semaphore"
-                    | "Stream" | "IntStream" | "HashSet" | "LinkedHashSet" | "TreeSet" | "ArrayDeque" | "Deque") {
-                    let cls = if simple == "Entry" { "MapEntry" } else { simple };
+                    | "Stream" | "IntStream" | "HashSet" | "LinkedHashSet" | "TreeSet" | "ArrayDeque" | "Deque"
+                    | "Stack" | "Queue" | "PriorityQueue") {
+                    let cls = if simple == "Entry" || simple == "Map$Entry" { "MapEntry" } else { simple };
                     em.var_types.borrow_mut().insert(var.to_string(), String::from(cls));
                 }
             }
@@ -7839,7 +7847,27 @@ fn emit_host_jvm_method(
             _ => {}
         }
     }
-    if matches!(rc, "ArrayDeque" | "Deque" | "LinkedList") && !matches!(rc, "LinkedList") {
+    if rc == "Stack" || rc == "java/util/Stack" {
+        let owner = "java/util/Stack";
+        match name {
+            "push" if av.len() == 1 => {
+                let a = jvm_box_arg(em, b, &margs[0], av[0]);
+                return Ok(Some(b.call_extern(&jvm_sym_obj(owner, "push", "(Ljava/lang/Object;)Ljava/lang/Object;"), &[recv, a], Ty::I64)));
+            }
+            "pop" if av.is_empty() => {
+                let raw = b.call_extern(&jvm_sym_obj(owner, "pop", "()Ljava/lang/Object;"), &[recv], Ty::I64);
+                return Ok(Some(b.call_extern("ext/jvm/unbox(J)J", &[raw], Ty::I64)));
+            }
+            "peek" if av.is_empty() => {
+                let raw = b.call_extern(&jvm_sym_obj(owner, "peek", "()Ljava/lang/Object;"), &[recv], Ty::I64);
+                return Ok(Some(b.call_extern("ext/jvm/unbox(J)J", &[raw], Ty::I64)));
+            }
+            "empty" | "isEmpty" if av.is_empty() => return Ok(Some(b.call_extern(&jvm_sym_obj(owner, "isEmpty", "()Z"), &[recv], Ty::Bool))),
+            "size" if av.is_empty() => return Ok(Some(b.call_extern(&jvm_sym_obj(owner, "size", "()I"), &[recv], Ty::I64))),
+            _ => {}
+        }
+    }
+    if rc == "Queue" || rc == "Deque" || matches!(rc, "ArrayDeque" | "Deque" | "LinkedList") && !matches!(rc, "LinkedList") {
         let owner = "java/util/ArrayDeque";
         match name {
             "addFirst" | "addLast" | "add" | "push" if av.len() == 1 => {
@@ -7848,8 +7876,8 @@ fn emit_host_jvm_method(
                 let d = if m == "add" { "(Ljava/lang/Object;)Z" } else { "(Ljava/lang/Object;)V" };
                 return Ok(Some(b.call_extern(&jvm_sym_obj(owner, m, d), &[recv, a], Ty::Unit)));
             }
-            "peekFirst" | "peekLast" | "pollFirst" | "pollLast" | "removeFirst" | "removeLast" | "getFirst" | "getLast" | "pop" if av.is_empty() => {
-                let m = match name { "getFirst" => "peekFirst", "getLast" => "peekLast", "pop" => "pollFirst", other => other };
+            "peekFirst" | "peekLast" | "pollFirst" | "pollLast" | "removeFirst" | "removeLast" | "getFirst" | "getLast" | "pop" | "peek" | "poll" | "remove" if av.is_empty() => {
+                let m = match name { "getFirst" | "peek" => "peekFirst", "getLast" => "peekLast", "pop" | "poll" | "remove" => "pollFirst", other => other };
                 let raw = b.call_extern(&jvm_sym_obj(owner, m, "()Ljava/lang/Object;"), &[recv], Ty::I64);
                 return Ok(Some(b.call_extern("ext/jvm/unbox(J)J", &[raw], Ty::I64)));
             }
@@ -8450,6 +8478,21 @@ fn emit_builtin_method(
                 // jamo: List.subList(from, to) -> copy of the range [from, to).
                 "subList" if av.len() == 2 && em.host_jvm && !em.kotlin => {
                     return Ok(Some(emit_list_slice(em, b, recv, av[0], av[1])?));
+                }
+                // jamo: `Queue`/`Deque` backed by an internal list (`new LinkedList<>()`):
+                // peek/poll/remove at the head (or tail for *Last), mutating the receiver local.
+                "peek" if em.host_jvm && av.is_empty() => {
+                    let z = b.const_i64(0);
+                    return Ok(Some(b.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, z])));
+                }
+                "poll" | "remove" if em.host_jvm && av.is_empty() => {
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let one = b.const_i64(1);
+                    let z = b.const_i64(0);
+                    let elem = b.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, z]);
+                    let rest = b.coll_op(easy_lang_ir::CollOp::Slice, &[recv, one, n]);
+                    if let Expr::Var(v) = recv_expr { b.define(v, rest); }
+                    return Ok(Some(elem));
                 }
                 "add" | "push" | "append" | "Add" | "push_back" | "pushBack" | "AddLast" | "addLast" => {
                     if av.len() != 1 { return Ok(None); }
@@ -16896,12 +16939,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     let sym = js_sym_new(tyname);
                     return Ok(b.call_extern(&sym, &[], Ty::Unit));
                 }
-                if em.host_jvm && matches!(tyname, "HashSet" | "LinkedHashSet" | "TreeSet" | "ArrayDeque" | "Deque") {
+                if em.host_jvm && matches!(tyname, "HashSet" | "LinkedHashSet" | "TreeSet" | "ArrayDeque" | "Deque" | "Stack" | "Queue" | "PriorityQueue") {
                     let real = match tyname {
                         "HashSet" => "java/util/HashSet",
                         "LinkedHashSet" => "java/util/LinkedHashSet",
                         "TreeSet" => "java/util/TreeSet",
-                        "ArrayDeque" | "Deque" => "java/util/ArrayDeque",
+                        "ArrayDeque" | "Deque" | "Queue" => "java/util/ArrayDeque",
+                        "Stack" => "java/util/Stack",
+                        "PriorityQueue" => "java/util/PriorityQueue",
                         _ => "java/util/HashSet",
                     };
                     let sym = jvm_sym_new(real, "()V");
@@ -17004,6 +17049,8 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         "ReentrantLock" => Some("java/util/concurrent/locks/ReentrantLock"),
                         "Semaphore" => Some("java/util/concurrent/Semaphore"),
                         "ThreadLocal" => Some("java/lang/ThreadLocal"),
+                        "Stack" => Some("java/util/Stack"),
+                        "Queue" | "PriorityQueue" => Some("java/util/PriorityQueue"),
                         _ => None,
                     };
                     if let Some(owner) = conc_owner {
@@ -18090,6 +18137,17 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
             // A call to a standard class name (`ValueError()`, `RuntimeException("x")`) is a
             // construction: a fieldless object tagged with that class (tag drives catch matching).
+            if em.host_jvm && matches!(target.as_str(), "Stack" | "Queue" | "PriorityQueue") {
+                // java.util.Stack / Queue are real JDK collections: construct a JDK handle via the
+                // generic constructor and dispatch methods through the collection path.
+                let owner = match target.as_str() {
+                    "Stack" => "java/util/Stack",
+                    "Queue" | "PriorityQueue" => "java/util/PriorityQueue",
+                    _ => "java/util/ArrayDeque",
+                };
+                let obj = b.call_extern(&jvm_sym_new(owner, "()V"), &[], Ty::I64);
+                return Ok(obj);
+            }
             if is_std_class(&target) && !em.fns.contains_key(&target) && !em.methods.contains_key(&target) {
                 return Ok(b.new_obj(&[]));
             }
