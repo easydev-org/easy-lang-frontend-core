@@ -2371,7 +2371,18 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     let mut pb = ProgramBuilder::new();
     em.funcs = ordered.clone();
     for f in &ordered {
-        let func = emit_func(&em, f)?;
+        let mut func = emit_func(&em, f)?;
+        // Propagate literal default argument values into the IR Func so backends can expand
+        // omitted call-site arguments (`int b = 5`, Kotlin `fun f(a: Int = 1)`).
+        if !f.defaults.is_empty() {
+            let vals: alloc::vec::Vec<Option<i64>> = f.defaults.iter().map(|d| match d {
+                Some(Expr::Int(n)) => Some(*n),
+                Some(Expr::Bool(v)) => Some(if *v { 1 } else { 0 }),
+                Some(Expr::Neg(inner)) => match &**inner { Expr::Int(n) => Some(-*n), _ => None },
+                _ => None,
+            }).collect();
+            if vals.iter().any(|v| v.is_some()) { func.defaults = vals; }
+        }
         pb.add(func);
     }
     // Preserve semantic type metadata from the frontend for backends/optimizers: user types
