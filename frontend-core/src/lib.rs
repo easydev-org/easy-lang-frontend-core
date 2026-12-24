@@ -5747,6 +5747,8 @@ fn jamo_time_simple(c: &str) -> Option<&'static str> {
         "Instant" => "Instant", "Duration" => "Duration", "Period" => "Period",
         "DateTimeFormatter" => "DateTimeFormatter", "DayOfWeek" => "DayOfWeek", "Month" => "Month",
         "Path" => "Path", "ZoneId" | "ZoneOffset" => "ZoneId", "LocalDate>" => "LocalDate",
+        "Selector" => "Selector", "SocketChannel" => "SocketChannel", "ServerSocketChannel" => "ServerSocketChannel",
+        "FileChannel" => "FileChannel", "SelectionKey" => "SelectionKey",
         _ => return None,
     })
 }
@@ -5764,6 +5766,10 @@ fn jamo_time_factory_class(n: &str) -> Option<&'static str> {
         "DayOfWeek.of" => "DayOfWeek", "Month.of" => "Month",
         "Paths.get" | "Path.of" | "Files.writeString" | "Files.createDirectories" | "Files.createDirectory" | "Files.createFile" | "Files.createTempFile" | "Files.createTempDirectory" => "Path",
         "Files.readAllLines" => "__JavaList",
+        "Selector.open" => "Selector",
+        "SocketChannel.open" => "SocketChannel",
+        "ServerSocketChannel.open" => "ServerSocketChannel",
+        "FileChannel.open" => "FileChannel",
         _ => return None,
     })
 }
@@ -5801,6 +5807,11 @@ fn jamo_time_method_result(cls: &str, m: &str) -> Option<&'static str> {
         },
         "DayOfWeek" | "Month" => match m { "plus" | "minus" => if cls == "DayOfWeek" { "DayOfWeek" } else { "Month" }, _ => return None },
         "Path" => match m { "resolve" | "getParent" | "getFileName" | "normalize" | "toAbsolutePath" | "toRealPath" => "Path", _ => return None },
+        "Selector" => match m { "selectedKeys" | "keys" => "List", _ => return None },
+        "SelectionKey" => match m { "channel" => "SocketChannel", _ => return None },
+        "SocketChannel" => match m { "socket" => "Socket", _ => return None },
+        "ServerSocketChannel" => match m { "accept" => "SocketChannel", "socket" => "ServerSocket", "getLocalAddress" => "InetSocketAddress", _ => return None },
+        "FileChannel" => match m { "position" | "size" | "write" | "read" => "FileChannel", _ => return None },
         _ => return None,
     })
 }
@@ -5926,6 +5937,37 @@ fn jamo_time_static(em: &Emitter, b: &mut FnBuilder, cls: &str, q: &str, args: &
         ("Path", "of") if !args.is_empty() => {
             let v = args_all(b)?;
             return Ok(Some(call_static(b, "java/nio/file/Path", "of", "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;", &v, Ty::I64)));
+        }
+        ("Selector", "open") if args.is_empty() => {
+            return Ok(Some(call_static(b, "java/nio/channels/Selector", "open", "()Ljava/nio/channels/Selector;", &[], Ty::I64)));
+        }
+        ("ServerSocketChannel", "open") if args.is_empty() => {
+            return Ok(Some(call_static(b, "java/nio/channels/ServerSocketChannel", "open", "()Ljava/nio/channels/ServerSocketChannel;", &[], Ty::I64)));
+        }
+        ("SocketChannel", "open") if args.is_empty() => {
+            return Ok(Some(call_static(b, "java/nio/channels/SocketChannel", "open", "()Ljava/nio/channels/SocketChannel;", &[], Ty::I64)));
+        }
+        ("SocketChannel", "open") if args.len() == 1 => {
+            let v = args_all(b)?;
+            return Ok(Some(call_static(b, "java/nio/channels/SocketChannel", "open", "(Ljava/net/SocketAddress;)Ljava/nio/channels/SocketChannel;", &v, Ty::I64)));
+        }
+        ("FileChannel", "open") if args.len() >= 1 => {
+            // OpenOption varargs: encode the option values as integers (CREATE=1, WRITE=2, READ=4, TRUNCATE_EXISTING=8, APPEND=16).
+            let pv = emit_expr(em, b, &args[0])?;
+            let mut opts: i64 = 0;
+            for a in &args[1..] {
+                if let Expr::Field(base, f) = a {
+                    if matches!(&**base, Expr::Var(v) if v == "StandardOpenOption") {
+                        opts |= match f.as_str() {
+                            "READ" => 4, "WRITE" => 2, "CREATE" => 1, "TRUNCATE_EXISTING" => 8, "APPEND" => 16,
+                            "CREATE_NEW" => 32, "DELETE_ON_CLOSE" => 64, "SPARSE" => 128, "SYNC" => 256, "DSYNC" => 512,
+                            _ => 0,
+                        };
+                    }
+                }
+            }
+            let oreg = b.const_i64(opts);
+            return Ok(Some(call_static(b, "java/nio/channels/FileChannel", "open", "(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;", &[pv, oreg], Ty::I64)));
         }
         ("Files", "exists") if args.len() == 1 => {
             let v = args_all(b)?;
@@ -6076,6 +6118,59 @@ fn jamo_time_method(em: &Emitter, b: &mut FnBuilder, cls: &str, mname: &str, rec
         "Month" => match mname {
             "getValue" if av.is_empty() => return Ok(Some(obj_call(b, "java/time/Month", "getValue", "()I", &[], Ty::I64))),
             "name" | "toString" if av.is_empty() => return Ok(Some(obj_call(b, "java/time/Month", "name", "()Ljava/lang/String;", &[], Ty::Str))),
+            _ => {}
+        },
+        "Selector" => match mname {
+            "isOpen" if av.is_empty() => return Ok(Some(obj_call(b, "java/nio/channels/Selector", "isOpen", "()Z", &[], Ty::Bool))),
+            "select" if av.len() == 1 => return Ok(Some(obj_call(b, "java/nio/channels/Selector", "select", "(J)I", &av[..1], Ty::I64))),
+            "selectNow" if av.is_empty() => return Ok(Some(obj_call(b, "java/nio/channels/Selector", "selectNow", "()I", &[], Ty::I64))),
+            "selectedKeys" | "keys" if av.is_empty() => return Ok(Some(obj_call(b, "java/nio/channels/Selector", mname, "()Ljava/util/Set;", &[], Ty::I64))),
+            "wakeup" | "close" if av.is_empty() => { obj_call(b, "java/nio/channels/Selector", mname, "()V", &[], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            _ => {}
+        },
+        "SocketChannel" => match mname {
+            "connect" if av.len() == 1 => return Ok(Some(obj_call(b, "java/nio/channels/SocketChannel", "connect", "(Ljava/net/SocketAddress;)Z", &av[..1], Ty::Bool))),
+            "write" if av.len() == 1 => return Ok(Some(obj_call(b, "java/nio/channels/SocketChannel", "write", "(Ljava/nio/ByteBuffer;)I", &av[..1], Ty::I64))),
+            "read" if av.len() == 1 => return Ok(Some(obj_call(b, "java/nio/channels/SocketChannel", "read", "(Ljava/nio/ByteBuffer;)I", &av[..1], Ty::I64))),
+            "configureBlocking" if av.len() == 1 => { obj_call(b, "java/nio/channels/SocketChannel", "configureBlocking", "(Z)V", &av[..1], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            "isBlocking" if av.is_empty() => return Ok(Some(obj_call(b, "java/nio/channels/SocketChannel", "isBlocking", "()Z", &[], Ty::Bool))),
+            "isConnected" | "isOpen" if av.is_empty() => return Ok(Some(obj_call(b, "java/nio/channels/SocketChannel", mname, "()Z", &[], Ty::Bool))),
+            "close" | "shutdownOutput" | "shutdownInput" if av.is_empty() => { obj_call(b, "java/nio/channels/SocketChannel", mname, "()V", &[], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            "socket" if av.is_empty() => return Ok(Some(obj_call(b, "java/nio/channels/SocketChannel", "socket", "()Ljava/net/Socket;", &[], Ty::I64))),
+            "getRemoteAddress" | "getLocalAddress" if av.is_empty() => return Ok(Some(obj_call(b, "java/nio/channels/SocketChannel", mname, "()Ljava/net/SocketAddress;", &[], Ty::I64))),
+            "register" if av.len() >= 2 => return Ok(Some(obj_call(b, "java/nio/channels/SocketChannel", "register", "(Ljava/nio/channels/Selector;I)Ljava/nio/channels/SelectionKey;", &av[..2], Ty::I64))),
+            _ => {}
+        },
+        "ServerSocketChannel" => match mname {
+            "bind" if av.len() == 1 => { obj_call(b, "java/nio/channels/ServerSocketChannel", "bind", "(Ljava/net/SocketAddress;)Ljava/nio/channels/ServerSocketChannel;", &av[..1], Ty::Unit); return Ok(Some(recv)); }
+            "getLocalAddress" if av.is_empty() => return Ok(Some(obj_call(b, "java/nio/channels/ServerSocketChannel", "getLocalAddress", "()Ljava/net/SocketAddress;", &[], Ty::I64))),
+            "accept" if av.is_empty() => return Ok(Some(obj_call(b, "java/nio/channels/ServerSocketChannel", "accept", "()Ljava/nio/channels/SocketChannel;", &[], Ty::I64))),
+            "configureBlocking" if av.len() == 1 => { obj_call(b, "java/nio/channels/ServerSocketChannel", "configureBlocking", "(Z)V", &av[..1], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            "isBlocking" if av.is_empty() => return Ok(Some(obj_call(b, "java/nio/channels/ServerSocketChannel", "isBlocking", "()Z", &[], Ty::Bool))),
+            "isOpen" if av.is_empty() => return Ok(Some(obj_call(b, "java/nio/channels/ServerSocketChannel", "isOpen", "()Z", &[], Ty::Bool))),
+            "close" if av.is_empty() => { obj_call(b, "java/nio/channels/ServerSocketChannel", "close", "()V", &[], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            "socket" if av.is_empty() => return Ok(Some(obj_call(b, "java/nio/channels/ServerSocketChannel", "socket", "()Ljava/net/ServerSocket;", &[], Ty::I64))),
+            "register" if av.len() >= 2 => return Ok(Some(obj_call(b, "java/nio/channels/ServerSocketChannel", "register", "(Ljava/nio/channels/Selector;I)Ljava/nio/channels/SelectionKey;", &av[..2], Ty::I64))),
+            _ => {}
+        },
+        "FileChannel" => match mname {
+            "write" if av.len() == 1 => return Ok(Some(obj_call(b, "java/nio/channels/FileChannel", "write", "(Ljava/nio/ByteBuffer;)I", &av[..1], Ty::I64))),
+            "read" if av.len() == 1 => return Ok(Some(obj_call(b, "java/nio/channels/FileChannel", "read", "(Ljava/nio/ByteBuffer;)I", &av[..1], Ty::I64))),
+            "position" if av.is_empty() => return Ok(Some(obj_call(b, "java/nio/channels/FileChannel", "position", "()J", &[], Ty::I64))),
+            "position" if av.len() == 1 => return Ok(Some(obj_call(b, "java/nio/channels/FileChannel", "position", "(J)Ljava/nio/channels/FileChannel;", &av[..1], Ty::I64))),
+            "size" if av.is_empty() => return Ok(Some(obj_call(b, "java/nio/channels/FileChannel", "size", "()J", &[], Ty::I64))),
+            "truncate" if av.len() == 1 => return Ok(Some(obj_call(b, "java/nio/channels/FileChannel", "truncate", "(J)Ljava/nio/channels/FileChannel;", &av[..1], Ty::I64))),
+            "force" if av.len() == 1 => { obj_call(b, "java/nio/channels/FileChannel", "force", "(Z)V", &av[..1], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            "close" if av.is_empty() => { obj_call(b, "java/nio/channels/FileChannel", "close", "()V", &[], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            "isOpen" if av.is_empty() => return Ok(Some(obj_call(b, "java/nio/channels/FileChannel", "isOpen", "()Z", &[], Ty::Bool))),
+            "register" if av.len() >= 2 => return Ok(Some(obj_call(b, "java/nio/channels/FileChannel", "register", "(Ljava/nio/channels/Selector;I)Ljava/nio/channels/SelectionKey;", &av[..2], Ty::I64))),
+            _ => {}
+        },
+        "SelectionKey" => match mname {
+            "channel" if av.is_empty() => return Ok(Some(obj_call(b, "java/nio/channels/SelectionKey", "channel", "()Ljava/nio/channels/SelectableChannel;", &[], Ty::I64))),
+            "isAcceptable" | "isReadable" | "isWritable" | "isConnectable" if av.is_empty() => return Ok(Some(obj_call(b, "java/nio/channels/SelectionKey", mname, "()Z", &[], Ty::Bool))),
+            "readyOps" | "interestOps" if av.is_empty() => return Ok(Some(obj_call(b, "java/nio/channels/SelectionKey", mname, "()I", &[], Ty::I64))),
+            "cancel" | "attachment" if av.is_empty() => { obj_call(b, "java/nio/channels/SelectionKey", mname, "()V", &[], Ty::Unit); return Ok(Some(b.const_i64(0))); }
             _ => {}
         },
         "Path" => match mname {
@@ -7217,7 +7312,7 @@ fn emit_host_jvm_static(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Exp
             _ => {}
         }
     }
-    if matches!(cls, "LocalDate" | "LocalTime" | "LocalDateTime" | "Instant" | "Duration" | "Period" | "DateTimeFormatter" | "DayOfWeek" | "Month" | "Paths" | "Path" | "Files") {
+    if matches!(cls, "LocalDate" | "LocalTime" | "LocalDateTime" | "Instant" | "Duration" | "Period" | "DateTimeFormatter" | "DayOfWeek" | "Month" | "Paths" | "Path" | "Files" | "Selector" | "SocketChannel" | "ServerSocketChannel" | "FileChannel") {
         if let Some(v) = jamo_time_static(em, b, cls, q, args)? { return Ok(Some(v)); }
     }
     if cls == "ByteBuffer" {
@@ -10675,6 +10770,19 @@ fn emit_foreach(em: &Emitter, b: &mut FnBuilder, var: &str, coll: &Expr, body: &
             if m == "entrySet" && matches!(recv_kind_of(em, r), RecvKind::Dict) {
                 em.var_types.borrow_mut().insert(var.to_string(), String::from("MapEntry"));
             }
+            // `for (SelectionKey k : sel.selectedKeys())` / `for (SocketChannel ch : ...)`:
+            // infer the loop variable's class from the iterated collection's element type.
+            if m == "selectedKeys" && jamo_time_class_of(em, r).as_deref() == Some("Selector") {
+                em.var_types.borrow_mut().insert(var.to_string(), String::from("SelectionKey"));
+            }
+        }
+        if em.var_types.borrow().get(var).map(|c| c == "SelectionKey").unwrap_or(false) {
+            // handled below
+        } else if let Some(el) = match coll {
+            Expr::Method(r, m, _) if m == "selectedKeys" || m == "keys" => jamo_time_class_of(em, r).map(|c| if c == "Selector" { String::from("SelectionKey") } else { String::new() }),
+            _ => None,
+        } {
+            if !el.is_empty() { em.var_types.borrow_mut().insert(var.to_string(), el); }
         }
     }
     let mut list = emit_expr(em, b, coll)?;
@@ -18900,7 +19008,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     // Class-qualified JDK static factories parsed as Method on a class name:
                     // `ByteBuffer.allocate(..)`, `ByteBuffer.wrap(..)`, `InetAddress.getByName(..)`,
                     // `Paths.get(..)`, `Duration.ofSeconds(..)`, etc.
-                    if matches!(cn.as_str(), "ByteBuffer" | "InetAddress" | "Paths" | "Files" | "Duration" | "Period" | "Instant" | "LocalDate" | "LocalTime" | "LocalDateTime" | "DateTimeFormatter" | "ZoneId" | "Arrays" | "Collectors" | "Stream" | "IntStream" | "Optional" | "Executors" | "Thread" | "Objects" | "Character" | "Integer" | "Long" | "Double" | "String" | "Math" | "URLEncoder" | "URLDecoder" | "DriverManager" | "Clock" | "ChronoUnit" | "DayOfWeek" | "Month" | "Objects" | "URLEncoder" | "URLDecoder" | "Files" | "Paths" | "Duration" | "Period" | "Instant" | "LocalDate" | "LocalTime" | "LocalDateTime" | "ZoneId" | "UUID" | "Base64" | "MessageDigest" | "Pattern" | "Collections") {
+                    if matches!(cn.as_str(), "ByteBuffer" | "InetAddress" | "Paths" | "Files" | "Duration" | "Period" | "Instant" | "LocalDate" | "LocalTime" | "LocalDateTime" | "DateTimeFormatter" | "ZoneId" | "Arrays" | "Collectors" | "Stream" | "IntStream" | "Optional" | "Executors" | "Thread" | "Objects" | "Character" | "Integer" | "Long" | "Double" | "String" | "Math" | "URLEncoder" | "URLDecoder" | "DriverManager" | "Clock" | "ChronoUnit" | "DayOfWeek" | "Month" | "Objects" | "URLEncoder" | "URLDecoder" | "Files" | "Paths" | "Duration" | "Period" | "Instant" | "LocalDate" | "LocalTime" | "LocalDateTime" | "ZoneId" | "UUID" | "Base64" | "MessageDigest" | "Pattern" | "Collections" | "Selector" | "SocketChannel" | "ServerSocketChannel" | "FileChannel" | "Channels" | "StandardOpenOption" | "StandardSocketOptions" | "SelectionKey") {
                         let call = Expr::Call(alloc::format!("{}.{}", cn, mname), margs.clone());
                         return emit_expr(em, b, &call);
                     }
@@ -20219,6 +20327,30 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
         Expr::Field(a, fname) => {
+            // Java NIO constants used as integer bit masks (`StandardOpenOption.CREATE`,
+            // `SelectionKey.OP_ACCEPT`, `StandardOpenOption.WRITE`, ...).
+            if em.host_jvm {
+                if let Expr::Var(v) = &**a {
+                    let cv: Option<i64> = match (v.as_str(), fname.as_str()) {
+                        ("StandardOpenOption", "READ") => Some(4),
+                        ("StandardOpenOption", "WRITE") => Some(2),
+                        ("StandardOpenOption", "CREATE") => Some(1),
+                        ("StandardOpenOption", "TRUNCATE_EXISTING") => Some(8),
+                        ("StandardOpenOption", "APPEND") => Some(16),
+                        ("StandardOpenOption", "CREATE_NEW") => Some(32),
+                        ("StandardOpenOption", "DELETE_ON_CLOSE") => Some(64),
+                        ("StandardOpenOption", "SYNC") => Some(256),
+                        ("StandardOpenOption", "DSYNC") => Some(512),
+                        ("StandardOpenOption", "SPARSE") => Some(128),
+                        ("SelectionKey", "OP_READ") => Some(1),
+                        ("SelectionKey", "OP_WRITE") => Some(4),
+                        ("SelectionKey", "OP_CONNECT") => Some(8),
+                        ("SelectionKey", "OP_ACCEPT") => Some(16),
+                        _ => None,
+                    };
+                    if let Some(c) = cv { return Ok(b.const_i64(c)); }
+                }
+            }
             // Dart `NativeFinalizer.callback`: the native function pointer word.
             if em.dart && fname == "callback" {
                 if recv_cls_of(em, a).as_deref() == Some("NativeFinalizer") {
