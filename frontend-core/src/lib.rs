@@ -14777,6 +14777,16 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 }
                 return Ok(b.const_i64(0));
             }
+            // Dart deterministic explicit-GC helper for the demo runtime: `gc()` runs one
+            // finalizer collection pass (Dart's `Finalizer` callback timing is not guaranteed by
+            // the VM; our runtime models a GC step that fires every still-attached attachment
+            // once, in attachment order, and clears it — detached attachments never run).
+            if em.dart && name == "gc" && args.is_empty() {
+                let z = b.const_i64(0);
+                let ten = b.const_i64(10);
+                let _ = b.builtin(easy_lang_ir::B::DartFinalizer, &[ten, z, z, z, z, z], Ty::I64);
+                return Ok(b.const_i64(0));
+            }
             // Dart FFI `NativeCallable<Sig>.isolateLocal(cb, exceptionalReturn: v)` -> object
             // `{__addr, __sig, __native_fn, __closed}` backed by a real libffi closure.
             if em.dart && name == "__dart_native_callable" && args.len() == 3 {
