@@ -1033,6 +1033,8 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 letset("__pend", E::List(alloc::vec![v("due"), v("cbox"), v("cont"), v("scope"), v("val"), idx(v("sched"), 3)])),
                 assign("__pendlist", call("__list_push", alloc::vec![idx(v("sched"), 1), v("__pend")])),
                 set(v("sched"), 1, v("__pendlist")),
+                // Wake a driver blocked on the scheduler monitor (worker -> main hand-off).
+                Stmt::ExprStmt(E::Call(String::from("__kt_mon_notify_all"), alloc::vec![v("sched")])),
                 Stmt::ExprStmt(E::Call(String::from("__kt_mon_exit"), alloc::vec![v("sched")])),
                 Stmt::Return(iv(0)),
             ]));
@@ -1069,11 +1071,16 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                         Stmt::ExprStmt(call("__apply", alloc::vec![v("cont"), iv(0)])),
                         Stmt::Return(iv(0)),
                     ], alloc::vec![]),
+                    // Condition-variable wait on the awaited box's monitor: `__coro_settle`
+                    // sets the state and notifies waiters under the same monitor, so the worker
+                    // is woken immediately instead of polling every millisecond.
                     letset("__wguard", iv(0)),
-                    Stmt::While(land(lt(v("__wguard"), iv(2000000)), lor(eq(idx(v("box"), 0), iv(2)), eq(idx(v("box"), 0), iv(3)))), alloc::vec![
+                    Stmt::ExprStmt(E::Call(String::from("__kt_mon_enter"), alloc::vec![v("box")])),
+                    Stmt::While(land(lt(v("__wguard"), iv(400000)), lor(eq(idx(v("box"), 0), iv(2)), eq(idx(v("box"), 0), iv(3)))), alloc::vec![
                         assign("__wguard", add(v("__wguard"), iv(1))),
-                        Stmt::ExprStmt(E::Call(String::from("__kt_sleep"), alloc::vec![iv(1)])),
+                        Stmt::ExprStmt(E::Call(String::from("__kt_mon_wait"), alloc::vec![v("box"), iv(20)])),
                     ]),
+                    Stmt::ExprStmt(E::Call(String::from("__kt_mon_exit"), alloc::vec![v("box")])),
                     Stmt::If(eq(idx(v("box"), 0), iv(1)), alloc::vec![
                         Stmt::ExprStmt(call("__apply", alloc::vec![v("cont"), E::Call(String::from("__box_value"), alloc::vec![v("box")])])),
                     ], alloc::vec![]),
@@ -1204,10 +1211,12 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
             // (e.g. inside a list HOF lambda where the KGP coroutine CPS does not suspend).
             ordered.push(mkfn("__kt_wait_box", alloc::vec![("box", Ty::I64)], alloc::vec![
                 letset("__wg", iv(0)),
-                Stmt::While(land(lt(v("__wg"), iv(2000000)), eq(idx(v("box"), 0), iv(2))), alloc::vec![
+                Stmt::ExprStmt(E::Call(String::from("__kt_mon_enter"), alloc::vec![v("box")])),
+                Stmt::While(land(lt(v("__wg"), iv(400000)), eq(idx(v("box"), 0), iv(2))), alloc::vec![
                     assign("__wg", add(v("__wg"), iv(1))),
-                    Stmt::ExprStmt(E::Call(String::from("__kt_sleep"), alloc::vec![iv(1)])),
+                    Stmt::ExprStmt(E::Call(String::from("__kt_mon_wait"), alloc::vec![v("box"), iv(20)])),
                 ]),
+                Stmt::ExprStmt(E::Call(String::from("__kt_mon_exit"), alloc::vec![v("box")])),
                 Stmt::Return(v("box")),
             ]));
 
@@ -1542,10 +1551,12 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                     ])),
                     Stmt::ExprStmt(E::Call(String::from("__kt_dispatch"), alloc::vec![v("__wrun")])),
                     letset("__wguard", iv(0)),
-                    Stmt::While(land(lt(v("__wguard"), iv(2000000)), eq(idx(v("__sb"), 0), iv(2))), alloc::vec![
+                    Stmt::ExprStmt(E::Call(String::from("__kt_mon_enter"), alloc::vec![v("__sb")])),
+                    Stmt::While(land(lt(v("__wguard"), iv(400000)), eq(idx(v("__sb"), 0), iv(2))), alloc::vec![
                         assign("__wguard", add(v("__wguard"), iv(1))),
-                        Stmt::ExprStmt(E::Call(String::from("__kt_sleep"), alloc::vec![iv(1)])),
+                        Stmt::ExprStmt(E::Call(String::from("__kt_mon_wait"), alloc::vec![v("__sb"), iv(20)])),
                     ]),
+                    Stmt::ExprStmt(E::Call(String::from("__kt_mon_exit"), alloc::vec![v("__sb")])),
                     Stmt::Return(v("__sb")),
                 ], alloc::vec![]),
                 // Synchronous path: run the body in the current scheduler with a body box that
@@ -2079,7 +2090,14 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                         // thread will settle (e.g. `launch(Dispatchers.Default) { }.join()`);
                         // sleep briefly instead of spinning so the worker can make progress.
                         Stmt::If(eq(len(idx(v("sched"), 1)), iv(0)), alloc::vec![
-                            Stmt::ExprStmt(E::Call(String::from("__kt_sleep"), alloc::vec![iv(1)])),
+                            // Condition-variable wait on the scheduler monitor: `__sched_push`
+                            // notifies under the same monitor, so a worker hand-off resumes the
+                            // driver immediately instead of polling.
+                            Stmt::ExprStmt(E::Call(String::from("__kt_mon_enter"), alloc::vec![v("sched")])),
+                            Stmt::If(land(eq(len(idx(v("sched"), 1)), iv(0)), eq(idx(v("__box"), 0), iv(2))), alloc::vec![
+                                Stmt::ExprStmt(E::Call(String::from("__kt_mon_wait"), alloc::vec![v("sched"), iv(5)])),
+                            ], alloc::vec![]),
+                            Stmt::ExprStmt(E::Call(String::from("__kt_mon_exit"), alloc::vec![v("sched")])),
                         ], alloc::vec![]),
                     ].into_iter().chain(pick_loop.clone()).collect()),
                 Stmt::Return(idx(v("__box"), 1)),
@@ -15931,6 +15949,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let v = emit_expr(em, b, &args[0])?;
                 let one = b.const_i64(1);
                 let _ = b.builtin(easy_lang_ir::B::KtMonitorNotify, &[v, one], Ty::I64);
+                return Ok(b.const_i64(0));
+            }
+            if name == "__kt_mon_wait" && args.len() == 2 {
+                let v = emit_expr(em, b, &args[0])?;
+                let t = emit_expr(em, b, &args[1])?;
+                let _ = b.builtin(easy_lang_ir::B::KtMonitorWait, &[v, t], Ty::I64);
                 return Ok(b.const_i64(0));
             }
             if name == "__kt_sleep" && args.len() == 1 {
