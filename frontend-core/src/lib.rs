@@ -7258,8 +7258,13 @@ fn jamo_net_method(
         "OutputStream" => match name {
             "write" if av.len() == 1 => {
                 let a = av[0];
-                // `write(int)` writes one byte; `write(byte[])` writes the whole array.
-                let desc = if matches!(b.ty_of(a), Ty::Str) { "([B)V" } else { "(I)V" };
+                // `write(byte[])` writes the whole array; `write(int)` writes one byte. The array
+                // handle may be declared i64, so also recognize sources that produce a byte[]
+                // (`getBytes()`, `new byte[n]`) and string-typed values.
+                let is_arr = matches!(b.ty_of(a), Ty::Str)
+                    || matches!(&margs[0], Expr::Call(n, _) if n == "getBytes" || n == "__newbytes")
+                    || matches!(&margs[0], Expr::Method(_, m, _) if m == "getBytes");
+                let desc = if is_arr { "([B)V" } else { "(I)V" };
                 obj(b, "java/io/OutputStream", "write", desc, &[recv, a], Ty::Unit);
                 return Ok(Some(b.const_i64(0)));
             }
