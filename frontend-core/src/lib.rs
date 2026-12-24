@@ -4821,6 +4821,9 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
                 let cur = em.var_types.borrow().get(var).cloned();
                 let concrete = cur.as_deref().map(|c| matches!(c.rsplit('/').next().unwrap_or(c), "HashSet" | "LinkedHashSet" | "TreeSet" | "ArrayList" | "HashMap" | "TreeMap" | "LinkedHashMap" | "ArrayDeque" | "Deque" | "LinkedList" | "ConcurrentHashMap" | "CopyOnWriteArrayList")).unwrap_or(false);
                 if concrete && matches!(norm, "Set" | "List" | "Map" | "Collection" | "Deque" | "java/util/List" | "java/util/Set" | "java/util/Map" | "java/util/Collection") { return; }
+                // Specialised host handles (e.g. `__JavaList` for `Files.readAllLines`) carry their
+                // own dispatch protocol; keep them instead of collapsing to the interface name.
+                if cur.as_deref().map(|c| c.starts_with("__")).unwrap_or(false) { return; }
                 if !matches!(norm, "int" | "long" | "boolean" | "double" | "float" | "char") {
                     em.var_types.borrow_mut().insert(var.to_string(), norm.to_string());
                 }

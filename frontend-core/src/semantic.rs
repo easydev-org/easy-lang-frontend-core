@@ -1600,7 +1600,12 @@ pub fn emitter_class_of(t: &TyInfo) -> Option<String> {
                     | "TreeSet" | "Collection" | "Map" | "HashMap" | "TreeMap" | "LinkedHashMap"
                     | "Optional" | "OptionalInt" | "Stream" | "IntStream" | "StringBuilder"
                     | "StringBuffer" | "String" | "Integer" | "Long" | "Double" | "Float"
-                    | "Boolean" | "Character" | "Thread" | "ThreadLocal" => Some(simple.to_string()),
+                    | "Boolean" | "Character" | "Thread" | "ThreadLocal"
+                    | "AtomicInteger" | "AtomicLong" | "AtomicBoolean" | "AtomicReference"
+                    | "CountDownLatch" | "ConcurrentHashMap" | "CopyOnWriteArrayList" | "CopyOnWriteArraySet"
+                    | "ConcurrentLinkedQueue" | "LinkedBlockingQueue" | "ArrayBlockingQueue"
+                    | "ConcurrentLinkedDeque" | "ReentrantLock" | "Semaphore" | "TimeUnit"
+                    | "ExecutorService" | "Future" | "ThreadPoolExecutor" | "ScheduledExecutorService" => Some(simple.to_string()),
                     "Entry" => Some(String::from("MapEntry")),
                     _ => Some(alloc::format!("java/util/{}", simple)),
                 }
