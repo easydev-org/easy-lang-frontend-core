@@ -5,7 +5,7 @@
 //! `Dialect` descriptor carries the per-language keywords and small syntactic differences, the way
 //! a real frontend would specialise its grammar; the block *structure* is genuinely end-delimited.
 //!
-//! Produces the shared `demos_core::Ast`; AST→IR and semantics are reused.
+//! Produces the shared `easy_frontend_core::Ast`; AST→IR and semantics are reused.
 #![allow(dead_code)]
 
 use alloc::boxed::Box;

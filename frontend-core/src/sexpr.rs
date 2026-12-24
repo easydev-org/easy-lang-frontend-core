@@ -3,7 +3,7 @@
 //! shared brace parser: the surface syntax (s-expressions) is fundamentally different, which is the
 //! whole point of a per-language frontend.
 //!
-//! It produces the shared `demos_core::Ast`, so the AST→IR emitter, type checker and memory model
+//! It produces the shared `easy_frontend_core::Ast`, so the AST→IR emitter, type checker and memory model
 //! are reused — only the *surface* is language-specific.
 #![allow(dead_code)]
 

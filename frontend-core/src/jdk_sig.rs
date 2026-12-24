@@ -4,5 +4,5 @@
 //! Regenerate with:
 //!   jimage extract --dir /tmp/jimg $JAVA_HOME/lib/modules
 //!   cargo run --offline -p easy-lang-jvm-sig --example dump_table -- /tmp/jimg/java.base \
-//!       > ../easy-lang-frontend-demos/crates/demos-core/data/jdk_stream_table.txt
+//!       > data/jdk_stream_table.txt
 pub const JDK_SIGNATURE_TABLE: &str = include_str!("../data/jdk_stream_table.txt");

@@ -3,7 +3,7 @@
 //! Most demo languages (`chamo`, `jamo`, `gomo`, `rumo`, `simo`, `scamo`, ...) share C-family
 //! *expression* syntax; they differ mainly in **declaration/statement keywords** and a few block
 //! forms. Instead of writing a 450-line parser per language, a demo supplies a [`Syntax`] descriptor
-//! and calls [`parse`]. Everything below lowers into `demos_core::{Ast, ...}` and then the shared
+//! and calls [`parse`]. Everything below lowers into `easy_frontend_core::{Ast, ...}` and then the shared
 //! `emit_program`.
 //!
 //! Deliberately **not** modelled (edge features we consciously drop): `++`/`--` operators, `friend`,
@@ -371,7 +371,7 @@ fn tokenize_with(src: &str, interp: bool, dart_single: bool) -> Result<Vec<Tk>, 
     Ok(out)
 }
 
-/// Parse `src` with the given surface `Syntax` into a `demos_core::Ast`.
+/// Parse `src` with the given surface `Syntax` into a `easy_frontend_core::Ast`.
 pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     let toks = tokenize_with(src, syn.kotlin || syn.dart, syn.dart)?;
     let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(), cur_class: String::new(), static_fields: Vec::new(), const_names: Vec::new(), cur_defaults: Vec::new(), mixins: alloc::collections::BTreeMap::new(), pending_mixins: Vec::new(), fn_names: alloc::collections::BTreeSet::new(), proto_methods: Vec::new(), pending_structs: Vec::new(), sealed_names: Vec::new(), sealed_whens: Vec::new(), declared_var_types: alloc::collections::BTreeMap::new(), async_names: Vec::new(), dart_typedefs: alloc::collections::BTreeMap::new(), class_tparams: alloc::collections::BTreeMap::new(), cur_tparams: Vec::new(), ann_decls: Vec::new(), ann_uses: Vec::new(), pending_anns: Vec::new(), dart_struct_current: None, dart_struct_union: false, dart_struct_fields: Vec::new(), dart_structs: alloc::collections::BTreeMap::new() };

@@ -2,7 +2,7 @@
 //! `for x in range(n):`, `=` assignment, `+ - * / % // ` operators. Not the brace parser: Python's
 //! block structure is *indentation*, which a token-stream brace parser cannot represent.
 //!
-//! Produces the shared `demos_core::Ast`; AST→IR and semantics are reused.
+//! Produces the shared `easy_frontend_core::Ast`; AST→IR and semantics are reused.
 #![allow(dead_code)]
 
 use alloc::boxed::Box;

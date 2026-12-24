@@ -1,4 +1,4 @@
-//! `demos-core` — the shared spine for every `*mo` demo frontend.
+//! `easy-lang-frontend-core` — the shared spine for every `*mo` demo frontend.
 //!
 //! Each demo language differs only in **syntax**; the *semantics* it models (expressions,
 //! control flow, functions, structs, templates) all lower onto the same canonical `easy-lang-ir`.
@@ -1005,7 +1005,18 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
             //   slot 5: current CoroutineName (string, "" by default)
             //   slot 6: current coroutine context [kind, dispatcher_name, coroutine_name, elems]
             //   slot 7: current coroutine box (for `coroutineContext[Job]`)
-            ordered.push(mkfn("__sched_new", alloc::vec![], alloc::vec![Stmt::Return(E::List(alloc::vec![iv(0), E::List(alloc::vec![]), E::List(alloc::vec![]), iv(0), E::Str(String::from("main")), E::Str(String::from("")), E::List(alloc::vec![iv(0), E::Str(String::from("main")), E::Str(String::from("")), E::List(alloc::vec![])]), iv(0)]))]));
+            ordered.push(mkfn("__sched_new", alloc::vec![], alloc::vec![Stmt::Return(E::List(alloc::vec![iv(0), E::List(alloc::vec![]), E::List(alloc::vec![]), iv(0), E::Str(String::from("main")), E::Str(String::from("")), E::List(alloc::vec![iv(0), E::Str(String::from("main")), E::Str(String::from("")), E::List(alloc::vec![])]), iv(0), iv(0)]))]));
+
+            // __kt_wsched(sched, name) -> worker scheduler: same context slots, fresh queues,
+            // thread name slot 4, mode slot 8 = 1 (blocking OS-thread worker: delay sleeps the
+            // worker thread and await polls until the target box settles).
+            ordered.push(mkfn("__kt_wsched", alloc::vec![("sched", Ty::I64), ("name", Ty::I64)], alloc::vec![
+                Stmt::If(eq(v("sched"), iv(0)), alloc::vec![Stmt::Return(call("__sched_new", alloc::vec![]))], alloc::vec![]),
+                Stmt::Return(E::List(alloc::vec![
+                    iv(0), E::List(alloc::vec![]), E::List(alloc::vec![]), iv(0),
+                    v("name"), idx(v("sched"), 5), idx(v("sched"), 6), iv(0), iv(1),
+                ])),
+            ]));
 
             // __delay(ms) -> delay marker box [2, 0, [], ms]
             ordered.push(mkfn("__delay", alloc::vec![("ms", Ty::I64)], alloc::vec![
@@ -1014,20 +1025,27 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
 
             // __sched_push(sched, due, cbox, cont, scope, val) -> 0
             ordered.push(mkfn("__sched_push", alloc::vec![("sched", Ty::I64), ("due", Ty::I64), ("cbox", Ty::I64), ("cont", Ty::I64), ("scope", Ty::I64), ("val", Ty::I64)], alloc::vec![
+                // Cross-thread: worker reactions push into the main scheduler's pending queue.
+                Stmt::ExprStmt(E::Call(String::from("__kt_mon_enter"), alloc::vec![v("sched")])),
                 letset("__pend", E::List(alloc::vec![v("due"), v("cbox"), v("cont"), v("scope"), v("val"), idx(v("sched"), 3)])),
                 assign("__pendlist", call("__list_push", alloc::vec![idx(v("sched"), 1), v("__pend")])),
                 set(v("sched"), 1, v("__pendlist")),
+                Stmt::ExprStmt(E::Call(String::from("__kt_mon_exit"), alloc::vec![v("sched")])),
                 Stmt::Return(iv(0)),
             ]));
 
             // __coro_settle(sched, box, val) -> 0: set fulfilled + run reactions
             ordered.push(mkfn("__coro_settle", alloc::vec![("sched", Ty::I64), ("box", Ty::I64), ("val", Ty::I64)], alloc::vec![
+                // A box may be settled by a worker OS thread while the main coroutine awaits it:
+                // update state/value/reaction list under the box monitor, wake waiters, then run
+                // the reactions outside the lock (they may await or settle other boxes).
+                Stmt::ExprStmt(E::Call(String::from("__kt_mon_enter"), alloc::vec![v("box")])),
                 set(v("box"), 0, iv(1)),
-                // promise box value -> slot 1; coroutineScope box (4 slots: [state, sid,
-                // reactions, result]) value -> slot 3 (slot 1 is the scope id).
                 Stmt::If(eq(len(v("box")), iv(5)), alloc::vec![set(v("box"), 3, v("val"))], alloc::vec![set(v("box"), 1, v("val"))]),
                 letset("__rs", idx(v("box"), 2)),
                 set(v("box"), 2, E::List(alloc::vec![])),
+                Stmt::ExprStmt(E::Call(String::from("__kt_mon_notify_all"), alloc::vec![v("box")])),
+                Stmt::ExprStmt(E::Call(String::from("__kt_mon_exit"), alloc::vec![v("box")])),
                 letset("__i", iv(0)),
                 Stmt::While(lt(v("__i"), len(v("__rs"))), alloc::vec![
                     Stmt::ExprStmt(call("__apply", alloc::vec![idx(v("__rs"), 0)])),
@@ -1038,7 +1056,28 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
 
             // __coro_suspend(sched, cbox, box, cont, scope) -> 0
             ordered.push(mkfn("__coro_suspend", alloc::vec![("sched", Ty::I64), ("cbox", Ty::I64), ("box", Ty::I64), ("cont", Ty::I64), ("scope", Ty::I64)], alloc::vec![
+                // Worker OS-thread mode (`Dispatchers.Default`/`IO`): the worker thread blocks
+                // for the duration of the suspension instead of enqueueing into the virtual queue.
+                // A delay sleeps the worker; awaiting a promise/scope box polls until it settles,
+                // then runs the continuation inline with the settled value.
+                Stmt::If(eq(idx(v("sched"), 8), iv(1)), alloc::vec![
+                    Stmt::If(eq(len(v("box")), iv(4)), alloc::vec![
+                        Stmt::ExprStmt(E::Call(String::from("__kt_sleep"), alloc::vec![idx(v("box"), 3)])),
+                        Stmt::ExprStmt(call("__apply", alloc::vec![v("cont"), iv(0)])),
+                        Stmt::Return(iv(0)),
+                    ], alloc::vec![]),
+                    letset("__wguard", iv(0)),
+                    Stmt::While(land(lt(v("__wguard"), iv(2000000)), lor(eq(idx(v("box"), 0), iv(2)), eq(idx(v("box"), 0), iv(3)))), alloc::vec![
+                        assign("__wguard", add(v("__wguard"), iv(1))),
+                        Stmt::ExprStmt(E::Call(String::from("__kt_sleep"), alloc::vec![iv(1)])),
+                    ]),
+                    Stmt::If(eq(idx(v("box"), 0), iv(1)), alloc::vec![
+                        Stmt::ExprStmt(call("__apply", alloc::vec![v("cont"), E::Call(String::from("__box_value"), alloc::vec![v("box")])])),
+                    ], alloc::vec![]),
+                    Stmt::Return(iv(0)),
+                ], alloc::vec![]),
                 // A cancelled coroutine does not suspend/enqueue further continuations.
+                Stmt::ExprStmt(E::Call(String::from("__kt_mon_enter"), alloc::vec![v("box")])),
                 Stmt::If(eq(idx(v("cbox"), 0), iv(2)), alloc::vec![
                 Stmt::If(eq(len(v("box")), iv(4)), alloc::vec![
                     // delay marker: due = clock + ms
@@ -1062,6 +1101,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                     ]),
                 ]),
                 ], alloc::vec![]),
+                Stmt::ExprStmt(E::Call(String::from("__kt_mon_exit"), alloc::vec![v("box")])),
                 Stmt::Return(iv(0)),
             ]));
 
@@ -1070,6 +1110,23 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
             ordered.push(mkfn("__box_value", alloc::vec![("box", Ty::I64)], alloc::vec![
                 Stmt::If(eq(len(v("box")), iv(5)), alloc::vec![Stmt::Return(idx(v("box"), 3))], alloc::vec![]),
                 Stmt::Return(idx(v("box"), 1)),
+            ]));
+
+            // __kt_worker_run(sched, box, fn, scope, name) -> 0: body of a worker OS thread for
+            // `Dispatchers.Default`/`IO`: build the worker scheduler (mode 1), apply the box's
+            // context (ThreadContextElement), run the coroutine body, restore, and if the body
+            // ended without settling the box (cancelled/failed) mark it done so waiters wake.
+            ordered.push(mkfn("__kt_worker_run", alloc::vec![("sched", Ty::I64), ("box", Ty::I64), ("fn", Ty::I64), ("scope", Ty::I64), ("name", Ty::I64)], alloc::vec![
+                letset("__ws", call("__kt_wsched", alloc::vec![v("sched"), v("name")])),
+                set(v("__ws"), 7, v("box")),
+                letset("__wsaved", call("__kt_ctx_apply", alloc::vec![v("box")])),
+                Stmt::ExprStmt(call("__apply", alloc::vec![v("fn"), v("box"), v("__ws"), v("scope")])),
+                Stmt::ExprStmt(call("__kt_ctx_restore", alloc::vec![v("__wsaved")])),
+                // If still pending (body never settled, e.g. cancellation), settle with 0.
+                Stmt::If(land(eq(idx(v("box"), 0), iv(2)), eq(idx(v("box"), 4), iv(0))), alloc::vec![
+                    Stmt::ExprStmt(call("__coro_settle", alloc::vec![v("__ws"), v("box"), iv(0)])),
+                ], alloc::vec![]),
+                Stmt::Return(iv(0)),
             ]));
 
             // __coro_launch(sched, scope, fn) -> box: start a child coroutine. Its pending entry
@@ -1082,8 +1139,10 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                     Stmt::ExprStmt(call("__apply", alloc::vec![v("fn"), v("__b"), v("sched"), v("scope")])),
                 ])),
                 letset("__ent", E::List(alloc::vec![idx(v("sched"), 0), v("__b"), v("__run"), v("scope"), iv(0), iv(1)])),
+                Stmt::ExprStmt(E::Call(String::from("__kt_mon_enter"), alloc::vec![v("sched")])),
                 assign("__pendlist", call("__list_push", alloc::vec![idx(v("sched"), 1), v("__ent")])),
                 set(v("sched"), 1, v("__pendlist")),
+                Stmt::ExprStmt(E::Call(String::from("__kt_mon_exit"), alloc::vec![v("sched")])),
                 Stmt::Return(v("__b")),
             ]));
 
@@ -1094,8 +1153,10 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 // scope box: [state, sid, reactions, result, 0] (5 slots so it is distinct from a
                 // 4-slot delay marker `[2, 0, [], ms]` and a 3-slot promise box)
                 letset("__sb", E::List(alloc::vec![iv(2), v("__sid"), E::List(alloc::vec![]), iv(0), iv(0)])),
+                Stmt::ExprStmt(E::Call(String::from("__kt_mon_enter"), alloc::vec![v("sched")])),
                 assign("__scopes", call("__list_push", alloc::vec![idx(v("sched"), 2), v("__sb")])),
                 set(v("sched"), 2, v("__scopes")),
+                Stmt::ExprStmt(E::Call(String::from("__kt_mon_exit"), alloc::vec![v("sched")])),
                 // The body settles its own box when done; the scope box becomes "body done" (3)
                 // only then, and the driver settles the scope box (1) once its children finish.
                 // The body box carries the active dispatcher thread / CoroutineName so suspension
@@ -1133,7 +1194,18 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
             ordered.push(mkfn("__is_active", alloc::vec![("box", Ty::I64)], alloc::vec![
                 Stmt::Return(land(eq(idx(v("box"), 0), iv(2)), E::Bin(BinOp::Or,
                     Box::new(E::Bin(BinOp::Lt, Box::new(len(v("box"))), Box::new(iv(8)))),
-                    Box::new(eq(idx(v("box"), 4), iv(0)))))),
+                    Box::new(lor(eq(idx(v("box"), 4), iv(0)), eq(idx(v("box"), 4), iv(2))))))),
+            ]));
+            // __kt_wait_box(box) -> box: block the calling OS thread until the box is settled.
+            // Used for `join()` on a worker-dispatched job called outside a suspension point
+            // (e.g. inside a list HOF lambda where the KGP coroutine CPS does not suspend).
+            ordered.push(mkfn("__kt_wait_box", alloc::vec![("box", Ty::I64)], alloc::vec![
+                letset("__wg", iv(0)),
+                Stmt::While(land(lt(v("__wg"), iv(2000000)), eq(idx(v("box"), 0), iv(2))), alloc::vec![
+                    assign("__wg", add(v("__wg"), iv(1))),
+                    Stmt::ExprStmt(E::Call(String::from("__kt_sleep"), alloc::vec![iv(1)])),
+                ]),
+                Stmt::Return(v("box")),
             ]));
 
             // __coro_driver(sched, fn) -> result: run fn(box) synchronously, then repeatedly pick
@@ -1142,6 +1214,8 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
             // scope completion below still runs for a scope whose body already finished with no
             // children (e.g. `coroutineScope { 42 }` in a coroutine suspended on it).
             let mut pick_body: Vec<Stmt> = alloc::vec![
+                Stmt::ExprStmt(E::Call(String::from("__kt_mon_enter"), alloc::vec![v("sched")])),
+                letset("__pending", idx(v("sched"), 1)),
                 letset("__bi", iv(0)),
                 letset("__bd", idx(idx(v("__pending"), 0), 0)),
                 letset("__i", iv(1)),
@@ -1167,6 +1241,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 set(v("sched"), 1, v("__rest")),
                 set(v("sched"), 0, idx(v("__e"), 0)),
                 set(v("sched"), 3, idx(v("__e"), 5)),
+                Stmt::ExprStmt(E::Call(String::from("__kt_mon_exit"), alloc::vec![v("sched")])),
                 Stmt::If(E::Bin(BinOp::Ge, Box::new(len(idx(v("__e"), 1))), Box::new(iv(8))), alloc::vec![
                     set(v("sched"), 4, idx(idx(v("__e"), 1), 5)),
                     set(v("sched"), 5, idx(idx(v("__e"), 1), 6)),
@@ -1291,8 +1366,21 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                         set(v("sched"), 6, v("__o6")),
                         set(v("sched"), 7, v("__o7")),
                     ], alloc::vec![
+                        Stmt::ExprStmt(E::Call(String::from("__kt_mon_enter"), alloc::vec![v("sched")])),
+                        // `Dispatchers.Default`/`IO` (kind 1 / 4): run the coroutine entry on a
+                        // real worker OS thread (sharing the identity heaps) that blocks on its
+                        // own suspensions and pushes results back into this scheduler's queue.
+                        Stmt::If(lor(eq(v("__kind"), iv(1)), eq(v("__kind"), iv(4))), alloc::vec![
+                            set(v("__b"), 4, iv(2)),
+                            letset("__wv", E::Lambda(Vec::new(), alloc::vec![
+                                Stmt::ExprStmt(call("__kt_worker_run", alloc::vec![v("sched"), v("__b"), v("fn"), v("scope"), v("__thr")])),
+                            ])),
+                            Stmt::ExprStmt(E::Call(String::from("__kt_dispatch"), alloc::vec![v("__wv")])),
+                        ], alloc::vec![
                         assign("__pendlist", call("__list_push", alloc::vec![idx(v("sched"), 1), v("__ent")])),
                         set(v("sched"), 1, v("__pendlist")),
+                        ]),
+                        Stmt::ExprStmt(E::Call(String::from("__kt_mon_exit"), alloc::vec![v("sched")])),
                     ]),
                     ]),
                 ]),
@@ -1308,8 +1396,10 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                     set(v("box"), 4, iv(0)),
                     letset("__ent", idx(v("box"), 3)),
                     set(v("box"), 3, iv(0)),
+                    Stmt::ExprStmt(E::Call(String::from("__kt_mon_enter"), alloc::vec![v("sched")])),
                     assign("__pendlist", call("__list_push", alloc::vec![idx(v("sched"), 1), v("__ent")])),
                     set(v("sched"), 1, v("__pendlist")),
+                    Stmt::ExprStmt(E::Call(String::from("__kt_mon_exit"), alloc::vec![v("sched")])),
                 ], alloc::vec![]),
                 Stmt::Return(v("box")),
             ]));
@@ -1417,7 +1507,61 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 Stmt::If(eq(v("__kind"), iv(3)), alloc::vec![set(v("sched"), 4, v("__dname"))], alloc::vec![]),
                 Stmt::If(eq(v("__kind"), iv(2)), alloc::vec![set(v("sched"), 4, E::Str(String::from("main")))], alloc::vec![]),
                 Stmt::If(E::Bin(BinOp::Ne, Box::new(v("__cname")), Box::new(E::Str(String::from("")))), alloc::vec![set(v("sched"), 5, v("__cname"))], alloc::vec![]),
-                letset("__sb", call("__coro_scope", alloc::vec![v("sched"), v("fn")])),
+                // Create the scope box up front (the same shape `__coro_scope` builds) so both
+                // the synchronous and the worker-thread paths share it.
+                letset("__sid2", add(len(idx(v("sched"), 2)), iv(1))),
+                letset("__sb", E::List(alloc::vec![iv(2), v("__sid2"), E::List(alloc::vec![]), iv(0), iv(0)])),
+                assign("__scopes", call("__list_push", alloc::vec![idx(v("sched"), 2), v("__sb")])),
+                set(v("sched"), 2, v("__scopes")),
+                Stmt::If(lor(eq(v("__kind"), iv(1)), eq(v("__kind"), iv(4))), alloc::vec![
+                    // Worker dispatcher (`withContext(Dispatchers.Default/IO)`): run the scope
+                    // body on a host OS thread with the merged context, then settle the scope
+                    // box with the body's result (interpreting `__coro_settle` for a 5-slot box).
+                    letset("__wcell", E::List(alloc::vec![v("__sb")])),
+                    set(v("sched"), 4, v("__old_t")),
+                    set(v("sched"), 5, v("__old_c")),
+                    set(v("sched"), 6, v("__old_ctx")),
+                    set(v("sched"), 7, v("__old_box")),
+                    letset("__wsb_ctx", v("__cctx")),
+                    letset("__wsb_cn", v("__cname")),
+                    letset("__wrun", E::Lambda(Vec::new(), alloc::vec![
+                        letset("__ws", call("__kt_wsched", alloc::vec![v("sched"), E::Str(String::from("DefaultDispatcher-worker-1"))])),
+                        set(v("__ws"), 5, v("__wsb_cn")),
+                        set(v("__ws"), 6, v("__wsb_ctx")),
+                        Stmt::ExprStmt(call("__apply", alloc::vec![v("fn"), E::Index(Box::new(v("__wcell")), Box::new(iv(0))), v("__ws"), iv(0)])),
+                        letset("__wsb0", E::Index(Box::new(v("__wcell")), Box::new(iv(0)))),
+                        Stmt::If(eq(idx(v("__wsb0"), 0), iv(3)), alloc::vec![
+                            Stmt::ExprStmt(call("__coro_settle", alloc::vec![v("__ws"), v("__wsb0"), idx(v("__wsb0"), 3)])),
+                        ], alloc::vec![]),
+                        Stmt::If(eq(idx(v("__wsb0"), 0), iv(2)), alloc::vec![
+                            Stmt::ExprStmt(call("__coro_settle", alloc::vec![v("__ws"), v("__wsb0"), iv(0)])),
+                        ], alloc::vec![]),
+                    ])),
+                    Stmt::ExprStmt(E::Call(String::from("__kt_dispatch"), alloc::vec![v("__wrun")])),
+                    letset("__wguard", iv(0)),
+                    Stmt::While(land(lt(v("__wguard"), iv(2000000)), eq(idx(v("__sb"), 0), iv(2))), alloc::vec![
+                        assign("__wguard", add(v("__wguard"), iv(1))),
+                        Stmt::ExprStmt(E::Call(String::from("__kt_sleep"), alloc::vec![iv(1)])),
+                    ]),
+                    Stmt::Return(v("__sb")),
+                ], alloc::vec![]),
+                // Synchronous path: run the body in the current scheduler with a body box that
+                // settles the scope box on completion (same as `__coro_scope`).
+                letset("__bb2", call("__promise_make_ctx", alloc::vec![iv(2), iv(0), idx(v("sched"), 4), idx(v("sched"), 5)])),
+                set(v("__bb2"), 7, idx(v("sched"), 6)),
+                letset("__bsaved2", call("__kt_ctx_apply", alloc::vec![v("__bb2")])),
+                letset("__breact2", E::Lambda(Vec::new(), alloc::vec![
+                    set(v("__sb"), 3, idx(v("__bb2"), 1)),
+                    set(v("__sb"), 0, iv(3)),
+                ])),
+                assign("__q", call("__list_push", alloc::vec![idx(v("__bb2"), 2), v("__breact2")])),
+                set(v("__bb2"), 2, v("__q")),
+                Stmt::ExprStmt(call("__apply", alloc::vec![v("fn"), v("__bb2"), v("sched"), v("__sid2")])),
+                Stmt::ExprStmt(call("__kt_ctx_restore", alloc::vec![v("__bsaved2")])),
+                // Settle the scope box with the body result.
+                Stmt::If(eq(idx(v("__sb"), 0), iv(3)), alloc::vec![
+                    Stmt::ExprStmt(call("__coro_settle", alloc::vec![v("sched"), v("__sb"), idx(v("__bb2"), 1)])),
+                ], alloc::vec![]),
                 set(v("sched"), 4, v("__old_t")),
                 set(v("sched"), 5, v("__old_c")),
                 set(v("sched"), 6, v("__old_ctx")),
@@ -1928,6 +2072,12 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                         lor(lt(iv(0), len(idx(v("sched"), 1))), eq(idx(v("__box"), 0), iv(2)))),
                     alloc::vec![
                         assign("__guard", add(v("__guard"), iv(1))),
+                        // Idle wait: the main coroutine is suspended on a box that a worker OS
+                        // thread will settle (e.g. `launch(Dispatchers.Default) { }.join()`);
+                        // sleep briefly instead of spinning so the worker can make progress.
+                        Stmt::If(eq(len(idx(v("sched"), 1)), iv(0)), alloc::vec![
+                            Stmt::ExprStmt(E::Call(String::from("__kt_sleep"), alloc::vec![iv(1)])),
+                        ], alloc::vec![]),
                     ].into_iter().chain(pick_loop.clone()).collect()),
                 Stmt::Return(idx(v("__box"), 1)),
             ]));
@@ -15340,6 +15490,33 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let val = emit_expr(em, b, &args[1])?;
                 return Ok(b.builtin(easy_lang_ir::B::Append, &[lst, val], Ty::Unit));
             }
+            // Coroutine worker-thread primitives (Kotlin multi-threaded dispatchers): reentrant
+            // monitor by value identity, real sleep on the host thread, and OS-thread dispatch.
+            if name == "__kt_mon_enter" && args.len() == 1 {
+                let v = emit_expr(em, b, &args[0])?;
+                let _ = b.builtin(easy_lang_ir::B::KtMonitorEnter, &[v], Ty::I64);
+                return Ok(b.const_i64(0));
+            }
+            if name == "__kt_mon_exit" && args.len() == 1 {
+                let v = emit_expr(em, b, &args[0])?;
+                let _ = b.builtin(easy_lang_ir::B::KtMonitorExit, &[v], Ty::I64);
+                return Ok(b.const_i64(0));
+            }
+            if name == "__kt_mon_notify_all" && args.len() == 1 {
+                let v = emit_expr(em, b, &args[0])?;
+                let one = b.const_i64(1);
+                let _ = b.builtin(easy_lang_ir::B::KtMonitorNotify, &[v, one], Ty::I64);
+                return Ok(b.const_i64(0));
+            }
+            if name == "__kt_sleep" && args.len() == 1 {
+                let v = emit_expr(em, b, &args[0])?;
+                let _ = b.builtin(easy_lang_ir::B::KtSleep, &[v], Ty::I64);
+                return Ok(b.const_i64(0));
+            }
+            if name == "__kt_dispatch" && args.len() == 1 {
+                let v = emit_expr(em, b, &args[0])?;
+                return Ok(b.builtin(easy_lang_ir::B::KtDispatch, &[v], Ty::I64));
+            }
             if name == "__newbytes" && args.len() == 1 {
                 let n = emit_expr(em, b, &args[0])?;
                 return Ok(b.call_extern("ext/jvm/new-bytes(J)J", &[n], Ty::I64));
@@ -15468,7 +15645,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         Ok(bb.coll_op(easy_lang_ir::CollOp::NewList, &[one, z0, empty]))
                     }, |bb| {
                         let sched = bb.load("__sched").unwrap_or_else(|_| bb.const_i64(0));
-                        Ok(bb.call(helper_index(em, "__coro_start_box"), &[sched, rv], Ty::I64))
+                        let b2 = bb.call(helper_index(em, "__coro_start_box"), &[sched, rv], Ty::I64);
+                        // A worker-dispatched job (slot 4 == 2) must be waited on when join() is
+                        // called outside a CPS suspension point; virtual boxes settle via the
+                        // scheduler queue instead (no blocking).
+                        let four = bb.const_i64(4);
+                        let w = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, four]);
+                        let two = bb.const_i64(2);
+                        let is_worker = bb.bin(BinOp::Eq, w, two);
+                        Ok(bb.if_else_value(is_worker, |bbb| Ok(bbb.call(helper_index(em, "__kt_wait_box"), &[b2], Ty::I64)), |_| Ok(b2)).map_err(|e| alloc::format!("{}", e))?)
                     }).map_err(|e| alloc::format!("{}", e))?);
                 }
                 if name == "__kt_start_box" {
