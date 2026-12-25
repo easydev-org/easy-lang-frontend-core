@@ -11141,6 +11141,18 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
                         let base = emit_expr(em, b, a)?;
                         let key = emit_expr(em, b, i)?;
                         let val = emit_expr(em, b, v)?;
+                        // Kotlin value-model maps (`mutableMapOf`, `mapOf`, `hashMapOf`, map
+                        // literals) are internal dict cells, not JDK HashMaps.
+                        let kt_value_map = em.kotlin && {
+                            let ty = em.var_types.borrow().get(vn).cloned().unwrap_or_default();
+                            let simple = ty.rsplit('.').next().unwrap_or(&ty).trim_end_matches("<>").to_string();
+                            !matches!(simple.as_str(), "HashMap" | "LinkedHashMap" | "TreeMap" | "ConcurrentHashMap")
+                        };
+                        if kt_value_map {
+                            let newd = b.coll_op(easy_lang_ir::CollOp::DictSet, &[base, key, val]);
+                            b.define(vn, newd);
+                            return Ok(());
+                        }
                         if em.host_clr {
                             let k = clr_box_arg(em, b, i, key);
                             let vv = clr_box_arg(em, b, v, val);
