@@ -17305,6 +17305,307 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let a = emit_expr(em, b, &args[0])?;
                 return Ok(b.builtin(easy_lang_ir::B::Reversed, &[a], Ty::Unit));
             }
+            if name == "lists:usort" && args.len() == 1 {
+                // `lists:usort(List)`: sort and remove duplicates.
+                let a = emit_expr(em, b, &args[0])?;
+                let sorted = b.builtin(easy_lang_ir::B::Sorted, &[a], Ty::Unit);
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[sorted]);
+                let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                b.define("__us_i", zero);
+                b.define("__us_out", out);
+                b.while_loop(
+                    |bb| { let i = bb.load("__us_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__us_i").map_err(|e| alloc::format!("{}", e))?;
+                        let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[sorted, i]);
+                        let cur = bb.load("__us_out").map_err(|e| alloc::format!("{}", e))?;
+                        let has = bb.builtin(easy_lang_ir::B::Contains, &[cur, x], Ty::Bool);
+                        let nx = bb.if_else_value(has, |_| Ok(cur), |bb2| Ok(bb2.builtin(easy_lang_ir::B::Append, &[cur, x], Ty::Unit))).map_err(|e| alloc::format!("{}", e))?;
+                        bb.define("__us_out", nx);
+                        let i2 = bb.bin(BinOp::Add, i, one);
+                        bb.define("__us_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(b.load("__us_out").map_err(|e| alloc::format!("{}", e))?);
+            }
+            if name == "lists:max" && args.len() == 1 {
+                let a = emit_expr(em, b, &args[0])?;
+                let sorted = b.builtin(easy_lang_ir::B::Sorted, &[a], Ty::Unit);
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[sorted]);
+                let one = b.const_i64(1);
+                let i = b.bin(BinOp::Sub, n, one);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[sorted, i]));
+            }
+            if name == "lists:min" && args.len() == 1 {
+                let a = emit_expr(em, b, &args[0])?;
+                let sorted = b.builtin(easy_lang_ir::B::Sorted, &[a], Ty::Unit);
+                let zero = b.const_i64(0);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[sorted, zero]));
+            }
+            if name == "lists:nthtail" && args.len() == 2 {
+                let k = emit_expr(em, b, &args[0])?;
+                let l = emit_expr(em, b, &args[1])?;
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[l]);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::Slice, &[l, k, n]));
+            }
+            if (name == "lists:keyfind" || name == "__lists_keyfind") && args.len() == 3 {
+                // `lists:keyfind(Key, N, Tuples)` -> the tuple whose Nth element equals Key, else false.
+                let key = emit_expr(em, b, &args[0])?;
+                let pos = emit_expr(em, b, &args[1])?;
+                let l = emit_expr(em, b, &args[2])?;
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[l]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let res_name = alloc::format!("__kf_res_{}", b.block_count());
+                let found_name = alloc::format!("__kf_found_{}", b.block_count());
+                let l_name = alloc::format!("__kf_l_{}", b.block_count());
+                let fv0 = b.const_bool(false);
+                b.define(&res_name, fv0);
+                b.define(&found_name, zero);
+                b.define(&l_name, l);
+                b.define("__kf_i", zero);
+                b.while_loop(
+                    |bb| { let i = bb.load("__kf_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__kf_i").map_err(|e| alloc::format!("{}", e))?;
+                        let lv = bb.load(&l_name).map_err(|e| alloc::format!("{}", e))?;
+                        let tup = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[lv, i]);
+                        let idx = bb.bin(BinOp::Sub, pos, one);
+                        let field = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[tup, idx]);
+                        let eq = bb.bin(BinOp::Eq, field, key);
+                        let fnd = bb.load(&found_name).map_err(|e| alloc::format!("{}", e))?;
+                        let not_yet = bb.bin(BinOp::Eq, fnd, zero);
+                        let hit = bb.bin(BinOp::And, eq, not_yet);
+                        let nr = bb.if_else_value(hit, |_| Ok(tup), |bb2| Ok(bb2.load(&res_name).map_err(|e| alloc::format!("{}", e))?)).map_err(|e| alloc::format!("{}", e))?;
+                        bb.define(&res_name, nr);
+                        let nf = bb.if_else_value(hit, |_| Ok(one), |_| Ok(fnd)).map_err(|e| alloc::format!("{}", e))?;
+                        bb.define(&found_name, nf);
+                        let i2 = bb.bin(BinOp::Add, i, one);
+                        bb.define("__kf_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(b.load(&res_name).map_err(|e| alloc::format!("{}", e))?);
+            }
+            if (name == "lists:keydelete" || name == "__lists_keydelete") && args.len() == 3 {
+                // `lists:keydelete(Key, N, Tuples)`: drop the first tuple whose Nth element is Key.
+                let key = emit_expr(em, b, &args[0])?;
+                let pos = emit_expr(em, b, &args[1])?;
+                let l = emit_expr(em, b, &args[2])?;
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[l]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let out_name = alloc::format!("__kd_out_{}", b.block_count());
+                let done_name = alloc::format!("__kd_done_{}", b.block_count());
+                let l_name = alloc::format!("__kd_l_{}", b.block_count());
+                let emp = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                b.define(&out_name, emp);
+                b.define(&done_name, zero);
+                b.define(&l_name, l);
+                b.define("__kd_i", zero);
+                b.while_loop(
+                    |bb| { let i = bb.load("__kd_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__kd_i").map_err(|e| alloc::format!("{}", e))?;
+                        let lv = bb.load(&l_name).map_err(|e| alloc::format!("{}", e))?;
+                        let tup = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[lv, i]);
+                        let idx = bb.bin(BinOp::Sub, pos, one);
+                        let field = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[tup, idx]);
+                        let eq = bb.bin(BinOp::Eq, field, key);
+                        let dn = bb.load(&done_name).map_err(|e| alloc::format!("{}", e))?;
+                        let not_done = bb.bin(BinOp::Eq, dn, zero);
+                        let skip = bb.bin(BinOp::And, eq, not_done);
+                        let cur = bb.load(&out_name).map_err(|e| alloc::format!("{}", e))?;
+                        let keep = bb.bin(BinOp::Eq, skip, zero);
+                        let nx = bb.if_else_value(keep, |bb2| Ok(bb2.builtin(easy_lang_ir::B::Append, &[cur, tup], Ty::Unit)), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                        bb.define(&out_name, nx);
+                        let nd = bb.if_else_value(skip, |_| Ok(one), |_| Ok(dn)).map_err(|e| alloc::format!("{}", e))?;
+                        bb.define(&done_name, nd);
+                        let i2 = bb.bin(BinOp::Add, i, one);
+                        bb.define("__kd_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(b.load(&out_name).map_err(|e| alloc::format!("{}", e))?);
+            }
+            if name == "lists:splitwith" && args.len() == 2 {
+                // `lists:splitwith(Pred, List)` -> [Prefix, Rest].
+                let f = emit_expr(em, b, &args[0])?;
+                let l = emit_expr(em, b, &args[1])?;
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[l]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let pre_name = alloc::format!("__sw_pre_{}", b.block_count());
+                let rest_name = alloc::format!("__sw_rest_{}", b.block_count());
+                let on_name = alloc::format!("__sw_on_{}", b.block_count());
+                let l_name = alloc::format!("__sw_l_{}", b.block_count());
+                let emp1 = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                let emp2 = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                b.define(&pre_name, emp1);
+                b.define(&rest_name, emp2);
+                b.define(&on_name, one);
+                b.define(&l_name, l);
+                b.define("__sw_i", zero);
+                b.while_loop(
+                    |bb| { let i = bb.load("__sw_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__sw_i").map_err(|e| alloc::format!("{}", e))?;
+                        let lv = bb.load(&l_name).map_err(|e| alloc::format!("{}", e))?;
+                        let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[lv, i]);
+                        let cond = bb.call_ind(f, x);
+                        let on = bb.load(&on_name).map_err(|e| alloc::format!("{}", e))?;
+                        let on_bool = bb.bin(BinOp::Ne, on, zero);
+                        let cond_bool = bb.bin(BinOp::Ne, cond, zero);
+                        let take = bb.bin(BinOp::And, on_bool, cond_bool);
+                        let cur_p = bb.load(&pre_name).map_err(|e| alloc::format!("{}", e))?;
+                        let np = bb.if_else_value(take, |bb2| Ok(bb2.builtin(easy_lang_ir::B::Append, &[cur_p, x], Ty::Unit)), |_| Ok(cur_p)).map_err(|e| alloc::format!("{}", e))?;
+                        bb.define(&pre_name, np);
+                        let cur_r = bb.load(&rest_name).map_err(|e| alloc::format!("{}", e))?;
+                        let nr = bb.if_else_value(take, |_| Ok(cur_r), |bb2| Ok(bb2.builtin(easy_lang_ir::B::Append, &[cur_r, x], Ty::Unit))).map_err(|e| alloc::format!("{}", e))?;
+                        bb.define(&rest_name, nr);
+                        let non = bb.if_else_value(take, |_| Ok(on), |_| Ok(zero)).map_err(|e| alloc::format!("{}", e))?;
+                        bb.define(&on_name, non);
+                        let i2 = bb.bin(BinOp::Add, i, one);
+                        bb.define("__sw_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                let pv = b.load(&pre_name).map_err(|e| alloc::format!("{}", e))?;
+                let rv = b.load(&rest_name).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[pv, rv]));
+            }
+            if name == "maps:merge" && args.len() == 2 {
+                // `maps:merge(M1, M2)`: M2 entries override M1; returns a fresh map.
+                let a = emit_expr(em, b, &args[0])?;
+                let c = emit_expr(em, b, &args[1])?;
+                let out = b.builtin(easy_lang_ir::B::Copy, &[a], Ty::Unit);
+                let ks = b.builtin(easy_lang_ir::B::Keys, &[c], Ty::Unit);
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[ks]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let out_name = alloc::format!("__mg_out_{}", b.block_count());
+                let c_name = alloc::format!("__mg_c_{}", b.block_count());
+                b.define(&out_name, out);
+                b.define(&c_name, c);
+                b.define("__mg_i", zero);
+                b.while_loop(
+                    |bb| { let i = bb.load("__mg_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__mg_i").map_err(|e| alloc::format!("{}", e))?;
+                        let k = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[ks, i]);
+                        let cv = bb.load(&c_name).map_err(|e| alloc::format!("{}", e))?;
+                        let v = bb.coll_op(easy_lang_ir::CollOp::DictGet, &[cv, k]);
+                        let cur = bb.load(&out_name).map_err(|e| alloc::format!("{}", e))?;
+                        let nx = bb.coll_op(easy_lang_ir::CollOp::DictSet, &[cur, k, v]);
+                        bb.define(&out_name, nx);
+                        let i2 = bb.bin(BinOp::Add, i, one);
+                        bb.define("__mg_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(b.load(&out_name).map_err(|e| alloc::format!("{}", e))?);
+            }
+            if name == "string:split" && (args.len() == 2 || args.len() == 3) {
+                // `string:split(Str, Sep[, all|leading])`: split into a list of substrings.
+                let sv = emit_expr(em, b, &args[0])?;
+                let sep = emit_expr(em, b, &args[1])?;
+                let all_mode = args.len() == 3 && matches!(&args[2], Expr::Str(x) if x == "all");
+                if all_mode {
+                    return Ok(b.builtin(easy_lang_ir::B::Split, &[sv, sep], Ty::Unit));
+                }
+                // Default / `leading`: split at the FIRST occurrence only.
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[sv]);
+                let one = b.const_i64(1);
+                let zero = b.const_i64(0);
+                let found_name = alloc::format!("__ss_f_{}", b.block_count());
+                let idx_name = alloc::format!("__ss_i_{}", b.block_count());
+                let sn = alloc::format!("__ss_s_{}", b.block_count());
+                let sepn = alloc::format!("__ss_p_{}", b.block_count());
+                b.define(&found_name, zero);
+                b.define(&idx_name, zero);
+                b.define(&sn, sv);
+                b.define(&sepn, sep);
+                b.define("__ss_k", zero);
+                b.while_loop(
+                    |bb| { let i = bb.load("__ss_k").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__ss_k").map_err(|e| alloc::format!("{}", e))?;
+                        let s = bb.load(&sn).map_err(|e| alloc::format!("{}", e))?;
+                        let p = bb.load(&sepn).map_err(|e| alloc::format!("{}", e))?;
+                        let sub = bb.coll_op(easy_lang_ir::CollOp::Slice, &[s, i, n]);
+                        let pl = bb.coll_op(easy_lang_ir::CollOp::Len, &[p]);
+                        let endi = bb.bin(BinOp::Add, i, pl);
+                        let pv = bb.coll_op(easy_lang_ir::CollOp::Slice, &[s, i, endi]);
+                        let eq = bb.bin(BinOp::Eq, pv, p);
+                        let fnd = bb.load(&found_name).map_err(|e| alloc::format!("{}", e))?;
+                        let not_yet = bb.bin(BinOp::Eq, fnd, zero);
+                        let hit = bb.bin(BinOp::And, eq, not_yet);
+                        let ni = bb.if_else_value(hit, |_| Ok(i), |bb2| Ok(bb2.load(&idx_name).map_err(|e| alloc::format!("{}", e))?)).map_err(|e| alloc::format!("{}", e))?;
+                        bb.define(&idx_name, ni);
+                        let nf = bb.if_else_value(hit, |_| Ok(one), |_| Ok(fnd)).map_err(|e| alloc::format!("{}", e))?;
+                        bb.define(&found_name, nf);
+                        let _ = sub;
+                        let i2 = bb.bin(BinOp::Add, i, one);
+                        bb.define("__ss_k", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                let fnd = b.load(&found_name).map_err(|e| alloc::format!("{}", e))?;
+                let ix = b.load(&idx_name).map_err(|e| alloc::format!("{}", e))?;
+                let s2 = b.load(&sn).map_err(|e| alloc::format!("{}", e))?;
+                let p2 = b.load(&sepn).map_err(|e| alloc::format!("{}", e))?;
+                let pl = b.coll_op(easy_lang_ir::CollOp::Len, &[p2]);
+                let after = b.bin(BinOp::Add, ix, pl);
+                let pre = b.coll_op(easy_lang_ir::CollOp::Slice, &[s2, zero, ix]);
+                let suf = b.coll_op(easy_lang_ir::CollOp::Slice, &[s2, after, n]);
+                let has = b.bin(BinOp::Ne, fnd, zero);
+                return Ok(b.if_else_value(has,
+                    |bb2| Ok(bb2.coll_op(easy_lang_ir::CollOp::NewList, &[pre, suf])),
+                    |bb2| Ok(bb2.coll_op(easy_lang_ir::CollOp::NewList, &[s2])),
+                ).map_err(|e| alloc::format!("{}", e))?);
+            }
+            if name == "lists:zipwith" && args.len() == 3 {
+                // `lists:zipwith(Fun, A, B)`: apply Fun(X, Y) to each pair, like zip+map.
+                let f = emit_expr(em, b, &args[0])?;
+                let a = emit_expr(em, b, &args[1])?;
+                let c = emit_expr(em, b, &args[2])?;
+                let na = b.coll_op(easy_lang_ir::CollOp::Len, &[a]);
+                let nc = b.coll_op(easy_lang_ir::CollOp::Len, &[c]);
+                let n = b.builtin(easy_lang_ir::B::Min, &[na, nc], Ty::I64);
+                let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let a_name = alloc::format!("__zw_a_{}", b.block_count());
+                let c_name = alloc::format!("__zw_c_{}", b.block_count());
+                let out_name = alloc::format!("__zw_o_{}", b.block_count());
+                let n_name = alloc::format!("__zw_n_{}", b.block_count());
+                b.define(&a_name, a);
+                b.define(&c_name, c);
+                b.define(&out_name, out);
+                b.define(&n_name, n);
+                b.define("__zw_i", zero);
+                b.while_loop(
+                    |bb| { let i = bb.load("__zw_i").map_err(|e| alloc::format!("{}", e))?; let nn = bb.load(&n_name).map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, nn)) },
+                    |bb| {
+                        let i = bb.load("__zw_i").map_err(|e| alloc::format!("{}", e))?;
+                        let av = bb.load(&a_name).map_err(|e| alloc::format!("{}", e))?;
+                        let cv = bb.load(&c_name).map_err(|e| alloc::format!("{}", e))?;
+                        let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[av, i]);
+                        let yv = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[cv, i]);
+                        let r = bb.call_ind2(f, x, yv);
+                        let cur = bb.load(&out_name).map_err(|e| alloc::format!("{}", e))?;
+                        let nx = bb.builtin(easy_lang_ir::B::Append, &[cur, r], Ty::Unit);
+                        bb.define(&out_name, nx);
+                        let i2 = bb.bin(BinOp::Add, i, one);
+                        bb.define("__zw_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(b.load(&out_name).map_err(|e| alloc::format!("{}", e))?);
+            }
             if (name == "lists:sort" || name == "lists:sort") && args.len() == 1 {
                 let a = emit_expr(em, b, &args[0])?;
                 return Ok(b.builtin(easy_lang_ir::B::Sorted, &[a], Ty::Unit));
