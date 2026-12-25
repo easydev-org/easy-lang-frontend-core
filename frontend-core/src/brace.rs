@@ -2368,7 +2368,7 @@ impl P {
         Ok(out)
     }
 
-    /// Java `record P(int x, int y) { ... }`.
+    /// Java/C# `record P(int x, int y)` / `record P(int X, int Y);`.
     fn parse_java_record(&mut self) -> Result<StructDecl, String> {
         self.i += 1; // record
         let name = self.ident()?;
@@ -2395,7 +2395,7 @@ impl P {
         if self.at_op("{") {
             self.i += 1;
             while !self.at_op("}") && !matches!(self.peek(), Tk::Eof) {
-                while self.at_kw("public") || self.at_kw("private") || self.at_kw("protected") || self.at_kw("static") || self.at_kw("final") { self.i += 1; }
+                while self.at_kw("public") || self.at_kw("private") || self.at_kw("protected") || self.at_kw("static") || self.at_kw("final") || self.at_kw("override") { self.i += 1; }
                 let rt = self.ty()?;
                 let mname = self.ident()?;
                 let (params, _r) = self.parse_sig()?;
@@ -2403,6 +2403,45 @@ impl P {
                 methods.push(Func { name: mname, tparams: Vec::new(), params, ret: rt, body, is_static: false, is_export: false, defaults: Vec::new() });
             }
             self.eat_op("}")?;
+        }
+        if self.at_op(";") { self.i += 1; }
+        // Default `ToString()`/`Equals(object)` for records when the body did not supply them.
+        if !methods.iter().any(|m| m.name == "toString" || m.name == "ToString") {
+            let mut parts: Vec<Expr> = Vec::new();
+            if self.syn.host_clr {
+                parts.push(Expr::Str(alloc::format!("{} {{ ", name)));
+                for (k, (fname, _)) in fields.iter().enumerate() {
+                    if k > 0 { parts.push(Expr::Str(String::from(", "))); }
+                    parts.push(Expr::Str(alloc::format!("{} = ", fname)));
+                    parts.push(Expr::Field(Box::new(Expr::Var(String::from("this"))), fname.clone()));
+                }
+                parts.push(Expr::Str(String::from(" }")));
+            } else {
+                parts.push(Expr::Str(alloc::format!("{}[", name)));
+                for (k, (fname, _)) in fields.iter().enumerate() {
+                    if k > 0 { parts.push(Expr::Str(String::from(", "))); }
+                    parts.push(Expr::Str(alloc::format!("{}=", fname)));
+                    parts.push(Expr::Field(Box::new(Expr::Var(String::from("this"))), fname.clone()));
+                }
+                parts.push(Expr::Str(String::from("]")));
+            }
+            let mut it = parts.into_iter();
+            let mut acc = it.next().unwrap_or(Expr::Str(String::new()));
+            for p in it { acc = Expr::Bin(BinOp::Add, Box::new(acc), Box::new(p)); }
+            let tname = if self.syn.host_clr { String::from("ToString") } else { String::from("toString") };
+            methods.push(Func { name: tname, tparams: Vec::new(), params: Vec::new(), ret: Ty::Str, body: alloc::vec![Stmt::Return(acc)], is_static: false, is_export: false, defaults: Vec::new() });
+        }
+        if !methods.iter().any(|m| m.name == "Equals" || m.name == "equals") {
+            // Structural equality against another instance of the same record.
+            let mut cond: Option<Expr> = None;
+            for (fname, _) in fields.iter() {
+                let a = Expr::Field(Box::new(Expr::Var(String::from("this"))), fname.clone());
+                let b = Expr::Field(Box::new(Expr::Var(String::from("o"))), fname.clone());
+                let eq = Expr::Bin(BinOp::Eq, Box::new(a), Box::new(b));
+                cond = Some(match cond { None => eq, Some(prev) => Expr::Bin(BinOp::And, Box::new(prev), Box::new(eq)) });
+            }
+            let body = alloc::vec![Stmt::Return(cond.unwrap_or(Expr::Bool(true)))];
+            methods.push(Func { name: String::from("Equals"), tparams: Vec::new(), params: alloc::vec![(String::from("o"), Ty::I64)], ret: Ty::Bool, body, is_static: false, is_export: false, defaults: Vec::new() });
         }
         self.cur_locals.clear();
         self.cur_fields = prev;
