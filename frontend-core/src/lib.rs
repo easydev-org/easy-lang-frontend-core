@@ -5906,7 +5906,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             | "split" | "Split" | "splitlines" | "toSet" | "toList" | "reversed"
             | "Where" | "Select" | "Sum" | "First" | "Last" | "Count" | "Any" | "All" | "Aggregate" | "aggregate" | "Fold" | "fold"
             | "asFlow" | "onEach" | "onStart" | "onCompletion" | "distinctUntilChanged" | "single" | "singleOrNull"
-            | "firstOrNull" | "lastOrNull" | "flatMapConcat" | "flatMapMerge" | "zip" | "chunked" | "scan" | "runningFold" | "sortedByDescending" | "maxOrNull" | "minOrNull" | "windowed" | "max" | "min"
+            | "firstOrNull" | "lastOrNull" | "flatMapConcat" | "flatMapMerge" | "zip" | "chunked" | "scan" | "runningFold" | "sortedByDescending" | "maxOrNull" | "minOrNull" | "windowed"
             | "collectIndexed" | "collect" | "emptyFlow" | "reduce" | "catch" | "flowOn" | "conflate"
             | "firstOrNull" | "toMutableList" | "toTypedArray" | "deferred" | "expand" => RecvKind::List,
             _ => RecvKind::Unknown,
@@ -9798,21 +9798,21 @@ fn emit_builtin_method(
                     return Ok(Some(res2));
                 }
                 "stream" | "toList" | "asReversed" => return Ok(Some(recv)),
-                "max" | "maxOrNull" if av.is_empty() => {
+                "max" | "maxOrNull" if av.is_empty() && em.kotlin => {
                     let z = b.const_i64(0);
                     let n = b.coll_op(CollOp::Len, &[recv]);
                     let has = b.bin(BO::Gt, n, z);
                     let mx = b.builtin(B::MaxList, &[recv], Ty::I64);
                     return Ok(Some(b.if_else_value(has, |_| Ok(mx), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?));
                 }
-                "min" | "minOrNull" if av.is_empty() => {
+                "min" | "minOrNull" if av.is_empty() && em.kotlin => {
                     let z = b.const_i64(0);
                     let n = b.coll_op(CollOp::Len, &[recv]);
                     let has = b.bin(BO::Gt, n, z);
                     let mn = b.builtin(B::MinList, &[recv], Ty::I64);
                     return Ok(Some(b.if_else_value(has, |_| Ok(mn), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?));
                 }
-                "windowed" if av.len() == 1 || av.len() == 2 => {
+                "windowed" if (av.len() == 1 || av.len() == 2) && em.kotlin => {
                     // Kotlin `xs.windowed(size[, step])`: sliding windows as nested lists.
                     let size = av[0];
                     let step = if av.len() == 2 { av[1] } else { b.const_i64(1) };
@@ -9838,7 +9838,7 @@ fn emit_builtin_method(
                     ).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(b.load("__wd_out").map_err(|e| alloc::format!("{}", e))?));
                 }
-                "zip" if av.len() == 1 && matches!(margs.first(), Some(Expr::List(_) | Expr::Var(_) | Expr::Call(..))) && !matches!(margs.first(), Some(Expr::Lambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_))) => {
+                "zip" if av.len() == 1 && em.kotlin && !matches!(margs.first(), Some(Expr::Lambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_))) => {
                     // Kotlin `a.zip(b)` without transform: list of Pair(first, second) records.
                     let other = av[0];
                     let na = b.coll_op(CollOp::Len, &[recv]);
