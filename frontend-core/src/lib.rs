@@ -18027,6 +18027,155 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 }
                 return Ok(b.const_str("ok"));
             }
+            // ---- OTP `gen_event` behaviour dispatch ----
+            // Event manager object holds `handlers` = list of `[mod, state]`. A single callback
+            // module per program uses the standard `init/1`, `handle_event/2`, `handle_call/2`,
+            // `terminate/2` names (same convention as the gen_server/gen_statem dispatch).
+            if name == "__gev_start" {
+                let mgr = b.new_obj(&["handlers"]);
+                let empty = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                b.obj_set(mgr, "handlers", empty);
+                let ok = b.const_str("ok");
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[ok, mgr]));
+            }
+            if name == "__gev_add" && args.len() >= 2 {
+                let mgr = emit_expr(em, b, &args[0])?;
+                let modv = emit_expr(em, b, &args[1])?;
+                let init_args = if args.len() >= 3 { emit_expr(em, b, &args[2])? } else { b.const_i64(0) };
+                let state = if let Some(&fi) = em.fns.get("init") {
+                    let rt = ret_ty_of(em, fi);
+                    let res = b.call(fi, &[init_args], rt);
+                    let one = b.const_i64(1);
+                    b.coll_op(easy_lang_ir::CollOp::ListGet, &[res, one])
+                } else { b.const_i64(0) };
+                let entry = b.coll_op(easy_lang_ir::CollOp::NewList, &[modv, state]);
+                let hs = b.obj_get(mgr, "handlers");
+                let hs2 = b.builtin(easy_lang_ir::B::Append, &[hs, entry], Ty::Unit);
+                let _ = hs2;
+                // Re-read handlers after Append (lists are cell-backed and Append mutates in place).
+                let _ = b.obj_set(mgr, "handlers", hs);
+                let ok = b.const_str("ok");
+                return Ok(ok);
+            }
+            if name == "__gev_notify" && args.len() >= 2 {
+                let mgr = emit_expr(em, b, &args[0])?;
+                let ev = emit_expr(em, b, &args[1])?;
+                let hs = b.obj_get(mgr, "handlers");
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[hs]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let two = b.const_i64(2);
+                let hs_name = alloc::format!("__gev_hs_{}", b.block_count());
+                let mgr_name = alloc::format!("__gev_mgr_{}", b.block_count());
+                let ev_name = alloc::format!("__gev_ev_{}", b.block_count());
+                let out_name = alloc::format!("__gev_out_{}", b.block_count());
+                b.define(&hs_name, hs);
+                b.define(&mgr_name, mgr);
+                b.define(&ev_name, ev);
+                b.define("__gev_i", zero);
+                b.define(&out_name, hs);
+                if let Some(&fi) = em.fns.get("handle_event") {
+                    let rt = ret_ty_of(em, fi);
+                    let n_name = alloc::format!("__gev_n_{}", b.block_count());
+                    b.define(&n_name, n);
+                    b.while_loop(
+                        |bb| {
+                            let i = bb.load("__gev_i")?;
+                            let nn = bb.load(&n_name)?;
+                            Ok(bb.bin(BinOp::Lt, i, nn))
+                        },
+                        |bb| {
+                            let i = bb.load("__gev_i").map_err(|e| alloc::format!("{}", e))?;
+                            let cur = bb.load(&out_name).map_err(|e| alloc::format!("{}", e))?;
+                            let evv = bb.load(&ev_name).map_err(|e| alloc::format!("{}", e))?;
+                            let entry = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[cur, i]);
+                            let state = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[entry, one]);
+                            let res = bb.call(fi, &[evv, state], rt);
+                            let new_state = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[res, one]);
+                            let modv = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[entry, zero]);
+                            let new_entry = bb.coll_op(easy_lang_ir::CollOp::NewList, &[modv, new_state]);
+                            // Replace element i in place (ListSet).
+                            let cur2 = bb.load(&out_name).map_err(|e| alloc::format!("{}", e))?;
+                            let ii = bb.load("__gev_i").map_err(|e| alloc::format!("{}", e))?;
+                            let hs2 = bb.coll_op(easy_lang_ir::CollOp::ListSet, &[cur2, ii, new_entry]);
+                            bb.define(&out_name, hs2);
+                            let i2 = bb.load("__gev_i").map_err(|e| alloc::format!("{}", e))?;
+                            let i3 = bb.bin(BinOp::Add, i2, one);
+                            bb.define("__gev_i", i3);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let final_hs = b.load(&out_name).map_err(|e| alloc::format!("{}", e))?;
+                    let mgrv = b.load(&mgr_name).map_err(|e| alloc::format!("{}", e))?;
+                    b.obj_set(mgrv, "handlers", final_hs);
+                }
+                let _ = two;
+                return Ok(b.const_str("ok"));
+            }
+            if name == "__gev_call" && args.len() >= 3 {
+                let mgr = emit_expr(em, b, &args[0])?;
+                let req = emit_expr(em, b, &args[2])?;
+                let hs = b.obj_get(mgr, "handlers");
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let two = b.const_i64(2);
+                let entry = b.coll_op(easy_lang_ir::CollOp::ListGet, &[hs, zero]);
+                let state = b.coll_op(easy_lang_ir::CollOp::ListGet, &[entry, one]);
+                if let Some(&fi) = em.fns.get("handle_call") {
+                    let rt = ret_ty_of(em, fi);
+                    let res = b.call(fi, &[req, state], rt);
+                    let reply = b.coll_op(easy_lang_ir::CollOp::ListGet, &[res, one]);
+                    let new_state = b.coll_op(easy_lang_ir::CollOp::ListGet, &[res, two]);
+                    let mod0 = b.coll_op(easy_lang_ir::CollOp::ListGet, &[entry, zero]);
+                    let new_entry = b.coll_op(easy_lang_ir::CollOp::NewList, &[mod0, new_state]);
+                    let new_hs = b.coll_op(easy_lang_ir::CollOp::NewList, &[new_entry]);
+                    b.obj_set(mgr, "handlers", new_hs);
+                    return Ok(reply);
+                }
+                return Ok(b.const_i64(0));
+            }
+            if name == "__gev_delete" && args.len() >= 2 {
+                let mgr = emit_expr(em, b, &args[0])?;
+                let args_v = if args.len() >= 3 { emit_expr(em, b, &args[2])? } else { b.const_i64(0) };
+                let hs = b.obj_get(mgr, "handlers");
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let entry = b.coll_op(easy_lang_ir::CollOp::ListGet, &[hs, zero]);
+                let state = b.coll_op(easy_lang_ir::CollOp::ListGet, &[entry, one]);
+                if let Some(&fi) = em.fns.get("terminate") {
+                    let rt = ret_ty_of(em, fi);
+                    b.call(fi, &[args_v, state], rt);
+                }
+                let empty = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                b.obj_set(mgr, "handlers", empty);
+                return Ok(b.const_str("ok"));
+            }
+            if name == "__gev_which" && args.len() >= 1 {
+                let mgr = emit_expr(em, b, &args[0])?;
+                let hs = b.obj_get(mgr, "handlers");
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let entry = b.coll_op(easy_lang_ir::CollOp::ListGet, &[hs, zero]);
+                let modv = b.coll_op(easy_lang_ir::CollOp::ListGet, &[entry, zero]);
+                let _ = one;
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[modv]));
+            }
+            if name == "__gev_stop" && args.len() >= 1 {
+                let mgr = emit_expr(em, b, &args[0])?;
+                let hs = b.obj_get(mgr, "handlers");
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let entry = b.coll_op(easy_lang_ir::CollOp::ListGet, &[hs, zero]);
+                let state = b.coll_op(easy_lang_ir::CollOp::ListGet, &[entry, one]);
+                if let Some(&fi) = em.fns.get("terminate") {
+                    let rt = ret_ty_of(em, fi);
+                    let reason = b.const_str("normal");
+                    b.call(fi, &[reason, state], rt);
+                }
+                let empty = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                b.obj_set(mgr, "handlers", empty);
+                return Ok(b.const_str("ok"));
+            }
             // `gen_server:stop(Handle)` -> optional `terminate(Reason, State)`, then `ok`.
             if name == "__gs_stop" && !args.is_empty() {
                 let srv = emit_expr(em, b, &args[0])?;

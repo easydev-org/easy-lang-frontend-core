@@ -1111,6 +1111,18 @@ impl P {
                         "gen_statem:stop" => return Ok(Expr::Call(String::from("__statem_stop"), args)),
                         _ => {}
                     }
+                    // OTP `gen_event` behaviour API: event manager with handler list, notify and
+                    // synchronous call to a handler.
+                    match a.as_str() {
+                        "gen_event:start_link" => return Ok(Expr::Call(String::from("__gev_start"), args)),
+                        "gen_event:add_handler" => return Ok(Expr::Call(String::from("__gev_add"), args)),
+                        "gen_event:notify" => return Ok(Expr::Call(String::from("__gev_notify"), args)),
+                        "gen_event:call" => return Ok(Expr::Call(String::from("__gev_call"), args)),
+                        "gen_event:delete_handler" => return Ok(Expr::Call(String::from("__gev_delete"), args)),
+                        "gen_event:stop" => return Ok(Expr::Call(String::from("__gev_stop"), args)),
+                        "gen_event:which_handlers" => return Ok(Expr::Call(String::from("__gev_which"), args)),
+                        _ => {}
+                    }
                     // OTP `supervisor` behaviour API (init/1 -> {ok, {Flags, ChildSpecs}} with
                     // one_for_one/one_for_all/rest_for_one strategies; child spawn/restart/
                     // terminate/delete; which_children/count_children; stop via gen_server:stop).
