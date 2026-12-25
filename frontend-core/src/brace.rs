@@ -3238,6 +3238,19 @@ impl P {
             self.end_stmt()?;
             return Ok(Stmt::Throw(e));
         }
+        // C# iterator statement `yield return expr;` / `yield break;`.
+        if self.at_kw("yield") && matches!(self.peek_n(1), Tk::Id(w) if w == "return" || w == "break") {
+            self.i += 1;
+            let is_break = self.at_kw("break");
+            self.i += 1;
+            if is_break {
+                self.end_stmt()?;
+                return Ok(Stmt::Return(Expr::Int(0)));
+            }
+            let e = self.expr()?;
+            self.end_stmt()?;
+            return Ok(Stmt::ExprStmt(Expr::Call(String::from("__yield"), alloc::vec![e])));
+        }
         // C# `using (var d = expr) { body }` resource statement: evaluate/release is a no-op in
         // the demo subset; run the body (binding the declaration name if present).
         if self.at_kw("using") && matches!(self.peek_n(1), Tk::Op("(")) {

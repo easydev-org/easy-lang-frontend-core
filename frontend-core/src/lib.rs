@@ -401,6 +401,9 @@ struct Emitter {
     varargs: BTreeMap<u16, usize>,
     /// Classes that have a `static { ... }` block.
     static_classes: Vec<String>,
+    /// Function names (mangled) whose bodies contain `yield` (C# iterators); call sites
+    /// materialise their yielded values with GenNew/GenStep.
+    generators: alloc::collections::BTreeSet<String>,
     /// Active loop labels (innermost last) with the emitter loop-nesting depth where each was
     /// pushed — for labeled break/continue targeting a specific enclosing loop.
     label_depth: core::cell::RefCell<Vec<(String, usize)>>,
@@ -684,6 +687,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         ctors: BTreeMap::new(),
         varargs: BTreeMap::new(),
         static_classes: ast.static_init_classes.clone(),
+        generators: alloc::collections::BTreeSet::new(),
         label_depth: core::cell::RefCell::new(Vec::new()),
         loop_depth: core::cell::Cell::new(0),
         abstract_methods: ast.structs.iter().flat_map(|s| s.methods.iter()).filter(|m| m.body.is_empty() && m.name != "__ctor").map(|m| m.name.clone()).collect(),
@@ -2571,6 +2575,9 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     }
     let mut pb = ProgramBuilder::new();
     em.funcs = ordered.clone();
+    for f in &ordered {
+        if body_has_call(&f.body, "__yield") { em.generators.insert(f.name.clone()); }
+    }
     for f in &ordered {
         let mut func = emit_func(&em, f)?;
         // Propagate constant-folded default argument values into the IR Func so backends can
@@ -10160,6 +10167,40 @@ fn static_obj_of(em: &Emitter, b: &mut FnBuilder, cls: &str) -> Result<u32, Stri
     let sv = b.new_obj(&flds);
     b.define(&alloc::format!("__static_{}", cls), sv);
     Ok(sv)
+}
+
+/// Emit a call to user function `fi`. When `fi` is a generator (contains `yield`), drive it
+/// with `GenNew`/`GenStep` and collect the yielded values into a list.
+fn emit_user_call(em: &Emitter, b: &mut FnBuilder, fi: u16, args: &[u32], rt: Ty) -> Result<u32, String> {
+    let is_gen = em.funcs.get(fi as usize).map(|f| em.generators.contains(&f.name)).unwrap_or(false);
+    if !is_gen {
+        return Ok(b.call(fi, args, rt));
+    }
+    let gen = b.gen_new(fi, args);
+    let acc = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+    let acc_name = alloc::format!("__genacc_{}", b.block_count());
+    b.define(&acc_name, acc);
+    let acc_name_c = acc_name.clone();
+    b.while_loop(
+        |bb| Ok(bb.const_bool(true)),
+        |bb| {
+            let (val, found) = bb.gen_step(gen);
+            let zero = bb.const_i64(0);
+            let none = bb.bin(BinOp::Eq, found, zero);
+            let acc_name_b = acc_name_c.clone();
+            bb.if_else(none,
+                |c| { c.break_loop(); Ok(()) },
+                |c| {
+                    let cur = c.load(&acc_name_b).map_err(|e| easy_lang_ir::SsaError::Msg(alloc::format!("{}", e)))?;
+                    let nxt = c.builtin(easy_lang_ir::B::Append, &[cur, val], Ty::Unit);
+                    c.define(&acc_name_b, nxt);
+                    Ok(())
+                },
+            ).map_err(|e| alloc::format!("{}", e))?;
+            Ok(())
+        },
+    ).map_err(|e| alloc::format!("{}", e))?;
+    b.load(&acc_name).map_err(|e| alloc::format!("{}", e))
 }
 
 fn emit_func(em: &Emitter, f: &Func) -> Result<easy_lang_ir::Func, String> {
@@ -18102,6 +18143,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 }
                 return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &vals));
             }
+            // C# `yield return v` — mark the current (generator) function as yielding `v`. The
+            // call site collects yields via GenNew/GenStep; on MIR targets the generator body is
+            // lowered through the eager-collection twin.
+            if name == "__yield" && args.len() == 1 {
+                let v = emit_expr(em, b, &args[0])?;
+                b.yield_val(v);
+                return Ok(b.const_i64(0));
+            }
             if em.kotlin && name == "__coro_timeout" && (args.len() == 3 || args.len() == 4) {
                 // withTimeoutOrNull / withTimeout: implemented by the scheduler helper.
                 let sched = emit_expr(em, b, &args[0])?;
@@ -19896,12 +19945,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     let rt = ret_ty_of(em, fi);
                     let mut sa = sargs.clone();
                     if let Some(sv) = static_this_arg(em, b, fi) { sa.insert(0, sv); }
-                    b.call(fi, &sa, rt)
+                    emit_user_call(em, b, fi, &sa, rt)?
                 } else if let Some(&fi) = em.fns.get(&mangled) {
                     let rt = ret_ty_of(em, fi);
                     let mut sa = sargs.clone();
                     if let Some(sv) = static_this_arg(em, b, fi) { sa.insert(0, sv); }
-                    b.call(fi, &sa, rt)
+                    emit_user_call(em, b, fi, &sa, rt)?
                 } else if em.methods.contains_key(&target) {
                     emit_method_call(em, b, &target, &mut av.clone(), args)?
                 } else {
@@ -19914,7 +19963,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     b.call(fi, &av, rt)
                 } else if let Some(&fi) = em.fns.get(&mangled) {
                     let rt = ret_ty_of(em, fi);
-                    b.call(fi, &av, rt)
+                    emit_user_call(em, b, fi, &av, rt)?
                 } else if em.methods.contains_key(&target) {
                     emit_method_call(em, b, &target, &mut av.clone(), args)?
                 } else {
@@ -19925,7 +19974,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let rt = ret_ty_of(em, fi);
                 let mut ca = av.clone();
                 if let Some(sv) = static_this_arg(em, b, fi) { ca.insert(0, sv); }
-                b.call(fi, &ca, rt)
+                emit_user_call(em, b, fi, &ca, rt)?
             } else if em.methods.contains_key(&target) && b.load("this").is_ok() && !av.is_empty() && false {
                 unreachable!()
             } else if em.methods.contains_key(&target) && b.load("this").is_ok() && av.is_empty() && !em.fns.contains_key(&target) {
@@ -19952,7 +20001,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let av2 = pack_varargs(em, b, fi, avd);
                 let mut ca = av2.clone();
                 if let Some(sv) = static_this_arg(em, b, fi) { ca.insert(0, sv); }
-                b.call(fi, &ca, rt)
+                emit_user_call(em, b, fi, &ca, rt)?
             } else if em.methods.contains_key(&target) {
                 emit_method_call(em, b, &target, &mut av.clone(), args)?
             } else if let Some(sd) = em.structs.get(&target).cloned() {
