@@ -9784,6 +9784,11 @@ fn emit_builtin_method(
                     let z = b.const_i64(0);
                     return Ok(Some(b.bin(BO::Eq, n, z)));
                 }
+                "isNotEmpty" => {
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    return Ok(Some(b.bin(BO::Ne, n, z)));
+                }
                 "first" | "First" => {
                     let z = b.const_i64(0);
                     return Ok(Some(b.coll_op(CollOp::ListGet, &[recv, z])));
@@ -10242,6 +10247,11 @@ fn emit_builtin_method(
                     let z = b.const_i64(0);
                     return Ok(Some(b.bin(BO::Eq, n, z)));
                 }
+                "isNotEmpty" => {
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    return Ok(Some(b.bin(BO::Ne, n, z)));
+                }
                 "remove" => {
                     if av.len() != 1 { return Ok(None); }
                     return Ok(Some(b.coll_op(CollOp::DictRemove, &[recv, av[0]])));
@@ -10270,6 +10280,11 @@ fn emit_builtin_method(
                     let n = b.coll_op(CollOp::Len, &[recv]);
                     let z = b.const_i64(0);
                     return Ok(Some(b.bin(BO::Eq, n, z)));
+                }
+                "isNotEmpty" => {
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    return Ok(Some(b.bin(BO::Ne, n, z)));
                 }
                 _ => return Ok(None),
             }
@@ -14859,6 +14874,17 @@ fn dart_is_proc_stream(em: &Emitter, e: &Expr) -> bool {
 
 fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, margs: &[Expr]) -> Result<Option<u32>, String> {
     use easy_lang_ir::{B, BinOp as BO, CollOp};
+    if em.dart && mname == "compareTo" && margs.len() == 1 {
+        let rv = emit_expr(em, b, recv)?;
+        let ov = emit_expr(em, b, &margs[0])?;
+        let z = b.const_i64(0);
+        let one = b.const_i64(1);
+        let m1 = b.const_i64(-1);
+        let lt = b.bin(BO::Lt, rv, ov);
+        let gt = b.bin(BO::Gt, rv, ov);
+        let r1 = b.if_else_value(lt, |_| Ok(m1), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?;
+        return b.if_else_value(gt, |_| Ok(one), |_| Ok(r1)).map_err(|e| alloc::format!("{}", e)).map(Some);
+    }
     // dart:convert singletons parsed as method receivers (`utf8.encode(...)`, `base64.encode(...)`).
     if let Expr::Var(v) = recv {
         if v == "utf8" && margs.len() == 1 {
@@ -23514,6 +23540,13 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let base = emit_expr(em, b, a)?;
                 let idx = b.const_i64(if matches!(fname.as_str(), "Key" | "key") { 0 } else { 1 });
                 return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[base, idx]));
+            }
+            // Dart List / Map / String `isNotEmpty` property.
+            if fname == "isNotEmpty" && matches!(recv_kind_of(em, a), RecvKind::List | RecvKind::Dict | RecvKind::Str) {
+                let base = emit_expr(em, b, a)?;
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[base]);
+                let z = b.const_i64(0);
+                return Ok(b.bin(BinOp::Ne, n, z));
             }
             // Dart String property `s.isEmpty` -> Len == 0.
             if em.dart && fname == "isEmpty" && matches!(recv_kind_of(em, a), RecvKind::Str) {
