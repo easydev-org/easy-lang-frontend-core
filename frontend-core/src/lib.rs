@@ -5908,7 +5908,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             | "asFlow" | "onEach" | "onStart" | "onCompletion" | "distinctUntilChanged" | "single" | "singleOrNull"
             | "firstOrNull" | "lastOrNull" | "flatMapConcat" | "flatMapMerge" | "zip" | "chunked" | "scan" | "runningFold" | "sortedByDescending" | "maxOrNull" | "minOrNull" | "windowed"
             | "collectIndexed" | "collect" | "emptyFlow" | "reduce" | "catch" | "flowOn" | "conflate"
-            | "firstOrNull" | "toMutableList" | "toTypedArray" | "deferred" | "expand" => RecvKind::List,
+            | "firstOrNull" | "toMutableList" | "toTypedArray" | "deferred" | "expand" | "dropLast" | "zipWithNext" | "runningReduce" | "indexOfFirst" | "indexOfLast" | "foldIndexed" | "reduceIndexed" => RecvKind::List,
             _ => RecvKind::Unknown,
         },
         _ => RecvKind::Unknown,
@@ -10092,6 +10092,153 @@ fn emit_builtin_method(
                     ).map_err(|e| alloc::format!("{}", e))?;
                     let r = b.load("__fn_out").map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(r));
+                }
+                "dropLast" if av.len() == 1 && em.kotlin => {
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let end = b.bin(BO::Sub, n, av[0]);
+                    let z0 = b.const_i64(0);
+                    return Ok(Some(b.coll_op(CollOp::Slice, &[recv, z0, end])));
+                }
+                "takeLast" if av.len() == 1 && em.kotlin => {
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let st = b.bin(BO::Sub, n, av[0]);
+                    return Ok(Some(b.coll_op(CollOp::Slice, &[recv, st, n])));
+                }
+                "zipWithNext" if em.kotlin => {
+                    // Kotlin `xs.zipWithNext()` -> pairs of adjacent elements (or with transform).
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let lim = b.bin(BO::Sub, n, one);
+                    let rn = alloc::format!("__zwn_r_{}", b.block_count());
+                    let on = alloc::format!("__zwn_o_{}", b.block_count());
+                    b.define(&rn, recv);
+                    b.define(&on, out);
+                    b.define("__zwn_i", zero);
+                    let fnv: Option<u32> = if av.len() == 1 && matches!(margs.first(), Some(Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_))) { Some(av[0]) } else { if !margs.is_empty() { return Ok(None); } None };
+                    let rnc = rn.clone(); let onc = on.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__zwn_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, lim)) },
+                        |bb| {
+                            let i = bb.load("__zwn_i").map_err(|e| alloc::format!("{}", e))?;
+                            let src = bb.load(&rnc).map_err(|e| alloc::format!("{}", e))?;
+                            let a = bb.coll_op(CollOp::ListGet, &[src, i]);
+                            let i1 = bb.bin(BO::Add, i, one);
+                            let b2 = bb.coll_op(CollOp::ListGet, &[src, i1]);
+                            let item = match fnv { Some(f) => bb.call_ind2(f, a, b2), None => bb.coll_op(CollOp::NewList, &[a, b2]) };
+                            let cur = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.builtin(B::Append, &[cur, item], Ty::Unit);
+                            bb.define(&onc, nx);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__zwn_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "runningReduce" if av.len() == 1 && em.kotlin => {
+                    let f = av[0];
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let rn = alloc::format!("__rr_r_{}", b.block_count());
+                    let on = alloc::format!("__rr_o_{}", b.block_count());
+                    let an = alloc::format!("__rr_a_{}", b.block_count());
+                    let first = b.coll_op(CollOp::ListGet, &[recv, zero]);
+                    let out1 = b.builtin(B::Append, &[out, first], Ty::Unit);
+                    b.define(&rn, recv);
+                    b.define(&on, out1);
+                    b.define(&an, first);
+                    b.define("__rr_i", one);
+                    let rnc = rn.clone(); let onc = on.clone(); let anc = an.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__rr_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__rr_i").map_err(|e| alloc::format!("{}", e))?;
+                            let src = bb.load(&rnc).map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[src, i]);
+                            let acc = bb.load(&anc).map_err(|e| alloc::format!("{}", e))?;
+                            let r = bb.call_ind2(f, acc, x);
+                            bb.define(&anc, r);
+                            let cur = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.builtin(B::Append, &[cur, r], Ty::Unit);
+                            bb.define(&onc, nx);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__rr_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "indexOfFirst" | "indexOfLast" if av.len() == 1 && em.kotlin => {
+                    let f = av[0];
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let m1 = b.const_i64(-1);
+                    let rn = alloc::format!("__iof_r_{}", b.block_count());
+                    let on = alloc::format!("__iof_o_{}", b.block_count());
+                    b.define(&rn, recv);
+                    b.define(&on, m1);
+                    b.define("__iof_i", zero);
+                    let is_last = name == "indexOfLast";
+                    let rnc = rn.clone(); let onc = on.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__iof_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__iof_i").map_err(|e| alloc::format!("{}", e))?;
+                            let src = bb.load(&rnc).map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[src, i]);
+                            let ok = bb.call_ind(f, x);
+                            let hit = bb.bin(BO::Ne, ok, zero);
+                            let o = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                            if is_last {
+                                let no = bb.if_else_value(hit, |_| Ok(i), |_| Ok(o)).map_err(|e| alloc::format!("{}", e))?;
+                                bb.define(&onc, no);
+                            } else {
+                                let unf = bb.bin(BO::Eq, o, m1);
+                                let upd = bb.bin(BinOp::And, unf, hit);
+                                let no = bb.if_else_value(upd, |_| Ok(i), |_| Ok(o)).map_err(|e| alloc::format!("{}", e))?;
+                                bb.define(&onc, no);
+                            }
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__iof_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "foldIndexed" | "reduceIndexed" if (av.len() == 2 || av.len() == 1) && em.kotlin => {
+                    let (init_opt, f) = if name == "foldIndexed" { (Some(av[0]), av[1]) } else { (None, av[0]) };
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let an = alloc::format!("__fi_a_{}", b.block_count());
+                    let rn = alloc::format!("__fi_r_{}", b.block_count());
+                    b.define(&rn, recv);
+                    b.define("__fi_i", zero);
+                    match init_opt {
+                        Some(iv) => { b.define(&an, iv); }
+                        None => { let first = b.coll_op(CollOp::ListGet, &[recv, zero]); b.define(&an, first); b.define("__fi_i", one); }
+                    }
+                    let rnc = rn.clone(); let anc = an.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__fi_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__fi_i").map_err(|e| alloc::format!("{}", e))?;
+                            let src = bb.load(&rnc).map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[src, i]);
+                            let acc = bb.load(&anc).map_err(|e| alloc::format!("{}", e))?;
+                            let r = bb.apply(f, &[i, acc, x]);
+                            bb.define(&anc, r);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__fi_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&an).map_err(|e| alloc::format!("{}", e))?));
                 }
                 "removeAt" => {
                     if av.len() != 1 { return Ok(None); }
