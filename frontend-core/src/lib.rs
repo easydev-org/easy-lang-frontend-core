@@ -4745,6 +4745,7 @@ fn recv_cls_of(em: &Emitter, e: &Expr) -> Option<String> {
         Expr::Call(n, a) if n == "__await" && a.len() == 1 => recv_cls_of(em, &a[0]),
         Expr::Call(n, a) if n == "__dart_typed" && a.len() == 2 => match &a[0] { Expr::Str(c) => Some(c.clone()), _ => None },
         Expr::Var(v) => em.dart_obj_vars.borrow().get(v).cloned(),
+        Expr::Call(n, _) if n.starts_with("Stream.") => Some(String::from("Stream")),
         Expr::Call(n, _) if n == "HttpClient" => Some(String::from("HttpClient")),
         Expr::Call(n, _) if n == "HttpServer.bind" => Some(String::from("HttpServer")),
         Expr::Method(r, m, _) => {
@@ -4755,6 +4756,9 @@ fn recv_cls_of(em: &Emitter, e: &Expr) -> Option<String> {
                 return Some(String::from("BigInt"));
             }
             match m.as_str() {
+                // Stream pipeline ops preserve the Stream class.
+                "toList" | "map" | "where" | "take" | "skip" | "transform" | "distinct" | "expand" | "asyncMap" => recv_cls_of(em, r),
+                "first" => recv_cls_of(em, r),
                 "getUrl" | "postUrl" | "openUrl" | "open" | "get" | "post" => Some(String::from("HttpClientRequest")),
                 "close" => {
                     // `req.close()` is a response when the receiver is an HttpClientRequest.
@@ -10025,7 +10029,7 @@ fn emit_array_method(em: &Emitter, b: &mut FnBuilder, which: &str, xs: u32, f: u
                     let out2 = bb.builtin(easy_lang_ir::B::Append, &[cur, r], Ty::Unit);
                     bb.define("__am_out", out2);
                 }
-                "filter" => {
+                "filter" | "where" => {
                     let z = bb.const_i64(0);
                     let keep = bb.bin(BinOp::Ne, r, z);
                     let cur = bb.load("__am_out").map_err(|e| alloc::format!("{}", e))?;
@@ -12328,19 +12332,48 @@ fn promise_helper_funcs() -> Vec<Func> {
         is_static: false, is_export: false, defaults: Vec::new(),
     });
 
-    // __promise_coerce(x): a promise box has 3 slots; anything else is a plain awaited value.
+    // __promise_is_box(x) -> 1 if `x` is a promise/coroutine box: a list whose slot 0 is a
+    // state 1..3 with 3/5/8 slots and a reaction list at slot 2 (so a plain list like `[1, 2, 3]`
+    // is not mistaken for a box; non-lists are never boxes).
+    out.push(Func {
+        name: String::from("__promise_is_box"), tparams: Vec::new(),
+        params: alloc::vec![(String::from("x"), Ty::I64)], ret: Ty::I64,
+        body: alloc::vec![
+            Stmt::If(
+                Expr::Bin(BinOp::Or,
+                    Box::new(Expr::Bin(BinOp::Eq, Box::new(Expr::Call(String::from("__type_of"), alloc::vec![v("x")])), Box::new(Expr::Str(String::from("list"))))),
+                    Box::new(Expr::Bin(BinOp::Eq, Box::new(Expr::Call(String::from("__type_of"), alloc::vec![v("x")])), Box::new(Expr::Str(String::from("tuple")))))),
+                alloc::vec![
+                    Stmt::Let(String::from("n"), None, Expr::Call(String::from("len"), alloc::vec![v("x")])),
+                    Stmt::If(
+                        Expr::Bin(BinOp::And,
+                            Box::new(Expr::Bin(BinOp::And,
+                                Box::new(Expr::Bin(BinOp::Or,
+                                    Box::new(Expr::Bin(BinOp::Eq, Box::new(v("n")), Box::new(int(3)))),
+                                    Box::new(Expr::Bin(BinOp::Or,
+                                        Box::new(Expr::Bin(BinOp::Eq, Box::new(v("n")), Box::new(int(5)))),
+                                        Box::new(Expr::Bin(BinOp::Eq, Box::new(v("n")), Box::new(int(8)))))))),
+                                Box::new(Expr::Bin(BinOp::Eq, Box::new(Expr::Call(String::from("__type_of"), alloc::vec![Expr::Index(Box::new(v("x")), Box::new(int(2)))])), Box::new(Expr::Str(String::from("list"))))))),
+                            Box::new(Expr::Bin(BinOp::And,
+                                Box::new(Expr::Bin(BinOp::Ge, Box::new(Expr::Index(Box::new(v("x")), Box::new(int(0)))), Box::new(int(1)))),
+                                Box::new(Expr::Bin(BinOp::Le, Box::new(Expr::Index(Box::new(v("x")), Box::new(int(0)))), Box::new(int(3))))))),
+                        alloc::vec![Stmt::Return(int(1))],
+                        alloc::vec![],
+                    ),
+                ],
+                alloc::vec![],
+            ),
+            Stmt::Return(int(0)),
+        ],
+        is_static: false, is_export: false, defaults: Vec::new(),
+    });
+    // __promise_coerce(x): a promise box passes through; anything else becomes a fulfilled box.
     out.push(Func {
         name: String::from("__promise_coerce"), tparams: Vec::new(),
         params: alloc::vec![(String::from("x"), Ty::I64)], ret: Ty::I64,
         body: alloc::vec![
-            // A promise box has 3 slots; a coroutineScope box has 4 ([state, sid, reactions,
-            // result]). Both are passed through; anything else is wrapped in a fulfilled box.
             Stmt::If(
-                Expr::Bin(BinOp::Or,
-                    Box::new(Expr::Bin(BinOp::Or,
-                        Box::new(Expr::Bin(BinOp::Eq, Box::new(Expr::Call(String::from("len"), alloc::vec![v("x")])), Box::new(int(3)))),
-                        Box::new(Expr::Bin(BinOp::Eq, Box::new(Expr::Call(String::from("len"), alloc::vec![v("x")])), Box::new(int(5)))))),
-                    Box::new(Expr::Bin(BinOp::Eq, Box::new(Expr::Call(String::from("len"), alloc::vec![v("x")])), Box::new(int(8))))),
+                Expr::Bin(BinOp::Eq, Box::new(Expr::Call(String::from("__promise_is_box"), alloc::vec![v("x")])), Box::new(int(1))),
                 alloc::vec![Stmt::Return(v("x"))],
                 alloc::vec![Stmt::Return(Expr::Call(String::from("__promise_make"), alloc::vec![int(1), v("x")]))],
             ),
@@ -13696,6 +13729,72 @@ fn emit_dart_call(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Expr]) ->
         let z = b.const_i64(0);
         return Ok(Some(b.coll_op(CollOp::NewList, &[one, z])));
     }
+    // ---- dart:async Stream constructors (list-backed streams) ----
+    if name == "Stream.fromIterable" && args.len() == 1 {
+        let xs = emit_expr(em, b, &args[0])?;
+        let empty = b.coll_op(CollOp::NewList, &[]);
+        let elems = b.coll_op(CollOp::Concat, &[empty, xs]);
+        let obj = b.new_obj(&["__elems", "__listener"]);
+        b.obj_set(obj, "__elems", elems);
+        let z = b.const_i64(0);
+        b.obj_set(obj, "__listener", z);
+        return Ok(Some(obj));
+    }
+    if name == "Stream.value" && args.len() == 1 {
+        let v = emit_expr(em, b, &args[0])?;
+        let elems = b.coll_op(CollOp::NewList, &[v]);
+        let obj = b.new_obj(&["__elems", "__listener"]);
+        b.obj_set(obj, "__elems", elems);
+        let z = b.const_i64(0);
+        b.obj_set(obj, "__listener", z);
+        return Ok(Some(obj));
+    }
+    if name == "Stream.empty" && args.is_empty() {
+        let elems = b.coll_op(CollOp::NewList, &[]);
+        let obj = b.new_obj(&["__elems", "__listener"]);
+        b.obj_set(obj, "__elems", elems);
+        let z = b.const_i64(0);
+        b.obj_set(obj, "__listener", z);
+        return Ok(Some(obj));
+    }
+    if name == "Stream.periodic" && args.len() >= 1 {
+        // Stream.periodic(Duration, (i) => v) — eagerly materialize the first 10 values unless
+        // followed by `.take(n)` (the take() method slices the list).
+        let f = emit_expr(em, b, &args[1])?;
+        let empty = b.coll_op(CollOp::NewList, &[]);
+        let zero = b.const_i64(0);
+        let one = b.const_i64(1);
+        let ten = b.const_i64(10);
+        b.define("__sp_i", zero);
+        b.define("__sp_out", empty);
+        b.while_loop(
+            |bb| { let i = bb.load("__sp_i")?; Ok(bb.bin(BO::Lt, i, ten)) },
+            |bb| {
+                let i = bb.load("__sp_i")?;
+                let v = bb.call_ind(f, i);
+                let cur = bb.load("__sp_out")?;
+                let nx = bb.builtin(B::Append, &[cur, v], Ty::Unit);
+                bb.define("__sp_out", nx);
+                let i2 = bb.bin(BO::Add, i, one);
+                bb.define("__sp_i", i2);
+                Ok(())
+            },
+        ).map_err(|e| alloc::format!("{}", e))?;
+        let elems = b.load("__sp_out").map_err(|e| alloc::format!("{}", e))?;
+        let obj = b.new_obj(&["__elems", "__listener"]);
+        b.obj_set(obj, "__elems", elems);
+        b.obj_set(obj, "__listener", zero);
+        return Ok(Some(obj));
+    }
+    // `__stream_elems(s)` — the backing list of a stream object (identity for a plain list).
+    if name == "__stream_elems" && args.len() == 1 {
+        let v = emit_expr(em, b, &args[0])?;
+        let e = b.obj_get(v, "__elems");
+        let z = b.const_i64(0);
+        let ne = b.bin(BO::Ne, e, z);
+        let out = b.if_else_value(ne, |_| Ok(e), |_| Ok(v)).map_err(|e| alloc::format!("{}", e))?;
+        return Ok(Some(out));
+    }
     if name == "StreamController" || name.starts_with("__new_StreamController") {
         // StreamController<T>() -> object with `__listener` (closure) and `__done` (closure).
         em.dart_lib_used.set(true);
@@ -14312,6 +14411,7 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
         Expr::Var(v) => em.dart_obj_vars.borrow().get(v).cloned().or_else(|| recv_cls_of(em, recv)),
         Expr::Call(n, _) if em.dart && n == "__dart_ffi_cast" => Some(String::from("FfiPtr")),
         Expr::Call(n, _) if n.starts_with("__new_") => Some(n["__new_".len()..].split('<').next().unwrap_or("").to_string()),
+        Expr::Call(n, _) if n.starts_with("Stream.") => Some(String::from("Stream")),
         Expr::Call(n, _) if n == "Completer" || n == "StreamController" || n == "Random" || n == "StringBuffer" || n == "RegExp" || n == "Uri.parse" || n == "DateTime.utc" || n == "Duration" || n == "File" || n == "Directory" || n == "Directory.systemTemp" || n == "Directory.systemTemp.createTempSync" || n == "Directory.systemTemp.createTemp" || n == "LineSplitter" || n == "JsonEncoder" || n == "JsonDecoder" => {
             Some(match n.as_str() {
                 "Completer" => "Completer", "StreamController" => "StreamController", "Random" => "Random",
@@ -14952,6 +15052,87 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
             return Ok(None);
         }
         "Stream" => {
+            let mk_stream = |bb: &mut FnBuilder, elems: u32| -> u32 {
+                let obj = bb.new_obj(&["__elems", "__listener"]);
+                bb.obj_set(obj, "__elems", elems);
+                let z = bb.const_i64(0);
+                bb.obj_set(obj, "__listener", z);
+                obj
+            };
+            if mname == "toList" && margs.is_empty() {
+                let rv = emit_expr(em, b, recv)?;
+                let elems = b.obj_get(rv, "__elems");
+                let empty = b.coll_op(CollOp::NewList, &[]);
+                return Ok(Some(b.coll_op(CollOp::Concat, &[empty, elems])));
+            }
+            if mname == "first" && margs.is_empty() {
+                let rv = emit_expr(em, b, recv)?;
+                let elems = b.obj_get(rv, "__elems");
+                let z = b.const_i64(0);
+                return Ok(Some(b.coll_op(CollOp::ListGet, &[elems, z])));
+            }
+            if mname == "length" && margs.is_empty() {
+                let rv = emit_expr(em, b, recv)?;
+                let elems = b.obj_get(rv, "__elems");
+                return Ok(Some(b.coll_op(CollOp::Len, &[elems])));
+            }
+            if (mname == "map" || mname == "where") && margs.len() == 1 {
+                let rv = emit_expr(em, b, recv)?;
+                let elems = b.obj_get(rv, "__elems");
+                let f = emit_expr(em, b, &margs[0])?;
+                let out = emit_array_method(em, b, mname, elems, f)?;
+                return Ok(Some(mk_stream(b, out)));
+            }
+            if (mname == "take" || mname == "skip") && margs.len() == 1 {
+                let rv = emit_expr(em, b, recv)?;
+                let elems = b.obj_get(rv, "__elems");
+                let n = emit_expr(em, b, &margs[0])?;
+                let len = b.coll_op(CollOp::Len, &[elems]);
+                let z = b.const_i64(0);
+                let one = b.const_i64(1);
+                let is_skip = mname == "skip";
+                let start = if is_skip { n } else { z };
+                let end = if is_skip { len } else { b.builtin(B::Min, &[len, n], Ty::I64) };
+                let out = b.coll_op(CollOp::NewList, &[]);
+                b.define("__st_i", start);
+                b.define("__st_out", out);
+                b.while_loop(
+                    |bb| { let i = bb.load("__st_i")?; Ok(bb.bin(BO::Lt, i, end)) },
+                    |bb| {
+                        let i = bb.load("__st_i")?;
+                        let x = bb.coll_op(CollOp::ListGet, &[elems, i]);
+                        let cur = bb.load("__st_out")?;
+                        let nx = bb.builtin(B::Append, &[cur, x], Ty::Unit);
+                        bb.define("__st_out", nx);
+                        let i2 = bb.bin(BO::Add, i, one);
+                        bb.define("__st_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                let res = b.load("__st_out").map_err(|e| alloc::format!("{}", e))?;
+                return Ok(Some(mk_stream(b, res)));
+            }
+            if mname == "forEach" && margs.len() == 1 {
+                let rv = emit_expr(em, b, recv)?;
+                let elems = b.obj_get(rv, "__elems");
+                let f = emit_expr(em, b, &margs[0])?;
+                let n = b.coll_op(CollOp::Len, &[elems]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                b.define("__sf_i", zero);
+                b.while_loop(
+                    |bb| { let i = bb.load("__sf_i")?; Ok(bb.bin(BO::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__sf_i")?;
+                        let x = bb.coll_op(CollOp::ListGet, &[elems, i]);
+                        let _ = bb.call_ind(f, x);
+                        let i2 = bb.bin(BO::Add, i, one);
+                        bb.define("__sf_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(Some(b.const_i64(0)));
+            }
             if mname == "listen" && margs.len() == 1 {
                 // `c.stream.listen(cb)` — store the callback as `__listener` on the controller.
                 // The listener is always invoked with one argument; a zero-parameter block
@@ -16596,6 +16777,11 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     Ok(b.load("__bc_acc")?)
                 })().map_err(|e| alloc::format!("{}", e))?;
                 return Ok(res);
+            }
+            // `__type_of(v)` — runtime kind name (list/tuple/int/float/str/bool/...).
+            if name == "__type_of" && args.len() == 1 {
+                let v = emit_expr(em, b, &args[0])?;
+                return Ok(b.builtin(easy_lang_ir::B::TypeOf, &[v], Ty::Str));
             }
             // `__tuple(a, b, ...)` — a tuple is a small list in this demo subset.
             if name == "__tuple" {
@@ -21077,6 +21263,18 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     }
                 }
                 if fname == "first" {
+                    // Stream.value(5).first / stream.first — the first stream element (property
+                    // access form of `first`), be it a stream literal or a stream-typed variable.
+                    let is_stream = match &**a {
+                        Expr::Call(n, _) => n.starts_with("Stream."),
+                        _ => recv_cls_of(em, a).as_deref() == Some("Stream"),
+                    };
+                    if is_stream {
+                        let rv = emit_expr(em, b, a)?;
+                        let elems = b.obj_get(rv, "__elems");
+                        let z = b.const_i64(0);
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[elems, z]));
+                    }
                     if let Expr::Var(v) = &**a {
                         if em.dart_obj_vars.borrow().get(v).map(|c| c == "ReceivePort").unwrap_or(false) {
                             let rv = emit_expr(em, b, a)?;
