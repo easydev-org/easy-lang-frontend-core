@@ -3237,7 +3237,24 @@ impl P {
             let mut out: Vec<Stmt> = Vec::new();
             if !self.at_op(")") {
                 if self.at_kw("var") || self.syn.is_decl_kw(match self.peek() { Tk::Id(w) => w.as_str(), _ => "" }) { self.i += 1; }
-                if matches!(self.peek(), Tk::Id(_)) && matches!(self.peek_n(1), Tk::Op("=")) {
+                // Optional qualified type `System.IO.MemoryStream ms = expr`.
+                let save_u = self.i;
+                let mut is_decl = matches!(self.peek(), Tk::Id(_)) && matches!(self.peek_n(1), Tk::Op("="));
+                if !is_decl && matches!(self.peek(), Tk::Id(_)) {
+                    let mut j = self.i;
+                    while matches!(self.t.get(j), Some(Tk::Id(_))) {
+                        j += 1;
+                        if matches!(self.t.get(j), Some(Tk::Op(o)) if *o == ".") { j += 1; continue; }
+                        break;
+                    }
+                    if matches!(self.t.get(j), Some(Tk::Id(_))) && matches!(self.t.get(j + 1), Some(Tk::Op(o)) if *o == "=") {
+                        self.i = j;
+                        is_decl = true;
+                    } else {
+                        self.i = save_u;
+                    }
+                }
+                if is_decl {
                     let n = self.ident()?;
                     self.i += 1;
                     let e = self.expr()?;
@@ -3250,6 +3267,30 @@ impl P {
             let body = self.parse_block_as_stmts()?;
             out.extend(body);
             return Ok(Stmt::Block(out));
+        }
+        // C# `using var ms = expr;` / `using MemoryStream ms = expr;` declaration form: the
+        // resource is disposed at the end of the enclosing block; lowered to a plain local
+        // declaration (MemoryStream.Dispose is a no-op in the value model).
+        if self.at_kw("using") && !matches!(self.peek_n(1), Tk::Op("(")) {
+            let save_u = self.i;
+            self.i += 1;
+            let mut ok = true;
+            if self.at_kw("var") || self.syn.is_decl_kw(match self.peek() { Tk::Id(w) => w.as_str(), _ => "" }) {
+                self.i += 1;
+            } else if matches!(self.peek(), Tk::Id(_)) {
+                while matches!(self.peek(), Tk::Id(_)) {
+                    self.i += 1;
+                    if self.at_op(".") { self.i += 1; } else { break; }
+                }
+            } else { ok = false; }
+            if ok && matches!(self.peek(), Tk::Id(_)) && matches!(self.peek_n(1), Tk::Op("=")) {
+                let n = self.ident()?;
+                self.i += 1;
+                let e = self.expr()?;
+                self.end_stmt()?;
+                return Ok(Stmt::Let(n, None, e));
+            }
+            self.i = save_u;
         }
         if self.at_kw("for") || self.at_kw("foreach") { return self.parse_for(); }
         if self.at_kw("return") {
@@ -5200,6 +5241,37 @@ impl P {
                     }
                     self.i = save;
                 }
+                // C# object initializer `new R { X = 1, Y = 2 }` / `new R() { X = 1 }`:
+                // a brace block of `field = expr, ...` assignments. Lowered to
+                // `__obj_init(base, [k, v, ...])` which stores each named field on the object.
+                if self.at_op("{") && self.syn.host_clr {
+                    let save = self.i;
+                    let mut j = self.i + 1;
+                    let is_init = matches!(self.t.get(j), Some(Tk::Id(_)))
+                        && matches!(self.t.get(j + 1), Some(Tk::Op(o)) if *o == "=");
+                    let _ = &mut j;
+                    if is_init {
+                        self.i += 1; // {
+                        let mut flat: Vec<Expr> = Vec::new();
+                        let mut ok = true;
+                        while !self.at_op("}") && !matches!(self.peek(), Tk::Eof) {
+                            let key = match self.peek().clone() { Tk::Id(k) => k, _ => { ok = false; break; } };
+                            self.i += 1;
+                            if !self.at_op("=") { ok = false; break; }
+                            self.i += 1;
+                            let val = match self.expr() { Ok(v) => v, Err(_) => { ok = false; break; } };
+                            flat.push(Expr::Str(key));
+                            flat.push(val);
+                            if self.at_op(",") { self.i += 1; } else { break; }
+                        }
+                        if ok && self.at_op("}") {
+                            self.i += 1;
+                            let base = Expr::Call(alloc::format!("__new_{}", tyn), ctor_args);
+                            return Ok(Expr::Call(String::from("__obj_init"), alloc::vec![base, Expr::List(flat)]));
+                        }
+                        self.i = save;
+                    }
+                }
                 // Java anonymous class: `new F() { public int apply(int x) { ... } }` — a
                 // single-method anonymous implementation is semantically a lambda over the
                 // interface's functional method.
@@ -5387,7 +5459,39 @@ impl P {
                 }
                 return Err("demo: bad typed literal".to_string());
             }
-            Tk::Op("(") => { let e = self.expr()?; self.eat_op(")")?; Ok(e) }
+            Tk::Op("(") => {
+                // C# tuple literal `(1, 2)` / named tuple `(X: 1, Y: 2)`.
+                if self.syn.host_clr {
+                    if matches!(self.peek(), Tk::Id(_)) && matches!(self.peek_n(1), Tk::Op(":")) {
+                        let mut fs: Vec<(String, Expr)> = Vec::new();
+                        let mut ok = true;
+                        loop {
+                            let nm = match self.peek().clone() { Tk::Id(n) => n, _ => { ok = false; break; } };
+                            self.i += 1;
+                            if !self.at_op(":") { ok = false; break; }
+                            self.i += 1;
+                            match self.expr() { Ok(v) => fs.push((nm, v)), Err(_) => { ok = false; break; } }
+                            if self.at_op(",") { self.i += 1; } else { break; }
+                        }
+                        if ok && self.at_op(")") {
+                            self.i += 1;
+                            return Ok(Expr::Record(fs));
+                        }
+                    }
+                }
+                let e = self.expr()?;
+                if self.syn.host_clr && self.at_op(",") {
+                    let mut elems = alloc::vec![e];
+                    while self.at_op(",") {
+                        self.i += 1;
+                        elems.push(self.expr()?);
+                    }
+                    self.eat_op(")")?;
+                    return Ok(Expr::Call(String::from("__tuple"), elems));
+                }
+                self.eat_op(")")?;
+                Ok(e)
+            }
             Tk::Op("{") if self.syn.kotlin && self.is_brace_lambda() => {
                 // Kotlin lambda `{ x -> ... }` / `{ x: Int -> ... }` / `{ it * 2 }` (the `{` is
                 // already consumed by `bump`).

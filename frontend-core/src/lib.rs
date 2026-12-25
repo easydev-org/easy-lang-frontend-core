@@ -5682,6 +5682,11 @@ fn record_var_kind(em: &Emitter, var: &str, dt: &Option<Ty>, rhs: &Expr) {
     if k == RecvKind::Unknown {
         if let Some(Ty::Str) = dt { k = RecvKind::Str; }
     }
+    // C# tuple literal `var t = (1, 2)` lowers to `__tuple(...)`; record the variable as a
+    // list so `t.Item1` and `t.Count`/`foreach` see it as a sequence.
+    if em.host_clr && matches!(rhs, Expr::Call(n, _) if n == "__tuple" || n == "__new_ValueTuple") {
+        k = RecvKind::List;
+    }
     if k != RecvKind::Unknown { em.var_kinds.borrow_mut().insert(alloc::string::String::from(var), k); }
 }
 
@@ -17038,6 +17043,25 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 for a in args { vs.push(emit_expr(em, b, a)?); }
                 return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &vs));
             }
+            // `__obj_init(obj, [field, val, ...])` — C# object initializer: create the object
+            // (its constructors/field initializers already ran) and set each named field.
+            if name == "__obj_init" && args.len() == 2 {
+                let obj = emit_expr(em, b, &args[0])?;
+                if let Expr::List(kv) = &args[1] {
+                    let mut k = 0usize;
+                    while k + 1 < kv.len() {
+                        if let Expr::Str(fname) = &kv[k] {
+                            let v = emit_expr(em, b, &kv[k + 1])?;
+                            match em.memory {
+                                _ if ref_objects(em.memory) => { b.obj_set(obj, fname, v); }
+                                _ => { let _ = b.field_set(obj, fname, v); }
+                            }
+                        }
+                        k += 2;
+                    }
+                }
+                return Ok(obj);
+            }
             // `this(args)` inside a constructor — delegate to another constructor of this class.
             if name == "this" && !args.is_empty() {
                 let cls = em.cur_class.borrow().clone();
@@ -21525,6 +21549,20 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
         Expr::Field(a, fname) => {
+            // C# tuple element properties `t.Item1`, `t.Item2`, ... on a tuple value (a list in
+            // this subset): index the tuple by the 1-based item number.
+            if em.host_clr {
+                if let Some(n) = fname.strip_prefix("Item").and_then(|d| d.parse::<i64>().ok()) {
+                    let av = emit_expr(em, b, a)?;
+                    let idx = b.const_i64(n - 1);
+                    let is_tuple = matches!(recv_kind_of(em, a), RecvKind::List)
+                        || matches!(&**a, Expr::Call(cn, _) if cn == "__tuple")
+                        || matches!(&**a, Expr::Var(v) if em.var_types.borrow().get(v).map(|c| c == "Tuple" || c == "ValueTuple").unwrap_or(false));
+                    if is_tuple {
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[av, idx]));
+                    }
+                }
+            }
             // Kotlin `Channel.UNLIMITED` / `RENDEZVOUS` / `CONFLATED` / `BUFFERED` capacity
             // constants.
             if em.kotlin {
