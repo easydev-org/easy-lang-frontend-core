@@ -17775,7 +17775,22 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     b.obj_set(obj, "__msg", msg);
                     return Ok(obj);
                 }
-                if em.host_js && matches!(tyname, "Map" | "WeakMap" | "WeakSet" | "RegExp" | "Date") {
+                if em.host_js && tyname == "Map" {
+                    let m = b.call_extern(&js_sym_new("Map"), &[], Ty::Unit);
+                    if let Some(Expr::List(entries)) = args.first() {
+                        for e2 in entries {
+                            if let Expr::List(pair) = e2 {
+                                if pair.len() == 2 {
+                                    let k = emit_expr(em, b, &pair[0])?;
+                                    let v = emit_expr(em, b, &pair[1])?;
+                                    b.call_extern(&js_sym_obj("set"), &[m, k, v], Ty::Unit);
+                                }
+                            }
+                        }
+                    }
+                    return Ok(m);
+                }
+                if em.host_js && matches!(tyname, "WeakMap" | "WeakSet" | "RegExp" | "Date") {
                     let sym = js_sym_new(tyname);
                     return Ok(b.call_extern(&sym, &[], Ty::Unit));
                 }
@@ -20351,8 +20366,26 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     }
                 }
                 let kind = recv_kind_of(em, recv);
-                let is_jsmap = matches!(&**recv, Expr::Call(n, _) if n == "__new_Map" || n == "__new_WeakMap")
-                    || matches!(&**recv, Expr::Var(v) if em.var_types.borrow().get(v).map(|c| c == "Map" || c == "Set").unwrap_or(false))
+                // JS `Map`/`Set` iteration & size: built on the hosted HashMap object (keys()/
+                // values()/entries()/forEach()/clear()) so every backend can iterate them.
+                let is_jsmap_recv = matches!(&**recv, Expr::Call(n, _) if n == "__new_Map" || n == "__new_WeakMap")
+                    || matches!(&**recv, Expr::Var(v) if em.var_types.borrow().get(v).map(|c| c == "Map" || c == "Set" || c == "WeakMap" || c == "WeakSet").unwrap_or(false));
+                if em.host_js && is_jsmap_recv {
+                    if mname == "keys" || mname == "values" || mname == "entries" {
+                        let rv = emit_expr(em, b, recv)?;
+                        return Ok(b.call_extern(&js_sym_obj(mname), &[rv], Ty::Unit));
+                    }
+                    if mname == "forEach" && margs.len() == 1 {
+                        let rv = emit_expr(em, b, recv)?;
+                        let fa = emit_expr(em, b, &margs[0])?;
+                        return Ok(b.call_extern(&js_sym_obj("forEach"), &[rv, fa], Ty::Unit));
+                    }
+                    if mname == "size" {
+                        let rv = emit_expr(em, b, recv)?;
+                        return Ok(b.call_extern(&js_sym_obj("size"), &[rv], Ty::I64));
+                    }
+                }
+                let is_jsmap = is_jsmap_recv
                     || matches!(recv_kind_of(em, recv), RecvKind::Dict);
                 if is_jsmap {
                     let rv = emit_expr(em, b, recv)?;
