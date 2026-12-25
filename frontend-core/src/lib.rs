@@ -5227,7 +5227,7 @@ fn jamo_jdbc_simple(c: &str) -> Option<&'static str> {
     let last = c.rsplit(['.', '/']).next().unwrap_or(c).trim_end_matches("<>");
     Some(match last {
         "Connection" => "Connection", "Statement" => "Statement", "PreparedStatement" => "PreparedStatement",
-        "CallableStatement" => "PreparedStatement", "ResultSet" => "ResultSet",
+        "CallableStatement" => "CallableStatement", "Savepoint" => "Savepoint", "ResultSet" => "ResultSet",
         "ResultSetMetaData" => "ResultSetMetaData", "DatabaseMetaData" => "DatabaseMetaData",
         "DriverManager" => "DriverManager",
         _ => return None,
@@ -5264,7 +5264,9 @@ fn jamo_jdbc_method_result(cls: &str, m: &str) -> Option<&'static str> {
         ("DriverManager", "getConnection") => Some("Connection"),
         ("Connection", "getMetaData") => Some("DatabaseMetaData"),
         ("Connection", "createStatement") => Some("Statement"),
-        ("Connection", "prepareStatement" | "prepareCall") => Some("PreparedStatement"),
+        ("Connection", "prepareStatement") => Some("PreparedStatement"),
+        ("Connection", "prepareCall") => Some("CallableStatement"),
+        ("Connection", "setSavepoint") => Some("Savepoint"),
         ("Statement" | "PreparedStatement", "executeQuery") => Some("ResultSet"),
         ("Statement" | "PreparedStatement", "getResultSet") => Some("ResultSet"),
         ("ResultSet", "getMetaData") => Some("ResultSetMetaData"),
@@ -8249,6 +8251,17 @@ fn jamo_jdbc_method(
                 let s = sarg(b, av[0]);
                 return Ok(Some(iface(b, "java/sql/Connection", "prepareStatement", "(Ljava/lang/String;)Ljava/sql/PreparedStatement;", &[recv, s], Ty::I64)));
             }
+            "prepareCall" if av.len() == 1 => {
+                let s = sarg(b, av[0]);
+                return Ok(Some(iface(b, "java/sql/Connection", "prepareCall", "(Ljava/lang/String;)Ljava/sql/CallableStatement;", &[recv, s], Ty::I64)));
+            }
+            "setSavepoint" if av.is_empty() => {
+                return Ok(Some(iface(b, "java/sql/Connection", "setSavepoint", "()Ljava/sql/Savepoint;", &[recv], Ty::I64)));
+            }
+            "rollback" if av.len() == 1 => {
+                iface(b, "java/sql/Connection", "rollback", "(Ljava/sql/Savepoint;)V", &[recv, av[0]], Ty::Unit);
+                return Ok(Some(b.const_i64(0)));
+            }
             "close" if av.is_empty() => { iface(b, "java/sql/Connection", "close", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
             "isClosed" if av.is_empty() => return Ok(Some(iface(b, "java/sql/Connection", "isClosed", "()Z", &[recv], Ty::Bool))),
             "setAutoCommit" if av.len() == 1 => { iface(b, "java/sql/Connection", "setAutoCommit", "(Z)V", &[recv, av[0]], Ty::Unit); return Ok(Some(b.const_i64(0))); }
@@ -8256,26 +8269,26 @@ fn jamo_jdbc_method(
             "commit" | "rollback" if av.is_empty() => { iface(b, "java/sql/Connection", name, "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
             _ => {}
         },
-        "Statement" | "PreparedStatement" => match name {
+        "Statement" | "PreparedStatement" | "CallableStatement" => match name {
             "executeQuery" if av.len() == 1 => {
                 let s = sarg(b, av[0]);
                 return Ok(Some(iface(b, "java/sql/Statement", "executeQuery", "(Ljava/lang/String;)Ljava/sql/ResultSet;", &[recv, s], Ty::I64)));
             }
-            "executeQuery" if av.is_empty() && cls == "PreparedStatement" => {
+            "executeQuery" if av.is_empty() && (cls == "PreparedStatement" || cls == "CallableStatement") => {
                 return Ok(Some(iface(b, "java/sql/PreparedStatement", "executeQuery", "()Ljava/sql/ResultSet;", &[recv], Ty::I64)));
             }
             "executeUpdate" if av.len() == 1 => {
                 let s = sarg(b, av[0]);
                 return Ok(Some(iface(b, "java/sql/Statement", "executeUpdate", "(Ljava/lang/String;)I", &[recv, s], Ty::I64)));
             }
-            "executeUpdate" if av.is_empty() && cls == "PreparedStatement" => {
+            "executeUpdate" if av.is_empty() && (cls == "PreparedStatement" || cls == "CallableStatement") => {
                 return Ok(Some(iface(b, "java/sql/PreparedStatement", "executeUpdate", "()I", &[recv], Ty::I64)));
             }
             "execute" if av.len() == 1 => {
                 let s = sarg(b, av[0]);
                 return Ok(Some(iface(b, "java/sql/Statement", "execute", "(Ljava/lang/String;)Z", &[recv, s], Ty::Bool)));
             }
-            "execute" if av.is_empty() && cls == "PreparedStatement" => {
+            "execute" if av.is_empty() && (cls == "PreparedStatement" || cls == "CallableStatement") => {
                 return Ok(Some(iface(b, "java/sql/PreparedStatement", "execute", "()Z", &[recv], Ty::Bool)));
             }
             "close" if av.is_empty() => { iface(b, "java/sql/Statement", "close", "()V", &[recv], Ty::Unit); return Ok(Some(b.const_i64(0))); }
@@ -11079,6 +11092,12 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
                         bb.define(&alloc::format!("{}__msg", n), exc);
                         let msg = bb.obj_get(exc, "__msg");
                         bb.define(&alloc::format!("{}__msg_field", n), msg);
+                        let st = bb.obj_get(exc, "__sqlstate");
+                        bb.define(&alloc::format!("{}__sqlstate", n), st);
+                        let ec = bb.obj_get(exc, "__errorcode");
+                        bb.define(&alloc::format!("{}__errorcode", n), ec);
+                        let tg = bb.load("__etag").unwrap_or(exc);
+                        bb.define(&alloc::format!("{}__etag", n), tg);
                     }
                     emit_block(em, bb, &hb).map_err(SsaError::Msg)
                 },
@@ -11245,6 +11264,8 @@ const STD_EXC_PARENT: &[(&str, &str)] = &[
     ("ArithmeticException", "RuntimeException"),
     ("ClassCastException", "RuntimeException"),
     ("IOException", "Exception"),
+    ("SQLException", "Exception"),
+    ("SQLiteException", "SQLException"),
     ("FileNotFoundException", "IOException"),
     ("InterruptedException", "Exception"),
     ("Error", "Throwable"),
@@ -11311,7 +11332,7 @@ fn is_std_class(name: &str) -> bool {
             | "ClassCastException" | "UnsupportedOperationException" | "NoSuchElementException"
             | "CancellationException" | "TimeoutCancellationException"
             | "ConcurrentModificationException" | "SecurityException"
-            | "IOException" | "FileNotFoundException" | "InterruptedException"
+            | "IOException" | "FileNotFoundException" | "SQLException" | "InterruptedException"
             | "OutOfMemoryError" | "StackOverflowError" | "ArrayIndexOutOfBoundsException"
             | "ValueError" | "TypeError" | "KeyError" | "IndexError" | "ZeroDivisionError"
             | "ArithmeticError" | "LookupError" | "RuntimeError" | "StopIteration"
@@ -19122,12 +19143,18 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 if is_std_class(tyname) {
                     // Standard exception/class construction: the first positional argument is
                     // the message (string literal or any expression); named args are ignored.
-                    let msg_expr = args.iter().find(|a| !matches!(a, Expr::Call(n, _) if n == "__named")).cloned();
-                    if let Some(m) = msg_expr {
-                        let mv = emit_expr(em, b, &m)?;
+                    let pos: Vec<&Expr> = args.iter().filter(|a| !matches!(a, Expr::Call(n, _) if n == "__named")).collect();
+                    if let Some(m) = pos.first() {
+                        let mv = emit_expr(em, b, m)?;
                         let obj = b.new_obj(&["__msg", "message"]);
                         b.obj_set(obj, "__msg", mv);
                         b.obj_set(obj, "message", mv);
+                        if tyname == "SQLException" {
+                            let st = if pos.len() > 1 { emit_expr(em, b, pos[1])? } else { b.const_str("null") };
+                            let ec = if pos.len() > 2 { emit_expr(em, b, pos[2])? } else { b.const_i64(0) };
+                            b.obj_set(obj, "__sqlstate", st);
+                            b.obj_set(obj, "__errorcode", ec);
+                        }
                         return Ok(obj);
                     }
                     return Ok(b.new_obj(&[]));
@@ -20452,6 +20479,37 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                             return Ok(b.const_i64(0));
                         }
                         _ => {}
+                    }
+                }
+            }
+            if mname == "getClass" && margs.is_empty() {
+                if let Expr::Var(v) = &**recv {
+                    if let Ok(tg) = b.load(&alloc::format!("{}__etag", v)) {
+                        let o = b.new_obj(&["__class_name"]);
+                        b.obj_set(o, "__class_name", tg);
+                        return Ok(o);
+                    }
+                }
+            }
+            if mname == "getSimpleName" && margs.is_empty() {
+                // `e.getClass().getSimpleName()` on a caught exception variable: report the
+                // thrown exception's runtime class name.
+                if let Expr::Method(inner, gm, ga) = &**recv {
+                    if gm == "getClass" && ga.is_empty() {
+                        if let Expr::Var(v) = &**inner {
+                            if let Ok(tg) = b.load(&alloc::format!("{}__etag", v)) {
+                                return Ok(tg);
+                            }
+                        }
+                    }
+                }
+            }
+            if (mname == "getSQLState" || mname == "getErrorCode") && margs.is_empty() {
+                if let Expr::Var(v) = &**recv {
+                    let suffix = if mname == "getSQLState" { "__sqlstate" } else { "__errorcode" };
+                    if let Ok(f) = b.load(&alloc::format!("{}{}", v, suffix)) {
+                        if mname == "getErrorCode" { return Ok(f); }
+                        return Ok(if matches!(b.ty_of(f), Ty::Str) { f } else { b.as_str(f) });
                     }
                 }
             }
