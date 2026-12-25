@@ -19391,7 +19391,9 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     // `new Exception("boom")` stores its message object; when the thrown value is
                     // the message string itself, `__msg` already holds it.
                     if let Ok(m) = b.load(&alloc::format!("{}__msg_field", v)) {
-                        return Ok(m);
+                        // `ObjGet` yields an i64-typed field register even for string fields:
+                        // stringify the handle for the textual message.
+                        return Ok(if matches!(b.ty_of(m), Ty::Str) { m } else { b.as_str(m) });
                     }
                     if let Ok(m) = b.load(&alloc::format!("{}__msg", v)) {
                         return Ok(if matches!(b.ty_of(m), Ty::Str) { m } else { b.as_str(m) });
