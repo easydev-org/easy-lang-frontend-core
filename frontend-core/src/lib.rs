@@ -13711,7 +13711,7 @@ fn kotlin_rewrite_coro_expr(e: &mut Expr, suspend_names: &[String], ctr: &mut us
                 *e = Expr::Call(String::from("__flow_of"), args.clone());
                 return;
             }
-            if n == "produce" && !args.is_empty() {
+            if (n == "produce" || n == "channelFlow" || n == "callbackFlow") && !args.is_empty() {
                 // produce<Int> { send(v); ... }: collect each sent value and build a channel
                 // pre-filled with those values and closed (eager model).
                 fn collect_sends(stmts: &[Stmt], out: &mut Vec<Expr>) -> bool {
@@ -23060,6 +23060,154 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         // Dispatchers.*.limitedParallelism(n): cooperative model -> same dispatcher.
                         return emit_expr(em, b, recv);
                     }
+                    "toList" if margs.is_empty() => {
+                        // Channel.toList() unwraps the channel's buffered items; for lists/flows
+                        // the value is already the element list. Detect the channel wrapper
+                        // `["channel", items, closed, cap, sw, rw]` at runtime.
+                        let rv = emit_expr(em, b, recv)?;
+                        let kind = b.builtin(easy_lang_ir::B::TypeOf, &[rv], Ty::Str);
+                        let list_k = b.const_str("list");
+                        let is_list = b.bin(BinOp::Eq, kind, list_k);
+                        let zero = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        let six = b.const_i64(6);
+                        let ln = b.coll_op(easy_lang_ir::CollOp::Len, &[rv]);
+                        let is_six = b.bin(BinOp::Eq, ln, six);
+                        let first = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, zero]);
+                        let fk = b.builtin(easy_lang_ir::B::TypeOf, &[first], Ty::Str);
+                        let str_k = b.const_str("str");
+                        let is_str = b.bin(BinOp::Eq, fk, str_k);
+                        let ch_k = b.const_str("channel");
+                        let is_ch = b.bin(BinOp::Eq, first, ch_k);
+                        let a1 = b.bin(BinOp::And, is_str, is_ch);
+                        let a2 = b.bin(BinOp::And, is_six, a1);
+                        let is_channel = b.bin(BinOp::And, is_list, a2);
+                        return b.if_else_value(is_channel,
+                            |bb| Ok(bb.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, one])),
+                            |_| Ok(rv)).map_err(|e| alloc::format!("{}", e));
+                    }
+                    "onEachIndexed" if margs.len() == 1 => {
+                        // flow.onEachIndexed { i, v -> ... }: side effects per element with index.
+                        let xs = emit_expr(em, b, recv)?;
+                        let n = b.coll_op(easy_lang_ir::CollOp::Len, &[xs]);
+                        let zero = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        let f = emit_expr(em, b, &margs[0])?;
+                        let xs_n = alloc::format!("__oei_xs_{}", b.block_count());
+                        b.define("__oei_i", zero);
+                        b.define(&xs_n, xs);
+                        let xc = xs_n.clone();
+                        b.while_loop(
+                            |bb| { let i = bb.load("__oei_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                            |bb| {
+                                let i = bb.load("__oei_i").map_err(|e| alloc::format!("{}", e))?;
+                                let src = bb.load(&xc).map_err(|e| alloc::format!("{}", e))?;
+                                let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[src, i]);
+                                let _ = bb.call_ind2(f, i, x);
+                                let i2 = bb.bin(BinOp::Add, i, one);
+                                bb.define("__oei_i", i2);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(xs);
+                    }
+                    "flatMap" if margs.len() == 1 => {
+                        // flow.flatMap { flowOf(...) }: map each element to a flow and concatenate.
+                        let xs = emit_expr(em, b, recv)?;
+                        let f = emit_expr(em, b, &margs[0])?;
+                        let n = b.coll_op(easy_lang_ir::CollOp::Len, &[xs]);
+                        let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                        let zero = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        let xs_n = alloc::format!("__fmap_xs_{}", b.block_count());
+                        b.define("__fmap_i", zero);
+                        b.define("__fmap_out", out);
+                        b.define(&xs_n, xs);
+                        let xc = xs_n.clone();
+                        b.while_loop(
+                            |bb| { let i = bb.load("__fmap_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                            |bb| {
+                                let i = bb.load("__fmap_i").map_err(|e| alloc::format!("{}", e))?;
+                                let src = bb.load(&xc).map_err(|e| alloc::format!("{}", e))?;
+                                let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[src, i]);
+                                let sub = bb.call_ind(f, x);
+                                let cur = bb.load("__fmap_out").map_err(|e| alloc::format!("{}", e))?;
+                                let merged = bb.bin(BinOp::Add, cur, sub);
+                                bb.define("__fmap_out", merged);
+                                let i2 = bb.bin(BinOp::Add, i, one);
+                                bb.define("__fmap_i", i2);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return b.load("__fmap_out").map_err(|e| alloc::format!("{}", e));
+                    }
+                    "transform" if margs.len() == 1 => {
+                        // flow.transform { v -> emit(a); emit(b) }: collect each `emit(x)`
+                        // statement in the transform body in order.
+                        let xs = emit_expr(em, b, recv)?;
+                        let out = b.const_i64(0);
+                        let n = b.coll_op(easy_lang_ir::CollOp::Len, &[xs]);
+                        let res = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                        let zero = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        // Extract emit argument expressions from the lambda body statically.
+                        let body_opt: Option<Vec<Stmt>> = match &margs[0] {
+                            Expr::Lambda(_, body) => Some(body.clone()),
+                            Expr::ClosureRef(fname, _) => em.funcs.iter().find(|f| &f.name == fname).map(|f| f.body.clone()),
+                            _ => None,
+                        };
+                        let mut emitters: Vec<Expr> = Vec::new();
+                        let mut param = String::from("it");
+                        if let Expr::Lambda(ps, _) = &margs[0] { if let Some(p) = ps.first() { param = p.clone(); } }
+                        if let Expr::ClosureRef(fname, _) = &margs[0] {
+                            if let Some(lf) = em.funcs.iter().find(|f| &f.name == fname) {
+                                let ps: Vec<String> = lf.params.iter().map(|(n, _)| n.clone()).filter(|n| n != "it").collect();
+                                if let Some(p) = ps.first() { param = p.clone(); }
+                            }
+                        }
+                        if let Some(body) = body_opt {
+                            for st in &body {
+                                let mut cur = st;
+                                loop {
+                                    match cur {
+                                        Stmt::ExprStmt(e) | Stmt::Return(e) => {
+                                            if let Expr::Call(en, ea) = e {
+                                                if en == "emit" && ea.len() == 1 { emitters.push(ea[0].clone()); }
+                                            }
+                                            break;
+                                        }
+                                        Stmt::Block(bl) if bl.len() == 1 => { cur = &bl[0]; }
+                                        _ => break,
+                                    }
+                                }
+                            }
+                        }
+                        let xs_n = alloc::format!("__tfm_xs_{}", b.block_count());
+                        b.define("__tfm_i", zero);
+                        b.define("__tfm_out", res);
+                        b.define(&xs_n, xs);
+                        let xc = xs_n.clone();
+                        let pn = param.clone();
+                        b.while_loop(
+                            |bb| { let i = bb.load("__tfm_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                            |bb| {
+                                let i = bb.load("__tfm_i").map_err(|e| alloc::format!("{}", e))?;
+                                let src = bb.load(&xc).map_err(|e| alloc::format!("{}", e))?;
+                                let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[src, i]);
+                                bb.define(&pn, x);
+                                for em_e in &emitters {
+                                    let val = emit_expr(em, bb, em_e)?;
+                                    let cur = bb.load("__tfm_out").map_err(|e| alloc::format!("{}", e))?;
+                                    let nx = bb.builtin(easy_lang_ir::B::Append, &[cur, val], Ty::Unit);
+                                    bb.define("__tfm_out", nx);
+                                }
+                                let i2 = bb.bin(BinOp::Add, i, one);
+                                bb.define("__tfm_i", i2);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return b.load("__tfm_out").map_err(|e| alloc::format!("{}", e));
+                    }
                     "onEach" | "onStart" | "onCompletion" | "filter" | "map"
                     | "dropWhile" | "distinctUntilChanged" | "takeWhile" => {
                         // Flow intermediate operators operate on the element list and, when given a
@@ -23222,6 +23370,11 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         let _ = out;
                         let _ = b.call(helper_index(em, "__kt_chan_close"), &[rv], Ty::I64);
                         return Ok(b.const_i64(0));
+                    }
+                    "collect" if margs.is_empty() => {
+                        // Flow.collect(): consume the elements (after eager side effects).
+                        let rv = emit_expr(em, b, recv)?;
+                        return Ok(rv);
                     }
                     "collect" if margs.len() == 1 => {
                         // Flow.collect { body }: apply body to each element (for-each). When the
