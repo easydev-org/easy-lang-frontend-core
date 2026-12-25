@@ -522,6 +522,8 @@ struct Emitter {
     kotlin_atomic_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
     kt_state_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
     kt_shared_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
+    /// Kotlin variables holding a `ChannelResult` (`ch.trySend(...)`, `ch.receiveCatching()`).
+    kt_chanres_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
     dart_typedefs: BTreeMap<String, (String, Vec<String>)>,
     /// Declared source type names (`Method` -> param typed `Method`, `Object[]`).
     var_type_names: BTreeMap<String, String>,
@@ -729,6 +731,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         kotlin_atomic_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         kt_state_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         kt_shared_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
+        kt_chanres_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         dart_typedefs: ast.dart_typedefs.clone(),
         var_type_names: ast.declared_var_types.clone(),
         iface_method_rets: ast.iface_method_rets.clone(),
@@ -1048,7 +1051,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     // Note: the coroutine helpers block below also emits `__cur_thread`/`__cur_ctx_name`/
     // `__kt_lazy_get`/`__kt_sched`; any reference to them (even outside a coroutine builder, e.g.
     // `Thread.currentThread().name` or `lazy { }.value`) must pull in the helper block.
-    if ast.kotlin && ordered.iter().any(|f| ["__coro_driver", "__coro_launch", "__coro_launch_opt", "__coro_start_box", "__coro_with_context", "__coro_scope", "__coro_timeout", "__coro_suspend", "__coro_settle", "__delay", "__await", "__promise_make", "__promise_settle", "__promise_coerce", "__kt_ctx_plus", "__kt_ctx_get", "__kt_ctx_apply", "__kt_ctx_restore", "__kt_lazy_get", "__cur_thread", "__cur_ctx_name", "__kt_sched", "__kt_await_all_box", "__kt_stateflow_emit", "__kt_sharedflow_emit", "__kt_select", "__kt_chan_take", "__kt_stateflow_collect", "__kt_sharedflow_collect"]
+    if ast.kotlin && ordered.iter().any(|f| ["__coro_driver", "__coro_launch", "__coro_launch_opt", "__coro_start_box", "__coro_with_context", "__coro_scope", "__coro_timeout", "__coro_suspend", "__coro_settle", "__delay", "__await", "__promise_make", "__promise_settle", "__promise_coerce", "__kt_ctx_plus", "__kt_ctx_get", "__kt_ctx_apply", "__kt_ctx_restore", "__kt_lazy_get", "__cur_thread", "__cur_ctx_name", "__kt_sched", "__kt_await_all_box", "__kt_stateflow_emit", "__kt_sharedflow_emit", "__kt_select", "__kt_chan_take", "__kt_chan_items", "__kt_chan_take", "__kt_stateflow_collect", "__kt_sharedflow_collect", "__new_Channel"]
         .iter().any(|n| body_has_call(&f.body, n))) { has_promise_cb = true; }
     // Kotlin helpers also back `lazy { }.value`, `Thread.currentThread().name` and the
     // coroutine-context accessors, which appear in the AST as stdlib calls/fields rather than
@@ -1999,16 +2002,72 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 set(v("o"), 3, call("__list_push", alloc::vec![idx(v("o"), 3), v("__e")])),
                 Stmt::Return(call("__promise_make", alloc::vec![iv(2), iv(0)])),
             ]));
+            // __kt_chan_items(c) -> the item list of a channel wrapper `["channel", items,
+            // closed_cell, cap]`, or `c` itself for a plain list / captured value.
+            ordered.push(mkfn("__kt_chan_items", alloc::vec![("c", Ty::I64)], alloc::vec![
+                Stmt::If(
+                    E::Bin(BinOp::And,
+                        Box::new(eq(call("__type_of", alloc::vec![v("c")]), E::Str(String::from("list")))),
+                        Box::new(E::Bin(BinOp::And,
+                            Box::new(eq(call("__type_of", alloc::vec![idx(v("c"), 0)]), E::Str(String::from("str")))),
+                            Box::new(eq(idx(v("c"), 0), E::Str(String::from("channel"))))))),
+                    alloc::vec![Stmt::Return(idx(v("c"), 1))],
+                    alloc::vec![],
+                ),
+                Stmt::Return(v("c")),
+            ]));
+            // __kt_chan_closed(c) -> 1 if the channel was closed, else 0.
+            ordered.push(mkfn("__kt_chan_closed", alloc::vec![("c", Ty::I64)], alloc::vec![
+                Stmt::If(
+                    E::Bin(BinOp::And,
+                        Box::new(eq(call("__type_of", alloc::vec![v("c")]), E::Str(String::from("list")))),
+                        Box::new(E::Bin(BinOp::And,
+                            Box::new(eq(call("__type_of", alloc::vec![idx(v("c"), 0)]), E::Str(String::from("str")))),
+                            Box::new(eq(idx(v("c"), 0), E::Str(String::from("channel"))))))),
+                    alloc::vec![Stmt::Return(idx(idx(v("c"), 2), 0))],
+                    alloc::vec![],
+                ),
+                Stmt::Return(iv(0)),
+            ]));
+            // __kt_chan_close(c) -> mark the channel closed (returns 0).
+            ordered.push(mkfn("__kt_chan_close", alloc::vec![("c", Ty::I64)], alloc::vec![
+                Stmt::If(
+                    E::Bin(BinOp::And,
+                        Box::new(eq(call("__type_of", alloc::vec![v("c")]), E::Str(String::from("list")))),
+                        Box::new(E::Bin(BinOp::And,
+                            Box::new(eq(call("__type_of", alloc::vec![idx(v("c"), 0)]), E::Str(String::from("str")))),
+                            Box::new(eq(idx(v("c"), 0), E::Str(String::from("channel"))))))),
+                    alloc::vec![
+                        Stmt::IndexAssign(idx(v("c"), 2), iv(0), iv(1)),
+                    ],
+                    alloc::vec![],
+                ),
+                Stmt::Return(iv(0)),
+            ]));
+            // __kt_chan_cap(c) -> capacity (negative = unlimited), 0 when not a channel wrapper.
+            ordered.push(mkfn("__kt_chan_cap", alloc::vec![("c", Ty::I64)], alloc::vec![
+                Stmt::If(
+                    E::Bin(BinOp::And,
+                        Box::new(eq(call("__type_of", alloc::vec![v("c")]), E::Str(String::from("list")))),
+                        Box::new(E::Bin(BinOp::And,
+                            Box::new(eq(call("__type_of", alloc::vec![idx(v("c"), 0)]), E::Str(String::from("str")))),
+                            Box::new(eq(idx(v("c"), 0), E::Str(String::from("channel"))))))),
+                    alloc::vec![Stmt::Return(idx(v("c"), 3))],
+                    alloc::vec![],
+                ),
+                Stmt::Return(iv(-1)),
+            ]));
             // __kt_chan_take(ch) -> first channel element, removed in place (FIFO).
             ordered.push(mkfn("__kt_chan_take", alloc::vec![("ch", Ty::I64)], alloc::vec![
-                letset("__v", idx(v("ch"), 0)),
-                letset("__n", len(v("ch"))),
+                letset("__ch", call("__kt_chan_items", alloc::vec![v("ch")])),
+                letset("__v", idx(v("__ch"), 0)),
+                letset("__n", len(v("__ch"))),
                 letset("__i", iv(0)),
                 Stmt::While(lt(v("__i"), sub(v("__n"), iv(1))), alloc::vec![
-                    Stmt::IndexAssign(v("ch"), v("__i"), E::Index(Box::new(v("ch")), Box::new(add(v("__i"), iv(1))))),
+                    Stmt::IndexAssign(v("__ch"), v("__i"), E::Index(Box::new(v("__ch")), Box::new(add(v("__i"), iv(1))))),
                     assign("__i", add(v("__i"), iv(1))),
                 ]),
-                Stmt::ExprStmt(E::Call(String::from("__list_pop"), alloc::vec![v("ch")])),
+                Stmt::ExprStmt(E::Call(String::from("__list_pop"), alloc::vec![v("__ch")])),
                 Stmt::Return(v("__v")),
             ]));
             // __kt_select(sched, branches) -> promise box: first branch whose awaitable is ready
@@ -2045,7 +2104,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                         // kind 1: channel has an item
                         Stmt::If(eq(v("__k"), iv(1)), alloc::vec![
                             letset("__t", idx(v("__b"), 1)),
-                            Stmt::If(E::Bin(BinOp::Gt, Box::new(len(v("__t"))), Box::new(iv(0))), alloc::vec![
+                            Stmt::If(E::Bin(BinOp::Gt, Box::new(len(call("__kt_chan_items", alloc::vec![v("__t")]))), Box::new(iv(0))), alloc::vec![
                                 letset("__v", call("__apply", alloc::vec![idx(v("__b"), 2), call("__kt_chan_take", alloc::vec![v("__t")])])),
                                 Stmt::ExprStmt(call("__coro_settle", alloc::vec![v("sched"), v("box"), v("__v")])),
                                 Stmt::Return(iv(0)),
@@ -2120,9 +2179,10 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 ], alloc::vec![]),
                 Stmt::Return(idx(v("o"), 1)),
             ]));
-            // __coro_timeout(sched, ms, fn): run fn as a scope with a deadline; returns its result
-            // when it completes before the deadline, else 0 (null) after cancelling it.
-            ordered.push(mkfn("__coro_timeout", alloc::vec![("sched", Ty::I64), ("ms", Ty::I64), ("fn", Ty::I64)], alloc::vec![
+            // __coro_timeout(sched, ms, fn, throws): run fn as a scope with a deadline; returns its
+            // result when it completes before the deadline, else cancels the scope and returns 0
+            // (`withTimeoutOrNull`) or raises `TimeoutCancellationException` (`withTimeout`).
+            ordered.push(mkfn("__coro_timeout", alloc::vec![("sched", Ty::I64), ("ms", Ty::I64), ("fn", Ty::I64), ("throws", Ty::I64)], alloc::vec![
                 letset("__sb", call("__coro_scope", alloc::vec![v("sched"), v("fn")])),
                 letset("__dl", add(idx(v("sched"), 0), v("ms"))),
                 letset("__guard", iv(0)),
@@ -2140,10 +2200,21 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                         ], alloc::vec![]),
                         assign("__i", add(v("__i"), iv(1))),
                     ]),
-                    // Past the deadline: cancel the scope and its children, return null (0).
+                    // Past the deadline: cancel the scope and its children, then return 0
+                    // (withTimeoutOrNull) or raise TimeoutCancellationException (withTimeout).
                     Stmt::If(lt(v("__dl"), v("__bd")), alloc::vec![
                         set(v("__sb"), 0, iv(0)),
-                        Stmt::Return(iv(0)),
+                        Stmt::If(E::Bin(BinOp::Ne, Box::new(v("throws")), Box::new(iv(0))), alloc::vec![
+                            Stmt::Throw(E::Call(String::from("__new_TimeoutCancellationException"), alloc::vec![
+                                E::Bin(BinOp::Add,
+                                    Box::new(E::Bin(BinOp::Add,
+                                        Box::new(E::Str(String::from("Timed out waiting for "))),
+                                        Box::new(call("str", alloc::vec![v("ms")])))),
+                                    Box::new(E::Str(String::from(" ms")))),
+                            ])),
+                        ], alloc::vec![
+                            Stmt::Return(iv(0)),
+                        ]),
                     ], alloc::vec![]),
                     letset("__e", E::Index(Box::new(v("__pending")), Box::new(v("__bi")))),
                     letset("__rest", E::List(alloc::vec![])),
@@ -2718,7 +2789,7 @@ fn collect_used_expr(e: &Expr, used: &mut alloc::collections::BTreeSet<String>) 
 /// Names that refer to global namespaces / library classes / built-in coroutine-context objects
 /// and must never be captured as lambda free variables.
 fn is_global_name(n: &str) -> bool {
-    matches!(n, "Dispatchers" | "CoroutineStart" | "CoroutineName" | "coroutineContext" | "Job" | "ContinuationInterceptor" | "Thread" | "System" | "Math" | "String" | "Integer" | "Long" | "Object" | "AtomicInteger" | "AtomicBoolean" | "AtomicReference" | "AtomicLong" | "CoroutineStart"
+    matches!(n, "Dispatchers" | "CoroutineStart" | "CoroutineName" | "coroutineContext" | "Job" | "ContinuationInterceptor" | "Thread" | "System" | "Math" | "String" | "Integer" | "Long" | "Object" | "AtomicInteger" | "AtomicBoolean" | "AtomicReference" | "AtomicLong" | "CoroutineStart" | "Channel" | "Mutex" | "StateFlow" | "SharedFlow" | "MutableStateFlow" | "MutableSharedFlow"
         | "utf8" | "base64" | "base64Url" | "ascii" | "json" | "HttpClient" | "HttpServer" | "InternetAddress" | "Platform" | "Directory" | "File" | "Process" | "RegExp" | "Uri" | "DateTime" | "Duration" | "Timer" | "Completer" | "StreamController" | "JsonEncoder" | "LineSplitter" | "DynamicLibrary" | "Isolate" | "ReceivePort" | "SendPort" | "BigInt" | "Proxy")
 }
 
@@ -4694,6 +4765,12 @@ fn record_dart_type(em: &Emitter, var: &str, rhs: &Expr) {
             "Directory.systemTemp" | "Directory.systemTemp.createTempSync" | "Directory.systemTemp.createTemp" => Some("Directory"),
             "Stopwatch" => Some("Stopwatch"),
             "LineSplitter" => Some("LineSplitter"),
+            "Uint8List" | "Int8List" | "Uint16List" | "Int16List" | "Uint32List" | "Int32List" | "Uint64List" | "Int64List" | "Float32List" | "Float64List" | "ByteData" => Some(match n.as_str() {
+                "Uint8List" => "Uint8List", "Int8List" => "Int8List", "Uint16List" => "Uint16List",
+                "Int16List" => "Int16List", "Uint32List" => "Uint32List", "Int32List" => "Int32List",
+                "Uint64List" => "Uint64List", "Int64List" => "Int64List", "Float32List" => "Float32List",
+                "Float64List" => "Float64List", _ => "ByteData",
+            }),
             "JsonEncoder" => Some("JsonEncoder"),
             "JsonDecoder" | "jsonDecode" if false => None,
             "JsonDecoder" => Some("JsonDecoder"),
@@ -4757,7 +4834,11 @@ fn recv_cls_of(em: &Emitter, e: &Expr) -> Option<String> {
             }
             match m.as_str() {
                 // Stream pipeline ops preserve the Stream class.
-                "toList" | "map" | "where" | "take" | "skip" | "transform" | "distinct" | "expand" | "asyncMap" => recv_cls_of(em, r),
+                "toList" | "map" | "where" | "take" | "skip" | "distinct" | "expand" | "asyncMap" => recv_cls_of(em, r),
+                "transform" => match recv_cls_of(em, r).as_deref() {
+                    Some("HttpClientResponse") | None => Some(String::from("HttpClientResponse")),
+                    other => other.map(String::from),
+                },
                 "first" => recv_cls_of(em, r),
                 "getUrl" | "postUrl" | "openUrl" | "open" | "get" | "post" => Some(String::from("HttpClientRequest")),
                 "close" => {
@@ -10291,6 +10372,11 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
         Stmt::Let(n, dt, e) => {
             if let Expr::Record(_) = e { em.obj_literal_aliases.borrow_mut().insert(n.clone(), e.clone()); }
             if matches!(e, Expr::Dict(_)) { em.dict_vars.borrow_mut().insert(n.clone()); }
+            if let Expr::Method(_, m, _) = e {
+                if matches!(m.as_str(), "trySend" | "tryReceive" | "receiveCatching") {
+                    em.kt_chanres_vars.borrow_mut().insert(n.clone());
+                }
+            }
             // `let x = if c then a else b` -> REAL value branch so only the taken arm runs
             // (recursion-safe). Works for C `? :` and Scala/other value-if alike.
             if let Expr::Call(f, args) = e {
@@ -10473,6 +10559,20 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
                     if !kind.starts_with("view:") && !kind.starts_with("array:") {
                         let val = emit_expr(em, b, v)?;
                         dart_ffi_store(em, b, ptr, off, val, &kind)?;
+                        return Ok(());
+                    }
+                }
+            }
+            // Dart `Uint8List[i] = v`: store masked to a byte.
+            if em.dart {
+                if let Expr::Var(vn) = &*a {
+                    if em.dart_obj_vars.borrow().get(vn).map(|c| c == "Uint8List").unwrap_or(false) {
+                        let rv = emit_expr(em, b, a)?;
+                        let iv = emit_expr(em, b, i)?;
+                        let vv = emit_expr(em, b, v)?;
+                        let mask = b.const_i64(255);
+                        let m = b.bin(BinOp::BitAnd, vv, mask);
+                        let _ = b.coll_op(easy_lang_ir::CollOp::ListSet, &[rv, iv, m]);
                         return Ok(());
                     }
                 }
@@ -10839,6 +10939,8 @@ fn class_is(em: &Emitter, class: &str, target: &str) -> bool {
 /// common Java/Kotlin/C#/Python standard hierarchy (kept minimal, non-niche).
 const STD_EXC_PARENT: &[(&str, &str)] = &[
     ("RuntimeException", "Exception"),
+    ("CancellationException", "RuntimeException"),
+    ("TimeoutCancellationException", "CancellationException"),
     ("IllegalStateException", "RuntimeException"),
     ("IllegalArgumentException", "RuntimeException"),
     ("NumberFormatException", "IllegalArgumentException"),
@@ -10911,6 +11013,7 @@ fn is_std_class(name: &str) -> bool {
             | "IllegalArgumentException" | "IllegalStateException" | "NullPointerException"
             | "NumberFormatException" | "IndexOutOfBoundsException" | "ArithmeticException"
             | "ClassCastException" | "UnsupportedOperationException" | "NoSuchElementException"
+            | "CancellationException" | "TimeoutCancellationException"
             | "ConcurrentModificationException" | "SecurityException"
             | "IOException" | "FileNotFoundException" | "InterruptedException"
             | "OutOfMemoryError" | "StackOverflowError" | "ArrayIndexOutOfBoundsException"
@@ -12814,7 +12917,7 @@ fn kotlin_rewrite_coro_expr(e: &mut Expr, suspend_names: &[String], ctr: &mut us
                         let lam = kotlin_coro_lambda(transformed);
                         let ms = args[0].clone();
                         *e = Expr::Call(String::from("__coro_timeout"), alloc::vec![
-                            Expr::Var(String::from("__sched")), ms, lam,
+                            Expr::Var(String::from("__sched")), ms, lam, Expr::Int(0),
                         ]);
                         return;
                     }
@@ -12848,7 +12951,7 @@ fn kotlin_rewrite_coro_expr(e: &mut Expr, suspend_names: &[String], ctr: &mut us
                         let lam = kotlin_coro_lambda(transformed);
                         let ms = args[0].clone();
                         *e = Expr::Call(String::from("__coro_timeout"), alloc::vec![
-                            Expr::Var(String::from("__sched")), ms, lam,
+                            Expr::Var(String::from("__sched")), ms, lam, Expr::Int(1),
                         ]);
                         return;
                     }
@@ -13729,6 +13832,46 @@ fn emit_dart_call(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Expr]) ->
         let z = b.const_i64(0);
         return Ok(Some(b.coll_op(CollOp::NewList, &[one, z])));
     }
+    // ---- dart:typed_data (list-backed typed buffers; Uint8List stores byte-masked ints) ----
+    if matches!(name, "Uint8List" | "Int8List" | "Uint16List" | "Int16List" | "Uint32List" | "Int32List" | "Uint64List" | "Int64List" | "Float32List" | "Float64List" | "ByteData") {
+        let zero = b.const_i64(0);
+        let elem = if name == "Float32List" || name == "Float64List" { b.const_f64(0.0) } else { zero };
+        // `Uint8List(n)` / `Uint8List.fromList(list)` / `ByteData(n)` -> n zero elements.
+        let n = match args.first() {
+            Some(Expr::Call(m, ma)) if m == "List.from" => {
+                let src = emit_expr(em, b, &ma[0])?;
+                let empty = b.coll_op(CollOp::NewList, &[]);
+                return Ok(Some(b.coll_op(CollOp::Concat, &[empty, src])));
+            }
+            Some(a) => emit_expr(em, b, a)?,
+            None => zero,
+        };
+        let empty = b.coll_op(CollOp::NewList, &[]);
+        let z = b.const_i64(0);
+        let one = b.const_i64(1);
+        b.define("__td_i", z);
+        b.define("__td_out", empty);
+        b.while_loop(
+            |bb| { let i = bb.load("__td_i")?; Ok(bb.bin(BO::Lt, i, n)) },
+            |bb| {
+                let i = bb.load("__td_i")?;
+                let cur = bb.load("__td_out")?;
+                let nx = bb.builtin(B::Append, &[cur, elem], Ty::Unit);
+                bb.define("__td_out", nx);
+                let i2 = bb.bin(BO::Add, i, one);
+                bb.define("__td_i", i2);
+                Ok(())
+            },
+        ).map_err(|e| alloc::format!("{}", e))?;
+        let out = b.load("__td_out").map_err(|e| alloc::format!("{}", e))?;
+        return Ok(Some(out));
+    }
+    // `Uint8List.fromList(list)` (parsed as a method call on the class name).
+    if name.starts_with("__typed_from_list__") {
+        let src = emit_expr(em, b, &args[0])?;
+        let empty = b.coll_op(CollOp::NewList, &[]);
+        return Ok(Some(b.coll_op(CollOp::Concat, &[empty, src])));
+    }
     // ---- dart:async Stream constructors (list-backed streams) ----
     if name == "Stream.fromIterable" && args.len() == 1 {
         let xs = emit_expr(em, b, &args[0])?;
@@ -14094,6 +14237,13 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
                 _ => return Ok(None),
             }));
         }
+        // `Uint8List.fromList(list)` etc. parsed as a method on the class-name receiver.
+        if matches!(v.as_str(), "Uint8List" | "Int8List" | "Uint16List" | "Int16List" | "Uint32List" | "Int32List" | "Uint64List" | "Int64List" | "Float32List" | "Float64List")
+            && mname == "fromList" && margs.len() == 1 {
+            let src = emit_expr(em, b, &margs[0])?;
+            let empty = b.coll_op(CollOp::NewList, &[]);
+            return Ok(Some(b.coll_op(CollOp::Concat, &[empty, src])));
+        }
         if v == "JsonEncoder" && mname == "withIndent" && margs.len() == 1 {
             let tag = b.const_str("JsonEncoder");
             let ind = emit_expr(em, b, &margs[0])?;
@@ -14412,6 +14562,12 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
         Expr::Call(n, _) if em.dart && n == "__dart_ffi_cast" => Some(String::from("FfiPtr")),
         Expr::Call(n, _) if n.starts_with("__new_") => Some(n["__new_".len()..].split('<').next().unwrap_or("").to_string()),
         Expr::Call(n, _) if n.starts_with("Stream.") => Some(String::from("Stream")),
+        Expr::Call(n, _) if matches!(n.as_str(), "Uint8List" | "Int8List" | "Uint16List" | "Int16List" | "Uint32List" | "Int32List" | "Uint64List" | "Int64List" | "Float32List" | "Float64List" | "ByteData") => Some(match n.as_str() {
+            "ByteData" => String::from("ByteData"), "Int32List" => String::from("Int32List"), "Float64List" => String::from("Float64List"),
+            "Float32List" => String::from("Float32List"), "Uint16List" => String::from("Uint16List"), "Int16List" => String::from("Int16List"),
+            "Uint32List" => String::from("Uint32List"), "Int64List" => String::from("Int64List"), "Uint64List" => String::from("Uint64List"),
+            "Int8List" => String::from("Int8List"), _ => String::from("Uint8List"),
+        }),
         Expr::Call(n, _) if n == "Completer" || n == "StreamController" || n == "Random" || n == "StringBuffer" || n == "RegExp" || n == "Uri.parse" || n == "DateTime.utc" || n == "Duration" || n == "File" || n == "Directory" || n == "Directory.systemTemp" || n == "Directory.systemTemp.createTempSync" || n == "Directory.systemTemp.createTemp" || n == "LineSplitter" || n == "JsonEncoder" || n == "JsonDecoder" => {
             Some(match n.as_str() {
                 "Completer" => "Completer", "StreamController" => "StreamController", "Random" => "Random",
@@ -14619,6 +14775,99 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
                 let z = b.const_i64(0);
                 return Ok(Some(b.bin(BO::Eq, r, z)));
             }
+            return Ok(None);
+        }
+        "ByteData" => {
+            // ByteData over a byte list (big-endian default; optional `Endian.little` last arg).
+            let rv = emit_expr(em, b, recv)?;
+            let le = margs.last().map(|a| matches!(a, Expr::Field(r, f) if f == "little" && matches!(&**r, Expr::Var(v) if v == "Endian"))
+                || matches!(a, Expr::Method(r, f, _) if f == "little" && matches!(&**r, Expr::Var(v) if v == "Endian"))).unwrap_or(false);
+            let width_of = |m: &str| -> Option<(i64, bool, bool)> {
+                // (bytes, signed, float)
+                match m {
+                    "getUint8" | "setUint8" => Some((1, false, false)),
+                    "getInt8" | "setInt8" => Some((1, true, false)),
+                    "getUint16" | "setUint16" => Some((2, false, false)),
+                    "getInt16" | "setInt16" => Some((2, true, false)),
+                    "getUint32" | "setUint32" => Some((4, false, false)),
+                    "getInt32" | "setInt32" => Some((4, true, false)),
+                    "getInt64" | "setInt64" | "getUint64" | "setUint64" => Some((8, m.starts_with("getInt"), false)),
+                    "getFloat32" | "setFloat32" => Some((4, false, true)),
+                    "getFloat64" | "setFloat64" => Some((8, false, true)),
+                    _ => None,
+                }
+            };
+            if let Some((w, signed, is_float)) = width_of(mname) {
+                let off = emit_expr(em, b, &margs[0])?;
+                if mname.starts_with("get") {
+                    let out = if is_float {
+                        // Stage bytes into a scratch native buffer, then load as f64/f32.
+                        let wc = b.const_i64(w);
+                        let ptr = b.builtin(B::IoMemAlloc, &[wc], Ty::I64);
+                        for k in 0..w {
+                            let kk = b.const_i64(k);
+                            let idx = b.bin(BO::Add, off, kk);
+                            let byte = b.coll_op(CollOp::ListGet, &[rv, idx]);
+                            let dst_k = b.const_i64(if le { k } else { w - 1 - k });
+                            let _ = b.builtin(B::IoMemWrite, &[ptr, dst_k, byte], Ty::Unit);
+                        }
+                        let z0 = b.const_i64(0);
+                        let wc2 = b.const_i64(w);
+                        b.builtin(B::IoMemReadF, &[ptr, z0, wc2], Ty::F64)
+                    } else {
+                        let mut acc = b.const_i64(0);
+                        for k in 0..w {
+                            let kc = b.const_i64(k);
+                            let idx = b.bin(BO::Add, off, kc);
+                            let byte = b.coll_op(CollOp::ListGet, &[rv, idx]);
+                            let m255 = b.const_i64(255);
+                            let byte = b.bin(BO::BitAnd, byte, m255);
+                            let shift = if le { k } else { w - 1 - k };
+                            let sc = b.const_i64(shift * 8);
+                            let shifted = b.bin(BO::Shl, byte, sc);
+                            acc = b.bin(BO::BitOr, acc, shifted);
+                        }
+                        if signed && w < 8 {
+                            // Sign-extend: `(v << (64 - bits)) >> (64 - bits)`.
+                            let sh = b.const_i64((8 - w) * 8);
+                            let l = b.bin(BO::Shl, acc, sh);
+                            acc = b.bin(BO::Shr, l, sh);
+                        }
+                        acc
+                    };
+                    return Ok(Some(out));
+                } else {
+                    let val = emit_expr(em, b, &margs[1])?;
+                    if is_float {
+                        let wc = b.const_i64(w);
+                        let ptr = b.builtin(B::IoMemAlloc, &[wc], Ty::I64);
+                        let fv = if matches!(b.ty_of(val), Ty::F64) { val } else { b.builtin(B::ToDouble, &[val], Ty::F64) };
+                        let z0 = b.const_i64(0);
+                        let wc2 = b.const_i64(w);
+                        let _ = b.builtin(B::IoMemWriteF, &[ptr, z0, fv, wc2], Ty::Unit);
+                        for k in 0..w {
+                            let src_k = b.const_i64(if le { k } else { w - 1 - k });
+                            let byte = b.builtin(B::IoMemRead, &[ptr, src_k], Ty::I64);
+                            let kc = b.const_i64(k);
+                            let idx = b.bin(BO::Add, off, kc);
+                            let _ = b.coll_op(CollOp::ListSet, &[rv, idx, byte]);
+                        }
+                    } else {
+                        for k in 0..w {
+                            let shift = if le { k } else { w - 1 - k };
+                            let sc = b.const_i64(shift * 8);
+                            let shifted = if shift == 0 { val } else { b.bin(BO::Shr, val, sc) };
+                            let m255 = b.const_i64(255);
+                            let byte = b.bin(BO::BitAnd, shifted, m255);
+                            let kc = b.const_i64(k);
+                            let idx = b.bin(BO::Add, off, kc);
+                            let _ = b.coll_op(CollOp::ListSet, &[rv, idx, byte]);
+                        }
+                    }
+                    return Ok(Some(b.const_i64(0)));
+                }
+            }
+            if mname == "buffer" && margs.is_empty() { return Ok(Some(rv)); }
             return Ok(None);
         }
         "StringBuffer" => {
@@ -17778,12 +18027,13 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 }
                 return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &vals));
             }
-            if em.kotlin && name == "__coro_timeout" && args.len() == 3 {
-                // withTimeoutOrNull(ms) { body }: implemented by the scheduler helper.
+            if em.kotlin && name == "__coro_timeout" && (args.len() == 3 || args.len() == 4) {
+                // withTimeoutOrNull / withTimeout: implemented by the scheduler helper.
                 let sched = emit_expr(em, b, &args[0])?;
                 let ms = emit_expr(em, b, &args[1])?;
                 let f = emit_expr(em, b, &args[2])?;
-                return Ok(b.call(helper_index(em, "__coro_timeout"), &[sched, ms, f], Ty::I64));
+                let throws = if args.len() == 4 { emit_expr(em, b, &args[3])? } else { b.const_i64(0) };
+                return Ok(b.call(helper_index(em, "__coro_timeout"), &[sched, ms, f, throws], Ty::I64));
             }
             if em.kotlin && name == "Mutex" && args.is_empty() {
                 return Ok(b.const_i64(0));
@@ -18053,7 +18303,17 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
             // `new Type()` -> a default record of that struct's fields (0-initialised).
             if em.kotlin && name == "__new_Channel" {
-                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[]));
+                // Channel wrapper: ["channel", items, closed_cell, capacity]. `capacity` is the
+                // first argument (absent/RENDEZVOUS = 0, UNLIMITED = -1).
+                let tag = b.const_str("channel");
+                let items = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                let zero = b.const_i64(0);
+                let closed = b.coll_op(easy_lang_ir::CollOp::NewList, &[zero]);
+                let cap = match args.first() {
+                    Some(a) => emit_expr(em, b, a)?,
+                    None => zero,
+                };
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[tag, items, closed, cap]));
             }
             if let Some(tyname_full) = name.strip_prefix("__new_") {
                 // Qualified type names (`java.util.ArrayList`, `java.util.ArrayList<>`) use their last
@@ -18421,7 +18681,9 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 // `throw new X()` carries tag "X" and `catch (Base b)` matches via the hierarchy.
                 // A string message argument is stored in `__msg` for `getMessage()`.
                 if is_std_class(tyname) {
-                    let msg_expr = args.iter().find(|a| matches!(a, Expr::Str(_))).cloned();
+                    // Standard exception/class construction: the first positional argument is
+                    // the message (string literal or any expression); named args are ignored.
+                    let msg_expr = args.iter().find(|a| !matches!(a, Expr::Call(n, _) if n == "__named")).cloned();
                     if let Some(m) = msg_expr {
                         let mv = emit_expr(em, b, &m)?;
                         let obj = b.new_obj(&["__msg", "message"]);
@@ -19365,9 +19627,11 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
             if is_std_class(&target) && !em.fns.contains_key(&target) && !em.methods.contains_key(&target) {
                 // Standard exception construction without `new` (Kotlin/Java/scalar style):
-                // `Exception("msg")` stores the message in `__msg` (also exposed as `message`).
-                if let Some(m) = args.iter().find(|a| matches!(a, Expr::Str(_))) {
-                    let mv = emit_expr(em, b, m)?;
+                // `Exception("msg")` stores the first positional argument in `__msg` (also exposed
+                // as `message`). Named args (`cause = ...`) do not carry the message.
+                let msg_expr = args.iter().find(|a| !matches!(a, Expr::Call(n, _) if n == "__named")).cloned();
+                if let Some(m) = msg_expr {
+                    let mv = emit_expr(em, b, &m)?;
                     let obj = b.new_obj(&["__msg", "message"]);
                     b.obj_set(obj, "__msg", mv);
                     b.obj_set(obj, "message", mv);
@@ -20217,28 +20481,146 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         return Ok(b.apply(fv, &[]));
                     }
                     "send" if margs.len() == 1 => {
-                        // Channel.send(v): append v to the channel list (stored in the receiver var
-                        // when the receiver is a variable; otherwise a fresh list is returned).
+                        // Channel.send(v): append v to the channel's item list (in place).
                         let rv = emit_expr(em, b, recv)?;
                         let v = emit_expr(em, b, &margs[0])?;
-                        let out = b.builtin(easy_lang_ir::B::Append, &[rv, v], Ty::Unit);
+                        let items = b.call(helper_index(em, "__kt_chan_items"), &[rv], Ty::I64);
+                        let out = b.builtin(easy_lang_ir::B::Append, &[items, v], Ty::Unit);
                         if let Expr::Var(n) = &**recv { b.define(n, out); }
                         return Ok(b.const_i64(0));
                     }
                     "receive" if margs.is_empty() => {
                         // Channel.receive(): pop the first element (FIFO) and return it.
                         let rv = emit_expr(em, b, recv)?;
+                        let items = b.call(helper_index(em, "__kt_chan_items"), &[rv], Ty::I64);
                         let z = b.const_i64(0);
-                        let v = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, z]);
-                        // Remove the head: rebuild via slice(rv, 1, len(rv)).
-                        let n = b.coll_op(easy_lang_ir::CollOp::Len, &[rv]);
+                        let v = b.coll_op(easy_lang_ir::CollOp::ListGet, &[items, z]);
+                        let n = b.coll_op(easy_lang_ir::CollOp::Len, &[items]);
                         let one = b.const_i64(1);
-                        let rest = b.coll_op(easy_lang_ir::CollOp::Slice, &[rv, one, n]);
+                        let rest = b.coll_op(easy_lang_ir::CollOp::Slice, &[items, one, n]);
                         if let Expr::Var(nm) = &**recv { b.define(nm, rest); }
                         return Ok(v);
                     }
+                    "trySend" if margs.len() == 1 => {
+                        // Channel.trySend(v) -> ChannelResult [ok(1)/closed(0), value]:
+                        // succeeds when the channel is open and below capacity (cap<0 unlimited).
+                        let rv = emit_expr(em, b, recv)?;
+                        let v = emit_expr(em, b, &margs[0])?;
+                        let items = b.call(helper_index(em, "__kt_chan_items"), &[rv], Ty::I64);
+                        let closed = b.call(helper_index(em, "__kt_chan_closed"), &[rv], Ty::I64);
+                        let cap = b.call(helper_index(em, "__kt_chan_cap"), &[rv], Ty::I64);
+                        let len = b.coll_op(easy_lang_ir::CollOp::Len, &[items]);
+                        let z = b.const_i64(0);
+                        let is_open = b.bin(BinOp::Eq, closed, z);
+                        let unlimited = b.bin(BinOp::Lt, cap, z);
+                        let below = b.bin(BinOp::Lt, len, cap);
+                        let room = b.bin(BinOp::Or, unlimited, below);
+                        let can = b.bin(BinOp::And, is_open, room);
+                        let ok = b.const_i64(1);
+                        let res = b.if_else_value(can,
+                            |bb| {
+                                let it = bb.call(helper_index(em, "__kt_chan_items"), &[rv], Ty::I64);
+                                let _ = bb.builtin(easy_lang_ir::B::Append, &[it, v], Ty::Unit);
+                                let okv = bb.const_i64(1);
+                                Ok(bb.coll_op(easy_lang_ir::CollOp::NewList, &[okv, v]))
+                            },
+                            |bb| {
+                                let zc = bb.const_i64(0);
+                                let zero2 = bb.const_i64(0);
+                                Ok(bb.coll_op(easy_lang_ir::CollOp::NewList, &[zc, zero2]))
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        let _ = ok;
+                        return Ok(res);
+                    }
+                    "tryReceive" if margs.is_empty() => {
+                        // Channel.tryReceive() -> ChannelResult [ok(1)/empty(0), value].
+                        let rv = emit_expr(em, b, recv)?;
+                        let items = b.call(helper_index(em, "__kt_chan_items"), &[rv], Ty::I64);
+                        let n = b.coll_op(easy_lang_ir::CollOp::Len, &[items]);
+                        let z = b.const_i64(0);
+                        let has = b.bin(BinOp::Gt, n, z);
+                        let res = b.if_else_value(has,
+                            |bb| {
+                                let it = bb.call(helper_index(em, "__kt_chan_items"), &[rv], Ty::I64);
+                                let hd = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[it, z]);
+                                let nn = bb.coll_op(easy_lang_ir::CollOp::Len, &[it]);
+                                let one = bb.const_i64(1);
+                                let rest = bb.coll_op(easy_lang_ir::CollOp::Slice, &[it, one, nn]);
+                                if let Expr::Var(nm) = &**recv { bb.define(nm, rest); }
+                                let okv = bb.const_i64(1);
+                                Ok(bb.coll_op(easy_lang_ir::CollOp::NewList, &[okv, hd]))
+                            },
+                            |bb| {
+                                let zc = bb.const_i64(0);
+                                Ok(bb.coll_op(easy_lang_ir::CollOp::NewList, &[zc, z]))
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(res);
+                    }
+                    "receiveCatching" if margs.is_empty() => {
+                        // Channel.receiveCatching() -> ChannelResult: ok(1) with the head value if
+                        // an item is queued, else closed(0) with 0 (channel empty or closed).
+                        let rv = emit_expr(em, b, recv)?;
+                        let items = b.call(helper_index(em, "__kt_chan_items"), &[rv], Ty::I64);
+                        let n = b.coll_op(easy_lang_ir::CollOp::Len, &[items]);
+                        let z = b.const_i64(0);
+                        let has = b.bin(BinOp::Gt, n, z);
+                        let res = b.if_else_value(has,
+                            |bb| {
+                                let it = bb.call(helper_index(em, "__kt_chan_items"), &[rv], Ty::I64);
+                                let hd = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[it, z]);
+                                let nn = bb.coll_op(easy_lang_ir::CollOp::Len, &[it]);
+                                let one = bb.const_i64(1);
+                                let rest = bb.coll_op(easy_lang_ir::CollOp::Slice, &[it, one, nn]);
+                                if let Expr::Var(nm) = &**recv { bb.define(nm, rest); }
+                                let okv = bb.const_i64(1);
+                                Ok(bb.coll_op(easy_lang_ir::CollOp::NewList, &[okv, hd]))
+                            },
+                            |bb| {
+                                let zc = bb.const_i64(0);
+                                Ok(bb.coll_op(easy_lang_ir::CollOp::NewList, &[zc, z]))
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(res);
+                    }
                     "close" if margs.is_empty() => {
+                        let rv = emit_expr(em, b, recv)?;
+                        let _ = b.call(helper_index(em, "__kt_chan_close"), &[rv], Ty::I64);
                         return Ok(b.const_i64(0));
+                    }
+                    "getOrNull" if margs.is_empty() => {
+                        // ChannelResult.getOrNull(): value when ok, else 0.
+                        let rv = emit_expr(em, b, recv)?;
+                        let z = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        let flag = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, z]);
+                        let val = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, one]);
+                        let ok = b.bin(BinOp::Ne, flag, z);
+                        return b.if_else_value(ok, |_| Ok(val), |bb| Ok(bb.const_i64(0))).map_err(|e| alloc::format!("{}", e));
+                    }
+                    "exceptionOrNull" if margs.is_empty() => {
+                        let rv = emit_expr(em, b, recv)?;
+                        let z = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        let flag = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, z]);
+                        let val = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, one]);
+                        let ok = b.bin(BinOp::Ne, flag, z);
+                        return b.if_else_value(ok, |bb| Ok(bb.const_i64(0)), |_| Ok(val)).map_err(|e| alloc::format!("{}", e));
+                    }
+                    "getOrThrow" if margs.is_empty() => {
+                        let rv = emit_expr(em, b, recv)?;
+                        let z = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        let flag = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, z]);
+                        let val = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, one]);
+                        let ok = b.bin(BinOp::Ne, flag, z);
+                        return b.if_else_value(ok, |_| Ok(val), |bb| {
+                            let m = bb.const_str("Channel was closed");
+                            let zz = bb.const_i64(0);
+                            bb.throw_tagged(zz, m).map_err(|_| easy_lang_ir::SsaError::Msg(String::from("throw")))?;
+                            Ok(bb.const_i64(0))
+                        }).map_err(|e| alloc::format!("{}", e));
                     }
                     "update" if margs.len() == 1 => {
                         // StateFlow.update { f }: value = f(value), then emit (wakes collectors).
@@ -21009,6 +21391,21 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             return Err(alloc::format!("demo: unknown method `{}`", mname));
         }
         Expr::Index(a, i) => {
+            // Dart `Uint8List[i]` read: byte-masked int.
+            if em.dart {
+                if let Expr::Var(vn) = &**a {
+                    if em.dart_obj_vars.borrow().get(vn).map(|c| c == "Uint8List" || c == "Int8List").unwrap_or(false) {
+                        let av = emit_expr(em, b, a)?;
+                        let iv = emit_expr(em, b, i)?;
+                        let g = b.coll_op(easy_lang_ir::CollOp::ListGet, &[av, iv]);
+                        if em.dart_obj_vars.borrow().get(vn).map(|c| c == "Uint8List").unwrap_or(false) {
+                            let m = b.const_i64(255);
+                            return Ok(b.bin(BinOp::BitAnd, g, m));
+                        }
+                        return Ok(g);
+                    }
+                }
+            }
             // Dart FFI struct array field read: `p.ref.vals[i]` / `p.ref.items[i].x`.
             if em.dart {
                 let full = Expr::Index(Box::new(a.as_ref().clone()), Box::new(i.as_ref().clone()));
@@ -21128,6 +21525,22 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
         Expr::Field(a, fname) => {
+            // Kotlin `Channel.UNLIMITED` / `RENDEZVOUS` / `CONFLATED` / `BUFFERED` capacity
+            // constants.
+            if em.kotlin {
+                if let Expr::Var(v) = &**a {
+                    if v == "Channel" {
+                        let c = match fname.as_str() {
+                            "UNLIMITED" => Some(-1i64),
+                            "RENDEZVOUS" => Some(0),
+                            "CONFLATED" => Some(-2),
+                            "BUFFERED" => Some(64),
+                            _ => None,
+                        };
+                        if let Some(k) = c { return Ok(b.const_i64(k)); }
+                    }
+                }
+            }
             // C# `e.Message` / JS `e.message` (and Java `e.getMessage` property style) on a
             // caught exception variable: the message payload.
             if matches!(fname.as_str(), "Message" | "message") {
@@ -21389,6 +21802,25 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     let n = b.coll_op(easy_lang_ir::CollOp::Len, &[rv]);
                     let z = b.const_i64(0);
                     return Ok(b.bin(BinOp::Eq, n, z));
+                }
+                // Channel `isClosedForSend` / `isClosedForReceive`.
+                if matches!(fname.as_str(), "isClosedForSend" | "isClosedForReceive") {
+                    let rv = emit_expr(em, b, a)?;
+                    let cl = b.call(helper_index(em, "__kt_chan_closed"), &[rv], Ty::I64);
+                    let z = b.const_i64(0);
+                    return Ok(b.bin(BinOp::Ne, cl, z));
+                }
+                // ChannelResult `isSuccess` (ok=1) / `isClosed` (ok=0) on `trySend`/`receiveCatching`.
+                if matches!(fname.as_str(), "isSuccess" | "isClosed") {
+                    let is_chanres = matches!(&**a, Expr::Var(v) if em.kt_chanres_vars.borrow().contains(v))
+                        || matches!(&**a, Expr::Method(_, m, _) if matches!(m.as_str(), "trySend" | "tryReceive" | "receiveCatching"));
+                    if is_chanres {
+                        let rv = emit_expr(em, b, a)?;
+                        let z = b.const_i64(0);
+                        let flag = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, z]);
+                        let ok = b.bin(BinOp::Ne, flag, z);
+                        return Ok(if fname == "isSuccess" { ok } else { b.bin(BinOp::Eq, flag, z) });
+                    }
                 }
                 if let Expr::Var(base) = &**a {
                     if base == "Dispatchers" {

@@ -175,6 +175,15 @@ fn tokenize_with(src: &str, interp: bool, dart_single: bool) -> Result<Vec<Tk>, 
             continue;
         }
         if c.is_ascii_digit() {
+            // `0x`/`0X` hexadecimal integer literal (C/Dart/JS).
+            if c == b'0' && i + 1 < b.len() && (b[i + 1] == b'x' || b[i + 1] == b'X') {
+                i += 2;
+                let hs = i;
+                while i < b.len() && b[i].is_ascii_hexdigit() { i += 1; }
+                let htxt = core::str::from_utf8(&b[hs..i]).map_err(|_| "utf8")?;
+                out.push(Tk::Num(i64::from_str_radix(htxt, 16).map_err(|_| "hex int")?));
+                continue;
+            }
             let s = i;
             while i < b.len() && b[i].is_ascii_digit() { i += 1; }
             let mut real = false;
