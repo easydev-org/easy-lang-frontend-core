@@ -5908,7 +5908,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             | "asFlow" | "onEach" | "onStart" | "onCompletion" | "distinctUntilChanged" | "single" | "singleOrNull"
             | "firstOrNull" | "lastOrNull" | "flatMapConcat" | "flatMapMerge" | "zip" | "chunked" | "scan" | "runningFold"
             | "collectIndexed" | "collect" | "emptyFlow" | "reduce" | "catch" | "flowOn" | "conflate"
-            | "firstOrNull" | "toMutableList" | "toTypedArray" | "deferred" => RecvKind::List,
+            | "firstOrNull" | "toMutableList" | "toTypedArray" | "deferred" | "expand" => RecvKind::List,
             _ => RecvKind::Unknown,
         },
         _ => RecvKind::Unknown,
@@ -9638,6 +9638,42 @@ fn emit_builtin_method(
                     ).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(b.load("__ag_acc").map_err(|e| alloc::format!("{}", e))?));
                 }
+                "expand" if av.len() == 1 => {
+                    // Dart `xs.expand((x) => iterable)`: flatten the mapped iterables.
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    b.define("__ex_i", zero);
+                    b.define("__ex_out", out);
+                    b.while_loop(
+                        |bb| { let i = bb.load("__ex_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__ex_i").map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[recv, i]);
+                            let sub = bb.call_ind(av[0], x);
+                            let sn = bb.coll_op(CollOp::Len, &[sub]);
+                            bb.define("__ex_j", zero);
+                            bb.while_loop(
+                                |bbb| { let j = bbb.load("__ex_j").map_err(|e| alloc::format!("{}", e))?; Ok(bbb.bin(BinOp::Lt, j, sn)) },
+                                |bbb| {
+                                    let j = bbb.load("__ex_j").map_err(|e| alloc::format!("{}", e))?;
+                                    let y = bbb.coll_op(CollOp::ListGet, &[sub, j]);
+                                    let cur = bbb.load("__ex_out").map_err(|e| alloc::format!("{}", e))?;
+                                    let nx = bbb.builtin(B::Append, &[cur, y], Ty::Unit);
+                                    bbb.define("__ex_out", nx);
+                                    let j2 = bbb.bin(BinOp::Add, j, one);
+                                    bbb.define("__ex_j", j2);
+                                    Ok(())
+                                },
+                            ).map_err(|e| alloc::format!("{}", e))?;
+                            let i2 = bb.bin(BinOp::Add, i, one);
+                            bb.define("__ex_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load("__ex_out").map_err(|e| alloc::format!("{}", e))?));
+                }
                 "map" | "filter" | "forEach" | "Select" | "Where" | "mapToInt" | "mapToLong" | "mapToDouble"
                     | "where" | "every" | "any" | "some" => {
                     if av.len() != 1 { return Ok(None); }
@@ -10240,7 +10276,33 @@ fn emit_builtin_method(
                     return Ok(Some(b.bin(BO::Ne, v, z)));
                 }
                 "keySet" | "keys" => return Ok(Some(b.builtin(B::Keys, &[recv], Ty::Unit))),
-                "values" | "entries" => return Ok(Some(b.builtin(B::Values, &[recv], Ty::Unit))),
+                "values" => return Ok(Some(b.builtin(B::Values, &[recv], Ty::Unit))),
+                "entries" => {
+                    // Dart `m.entries`: list of [key, value] pairs (same shape as Erlang/JS maps).
+                    let ks = b.builtin(B::Keys, &[recv], Ty::Unit);
+                    let n = b.coll_op(CollOp::Len, &[ks]);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    b.define("__ent_i", zero);
+                    b.define("__ent_out", out);
+                    b.while_loop(
+                        |bb| { let i = bb.load("__ent_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__ent_i").map_err(|e| alloc::format!("{}", e))?;
+                            let k = bb.coll_op(CollOp::ListGet, &[ks, i]);
+                            let v = bb.coll_op(CollOp::DictGet, &[recv, k]);
+                            let pair = bb.coll_op(CollOp::NewList, &[k, v]);
+                            let cur = bb.load("__ent_out").map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.builtin(B::Append, &[cur, pair], Ty::Unit);
+                            bb.define("__ent_out", nx);
+                            let i2 = bb.bin(BinOp::Add, i, one);
+                            bb.define("__ent_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load("__ent_out").map_err(|e| alloc::format!("{}", e))?));
+                }
                 "size" | "Size" | "len" | "length" | "count" => return Ok(Some(b.coll_op(CollOp::Len, &[recv]))),
                 "isEmpty" => {
                     let n = b.coll_op(CollOp::Len, &[recv]);
@@ -11683,6 +11745,8 @@ fn emit_foreach(em: &Emitter, b: &mut FnBuilder, var: &str, coll: &Expr, body: &
     let n = b.coll_op(easy_lang_ir::CollOp::Len, &[list]);
     let zero = b.const_i64(0);
     let one = b.const_i64(1);
+    // Loop variables range over list elements (e.g. `[key, value]` pairs for map iteration).
+    em.var_kinds.borrow_mut().insert(var.to_string(), RecvKind::List);
     // Seed loop variables so while_loop threads them as block params.
     b.define("__fe_i", zero);
     b.define(var, zero);
@@ -14291,6 +14355,37 @@ fn emit_dart_call(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Expr]) ->
         let v = b.const_i64(if name == "BigInt.zero" { 0 } else if name == "BigInt.one" { 1 } else { 2 });
         return Ok(Some(b.builtin(easy_lang_ir::B::IoBigIntFrom, &[v], Ty::I64)));
     }
+    // ---- Dart `int.parse` / `double.parse` ----
+    if name == "int.parse" && args.len() == 1 {
+        let v = emit_expr(em, b, &args[0])?;
+        return Ok(Some(b.builtin(B::StrToInt, &[v], Ty::I64)));
+    }
+    if name == "double.parse" && args.len() == 1 {
+        let v = emit_expr(em, b, &args[0])?;
+        return Ok(Some(b.builtin(B::ToDouble, &[v], Ty::F64)));
+    }
+    if (name == "List.filled" || name == "List.filled") && args.len() == 2 {
+        let n = emit_expr(em, b, &args[0])?;
+        let val = emit_expr(em, b, &args[1])?;
+        let empty = b.coll_op(CollOp::NewList, &[]);
+        let zero = b.const_i64(0);
+        let one = b.const_i64(1);
+        b.define("__lf_i", zero);
+        b.define("__lf_out", empty);
+        b.while_loop(
+            |bb| { let i = bb.load("__lf_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+            |bb| {
+                let i = bb.load("__lf_i").map_err(|e| alloc::format!("{}", e))?;
+                let cur = bb.load("__lf_out").map_err(|e| alloc::format!("{}", e))?;
+                let nx = bb.builtin(B::Append, &[cur, val], Ty::Unit);
+                bb.define("__lf_out", nx);
+                let i2 = bb.bin(BO::Add, i, one);
+                bb.define("__lf_i", i2);
+                Ok(())
+            },
+        ).map_err(|e| alloc::format!("{}", e))?;
+        return Ok(Some(b.load("__lf_out").map_err(|e| alloc::format!("{}", e))?));
+    }
     // ---- dart:math ----
     if name == "pi" && args.is_empty() {
         return Ok(Some(b.const_f64(3.141592653589793)));
@@ -14886,7 +14981,7 @@ fn dart_is_proc_stream(em: &Emitter, e: &Expr) -> bool {
 
 fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, margs: &[Expr]) -> Result<Option<u32>, String> {
     use easy_lang_ir::{B, BinOp as BO, CollOp};
-    if em.dart && mname == "compareTo" && margs.len() == 1 {
+    if em.dart && mname == "compareTo" && margs.len() == 1 && !dart_bigint_expr(em, recv) {
         let rv = emit_expr(em, b, recv)?;
         let ov = emit_expr(em, b, &margs[0])?;
         let z = b.const_i64(0);
@@ -23606,11 +23701,36 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
             // Dict properties for every target: `m.keys`, `m.values`, `m.size` / `m.count`, `m.isEmpty`.
             if matches!(recv_kind_of(em, a), RecvKind::Dict)
-                && matches!(fname.as_str(), "keys" | "Keys" | "values" | "Values" | "size" | "Size" | "count" | "Count" | "length" | "Length" | "isEmpty") {
+                && matches!(fname.as_str(), "keys" | "Keys" | "values" | "Values" | "entries" | "size" | "Size" | "count" | "Count" | "length" | "Length" | "isEmpty") {
                 let base = emit_expr(em, b, a)?;
                 match fname.as_str() {
                     "keys" | "Keys" => return Ok(b.builtin(easy_lang_ir::B::Keys, &[base], Ty::Unit)),
                     "values" | "Values" => return Ok(b.builtin(easy_lang_ir::B::Values, &[base], Ty::Unit)),
+                    "entries" => {
+                        let ks = b.builtin(easy_lang_ir::B::Keys, &[base], Ty::Unit);
+                        let n = b.coll_op(easy_lang_ir::CollOp::Len, &[ks]);
+                        let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                        let zero = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        b.define("__entp_i", zero);
+                        b.define("__entp_out", out);
+                        b.while_loop(
+                            |bb| { let i = bb.load("__entp_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                            |bb| {
+                                let i = bb.load("__entp_i").map_err(|e| alloc::format!("{}", e))?;
+                                let k = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[ks, i]);
+                                let v = bb.coll_op(easy_lang_ir::CollOp::DictGet, &[base, k]);
+                                let pair = bb.coll_op(easy_lang_ir::CollOp::NewList, &[k, v]);
+                                let cur = bb.load("__entp_out").map_err(|e| alloc::format!("{}", e))?;
+                                let nx = bb.builtin(easy_lang_ir::B::Append, &[cur, pair], Ty::Unit);
+                                bb.define("__entp_out", nx);
+                                let i2 = bb.bin(BinOp::Add, i, one);
+                                bb.define("__entp_i", i2);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(b.load("__entp_out").map_err(|e| alloc::format!("{}", e))?);
+                    }
                     "isEmpty" => { let n = b.coll_op(easy_lang_ir::CollOp::Len, &[base]); let z = b.const_i64(0); return Ok(b.bin(BinOp::Eq, n, z)); }
                     _ => return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[base])),
                 }

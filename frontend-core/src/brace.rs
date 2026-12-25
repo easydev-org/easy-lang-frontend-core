@@ -5480,6 +5480,20 @@ impl P {
                         let args = if self.at_op("(") { self.i += 1; self.parse_call_args()? } else { Vec::new() };
                         return Ok(Expr::Call(String::from("__dart_native_callable"), alloc::vec![Expr::Str(targ), Expr::Str(method), Expr::List(args)]));
                     }
+                    if self.syn.dart && self.at_op(".") {
+                        // Dart generic static method `List<int>.filled(n, v)` / `List<T>.generate`.
+                        self.i += 1;
+                        let method = self.ident().unwrap_or_default();
+                        if self.at_op("(") {
+                            self.i += 1;
+                            let args = self.parse_call_args()?;
+                            return Ok(Expr::Call(alloc::format!("{}.{}", w, method), args));
+                        }
+                        if matches!(w.as_str(), "List" | "Iterable" | "Set" | "Map") && method == "filled" {
+                            return Ok(Expr::Call(String::from("List.filled"), Vec::new()));
+                        }
+                        return Err("demo: bad generic static call".to_string());
+                    }
                     if self.at_op("(") && self.at_op_after_parens() {
                         // Dart FFI `sizeOf<T>()` / `alignmentOf<T>()`: capture the type argument.
                         if self.syn.dart && matches!(w.as_str(), "sizeOf" | "alignmentOf") {
