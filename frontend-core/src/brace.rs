@@ -1157,7 +1157,7 @@ impl P {
                 let (gparams, gret) = self.parse_sig()?;
                 defs = self.cur_defaults.clone();
                 let mut gbody: Vec<Stmt>;
-                if self.syn.dart && self.at_kw("async") {
+                if self.syn.dart && (self.at_kw("async") || self.at_kw("sync")) {
                     self.i += 1;
                     if self.at_op("*") { self.i += 1; }
                     self.async_names.push(gname.clone());
@@ -1219,7 +1219,7 @@ impl P {
                     defs = self.cur_defaults.clone();
                     params = p2; ret = t; name = name2;
                     // fall through to the suffix handling below
-                    if self.syn.dart && self.at_kw("async") {
+                    if self.syn.dart && (self.at_kw("async") || self.at_kw("sync")) {
                         self.i += 1;
                         if self.at_op("*") { self.i += 1; }
                         self.async_names.push(name.clone());
@@ -1276,7 +1276,7 @@ impl P {
         }
         // Dart `async` function modifier: mark the function for async lowering (Future result,
         // synchronized-prefix + microtask continuation for `await`).
-        if self.syn.dart && self.at_kw("async") {
+        if self.syn.dart && (self.at_kw("async") || self.at_kw("sync")) {
             self.i += 1;
             if self.at_op("*") { self.i += 1; }
             self.async_names.push(name.clone());
@@ -3238,6 +3238,19 @@ impl P {
             self.end_stmt()?;
             return Ok(Stmt::Throw(e));
         }
+        // Dart `async*` / `sync*` generator `yield expr;` / `yield* other;`.
+        if self.syn.dart && self.at_kw("yield") {
+            if matches!(self.peek_n(1), Tk::Op(o) if *o == "*") {
+                self.i += 2;
+                let e = self.expr()?;
+                self.end_stmt()?;
+                return Ok(Stmt::ExprStmt(Expr::Call(String::from("__yield_star"), alloc::vec![e])));
+            }
+            self.i += 1;
+            let e = self.expr()?;
+            self.end_stmt()?;
+            return Ok(Stmt::ExprStmt(Expr::Call(String::from("__yield"), alloc::vec![e])));
+        }
         // C# iterator statement `yield return expr;` / `yield break;`.
         if self.at_kw("yield") && matches!(self.peek_n(1), Tk::Id(w) if w == "return" || w == "break") {
             self.i += 1;
@@ -3312,6 +3325,12 @@ impl P {
                 return Ok(Stmt::Let(n, None, e));
             }
             self.i = save_u;
+        }
+        // Dart `await for (var x in stream) { ... }` — iterate a stream asynchronously; lowered
+        // like a synchronous for-in (streams are list-backed in this subset).
+        if self.at_kw("await") && matches!(self.peek_n(1), Tk::Id(w) if w == "for") {
+            self.i += 1;
+            return self.parse_for();
         }
         if self.at_kw("for") || self.at_kw("foreach") { return self.parse_for(); }
         if self.at_kw("return") {

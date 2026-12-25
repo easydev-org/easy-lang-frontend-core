@@ -2576,7 +2576,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     let mut pb = ProgramBuilder::new();
     em.funcs = ordered.clone();
     for f in &ordered {
-        if body_has_call(&f.body, "__yield") { em.generators.insert(f.name.clone()); }
+        if body_has_call(&f.body, "__yield") || body_has_call(&f.body, "__yield_star") { em.generators.insert(f.name.clone()); }
     }
     for f in &ordered {
         let mut func = emit_func(&em, f)?;
@@ -4833,6 +4833,8 @@ fn recv_cls_of(em: &Emitter, e: &Expr) -> Option<String> {
         Expr::Call(n, a) if n == "__dart_typed" && a.len() == 2 => match &a[0] { Expr::Str(c) => Some(c.clone()), _ => None },
         Expr::Var(v) => em.dart_obj_vars.borrow().get(v).cloned(),
         Expr::Call(n, _) if n.starts_with("Stream.") => Some(String::from("Stream")),
+        // A Dart generator function (`Stream<int> f() async*`) returns a Stream value.
+        Expr::Call(n, _) if em.dart && em.generators.contains(n) => Some(String::from("Stream")),
         Expr::Call(n, _) if n == "HttpClient" => Some(String::from("HttpClient")),
         Expr::Call(n, _) if n == "HttpServer.bind" => Some(String::from("HttpServer")),
         Expr::Method(r, m, _) => {
@@ -14656,6 +14658,7 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
     }
     let recv_cls: Option<String> = match recv {
         Expr::Var(v) => em.dart_obj_vars.borrow().get(v).cloned().or_else(|| recv_cls_of(em, recv)),
+        Expr::Call(n, _) if em.dart && em.generators.contains(n) => Some(String::from("Stream")),
         Expr::Call(n, _) if em.dart && n == "__dart_ffi_cast" => Some(String::from("FfiPtr")),
         Expr::Call(n, _) if n.starts_with("__new_") => Some(n["__new_".len()..].split('<').next().unwrap_or("").to_string()),
         Expr::Call(n, _) if n.starts_with("Stream.") => Some(String::from("Stream")),
@@ -15405,33 +15408,42 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
                 bb.obj_set(obj, "__listener", z);
                 obj
             };
+            // The backing element list of a stream value: a stream object's `__elems`, or the value
+            // itself when it is already a list (e.g. the result of a generator call).
+            let elems_of = |b: &mut FnBuilder, rv: u32| -> Result<u32, String> {
+                let kind = b.builtin(easy_lang_ir::B::TypeOf, &[rv], Ty::Str);
+                let list_k = b.const_str("list");
+                let is_list = b.bin(BO::Eq, kind, list_k);
+                let e = b.obj_get(rv, "__elems");
+                b.if_else_value(is_list, |bb| Ok(rv), |bb| Ok(e)).map_err(|er| alloc::format!("{}", er))
+            };
             if mname == "toList" && margs.is_empty() {
                 let rv = emit_expr(em, b, recv)?;
-                let elems = b.obj_get(rv, "__elems");
+                let elems = elems_of(b, rv)?;
                 let empty = b.coll_op(CollOp::NewList, &[]);
                 return Ok(Some(b.coll_op(CollOp::Concat, &[empty, elems])));
             }
             if mname == "first" && margs.is_empty() {
                 let rv = emit_expr(em, b, recv)?;
-                let elems = b.obj_get(rv, "__elems");
+                let elems = elems_of(b, rv)?;
                 let z = b.const_i64(0);
                 return Ok(Some(b.coll_op(CollOp::ListGet, &[elems, z])));
             }
             if mname == "length" && margs.is_empty() {
                 let rv = emit_expr(em, b, recv)?;
-                let elems = b.obj_get(rv, "__elems");
+                let elems = elems_of(b, rv)?;
                 return Ok(Some(b.coll_op(CollOp::Len, &[elems])));
             }
             if (mname == "map" || mname == "where") && margs.len() == 1 {
                 let rv = emit_expr(em, b, recv)?;
-                let elems = b.obj_get(rv, "__elems");
+                let elems = elems_of(b, rv)?;
                 let f = emit_expr(em, b, &margs[0])?;
                 let out = emit_array_method(em, b, mname, elems, f)?;
                 return Ok(Some(mk_stream(b, out)));
             }
             if (mname == "take" || mname == "skip") && margs.len() == 1 {
                 let rv = emit_expr(em, b, recv)?;
-                let elems = b.obj_get(rv, "__elems");
+                let elems = elems_of(b, rv)?;
                 let n = emit_expr(em, b, &margs[0])?;
                 let len = b.coll_op(CollOp::Len, &[elems]);
                 let z = b.const_i64(0);
@@ -15460,7 +15472,7 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
             }
             if mname == "forEach" && margs.len() == 1 {
                 let rv = emit_expr(em, b, recv)?;
-                let elems = b.obj_get(rv, "__elems");
+                let elems = elems_of(b, rv)?;
                 let f = emit_expr(em, b, &margs[0])?;
                 let n = b.coll_op(CollOp::Len, &[elems]);
                 let zero = b.const_i64(0);
@@ -15494,7 +15506,32 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
                     other => other.clone(),
                 };
                 let cb = emit_expr(em, b, &cb_expr)?;
-                b.obj_set(cv, "__listener", cb);
+                // A list-backed stream (generator result / plain list): deliver each element
+                // synchronously to the callback. A controller stream: record the listener.
+                let kind = b.builtin(B::TypeOf, &[cv], Ty::Str);
+                let list_k = b.const_str("list");
+                let is_list = b.bin(BO::Eq, kind, list_k);
+                b.if_else(is_list,
+                    |bb| {
+                        let n = bb.coll_op(CollOp::Len, &[cv]);
+                        let z = bb.const_i64(0);
+                        let one = bb.const_i64(1);
+                        bb.define("__sl_i", z);
+                        bb.while_loop(
+                            |b2| { let i = b2.load("__sl_i").map_err(|e| easy_lang_ir::SsaError::Msg(alloc::format!("{}", e)))?; Ok(b2.bin(BO::Lt, i, n)) },
+                            |b2| {
+                                let i = b2.load("__sl_i").map_err(|e| easy_lang_ir::SsaError::Msg(alloc::format!("{}", e)))?;
+                                let x = b2.coll_op(CollOp::ListGet, &[cv, i]);
+                                let _ = b2.call_ind(cb, x);
+                                let i2 = b2.bin(BO::Add, i, one);
+                                b2.define("__sl_i", i2);
+                                Ok(())
+                            },
+                        ).map_err(|e| easy_lang_ir::SsaError::Msg(alloc::format!("{}", e)))?;
+                        Ok(())
+                    },
+                    |bb| { bb.obj_set(cv, "__listener", cb); Ok(()) },
+                ).map_err(|e| alloc::format!("{}", e))?;
                 // If the block callback's body contains an `await`-driven async op, it still runs
                 // synchronously here (demo subset).
                 let z = b.const_i64(0);
@@ -18149,6 +18186,29 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if name == "__yield" && args.len() == 1 {
                 let v = emit_expr(em, b, &args[0])?;
                 b.yield_val(v);
+                return Ok(b.const_i64(0));
+            }
+            // Dart `yield* xs` — yield each element of `xs`.
+            if name == "__yield_star" && args.len() == 1 {
+                let xs = emit_expr(em, b, &args[0])?;
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[xs]);
+                let z = b.const_i64(0);
+                let one = b.const_i64(1);
+                b.define("__ys_i", z);
+                let xs_name = alloc::format!("__ys_xs_{}", b.block_count());
+                b.define(&xs_name, xs);
+                b.while_loop(
+                    |bb| { let i = bb.load("__ys_i").map_err(|e| easy_lang_ir::SsaError::Msg(alloc::format!("{}", e)))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__ys_i").map_err(|e| easy_lang_ir::SsaError::Msg(alloc::format!("{}", e)))?;
+                        let xsv = bb.load(&xs_name).map_err(|e| easy_lang_ir::SsaError::Msg(alloc::format!("{}", e)))?;
+                        let elem = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[xsv, i]);
+                        bb.yield_val(elem);
+                        let i2 = bb.bin(BinOp::Add, i, one);
+                        bb.define("__ys_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
                 return Ok(b.const_i64(0));
             }
             if em.kotlin && name == "__coro_timeout" && (args.len() == 3 || args.len() == 4) {
@@ -21854,7 +21914,11 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     };
                     if is_stream {
                         let rv = emit_expr(em, b, a)?;
-                        let elems = b.obj_get(rv, "__elems");
+                        let kind = b.builtin(easy_lang_ir::B::TypeOf, &[rv], Ty::Str);
+                        let list_k = b.const_str("list");
+                        let is_list = b.bin(BinOp::Eq, kind, list_k);
+                        let e = b.obj_get(rv, "__elems");
+                        let elems = b.if_else_value(is_list, |bb| Ok(rv), |bb| Ok(e)).map_err(|er| alloc::format!("{}", er))?;
                         let z = b.const_i64(0);
                         return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[elems, z]));
                     }
