@@ -20937,7 +20937,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if matches!(fname.as_str(), "Message" | "message") {
                 if let Expr::Var(v) = &**a {
                     if let Ok(m) = b.load(&alloc::format!("{}__msg_field", v)) {
-                        return Ok(m);
+                        // The `__msg_field` register comes from `ObjGet` and is typed i64 even when
+                        // it holds a string handle; retag as Str so string concat/print do not
+                        // convert the handle number to text on typed targets (JVM/CLR).
+                        return Ok(if matches!(b.ty_of(m), Ty::Str) { m } else { b.as_str(m) });
                     }
                 }
             }
