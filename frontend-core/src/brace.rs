@@ -4673,6 +4673,36 @@ impl P {
                 if is_kotlin_sam(&name) { e = lam; }
                 else { e = Expr::Call(name, alloc::vec![lam]); }
                 continue;
+            } else if self.at_kw("switch") && self.syn.host_clr && !self.no_brace_lit {
+                // C# switch expression: `e switch { pat => val, _ => def }` -> `__switchv([e, pat, val, ...], def)`.
+                self.i += 1;
+                self.eat_op("{")?;
+                let scrut = e.clone();
+                let mut pairs: Vec<Expr> = alloc::vec![scrut];
+                let mut default: Option<Expr> = None;
+                while !self.at_op("}") && !matches!(self.peek(), Tk::Eof) {
+                    if self.at_kw("_") || (matches!(self.peek(), Tk::Id(w) if w == "_") && matches!(self.peek_n(1), Tk::Op("="))) {
+                        // not expected shape; fall through
+                    }
+                    if matches!(self.peek(), Tk::Id(w) if w == "_") {
+                        self.i += 1;
+                        if self.at_op("=>") { self.i += 1; }
+                        default = Some(self.expr()?);
+                    } else {
+                        self.no_brace_lit = true;
+                        let pat = self.expr()?;
+                        self.no_brace_lit = false;
+                        if self.at_op("=>") { self.i += 1; }
+                        let val = self.expr()?;
+                        pairs.push(pat);
+                        pairs.push(val);
+                    }
+                    if self.at_op(",") { self.i += 1; } else { break; }
+                }
+                self.eat_op("}")?;
+                let def = default.unwrap_or(Expr::Int(0));
+                e = Expr::Call(alloc::string::String::from("__switchv"), alloc::vec![Expr::List(pairs), def]);
+                continue;
             } else if self.at_op("{") && !self.no_brace_lit {
                 // Go composite literal `P{3, 4}` — only when `e` is a bare type name (Var).
                 if let Expr::Var(name) = &e {
