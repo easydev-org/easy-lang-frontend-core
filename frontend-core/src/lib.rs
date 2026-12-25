@@ -5851,7 +5851,8 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             "StringBuilder" | "StringBuffer" | "__new_StringBuilder" | "__new_StringBuffer" => RecvKind::StrBuilder,
             "__zeros" | "__mdzeros" | "listOf" | "mutableListOf" | "arrayListOf" => RecvKind::List,
             "flowOf" | "__flow_of" | "__flow_build" | "emptyFlow" | "__new_emptyFlow" => RecvKind::List,
-            "mapOf" | "mutableMapOf" | "hashMapOf" | "linkedMapOf" | "__new_Map" => RecvKind::Dict,
+            "mapOf" | "mutableMapOf" | "hashMapOf" | "linkedMapOf" | "__new_Map" | "__typed_map" => RecvKind::Dict,
+            "__typed_set" | "__typed_list" => RecvKind::List,
             "__mirror_members" | "__mirror_instance_members" | "keys" | "Keys" => RecvKind::Dict,
             "__mirror_class_symbol" | "__mirror_get_name" | "Symbol" | "__symbol_lit" => RecvKind::Str,
             "Object.keys" | "Object.values" | "Object.entries" | "Array.from" => RecvKind::List,
@@ -5880,7 +5881,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             "keySet" | "values" | "entrySet" | "toArray" | "asList" | "subList" => RecvKind::List,
             "stream" | "filter" | "map" | "mapToInt" | "mapToLong" | "mapToDouble" | "sorted"
             | "reversed" | "toList" | "toSet" | "where" | "every" | "any" | "count" | "fold" | "joinToString"
-            | "first" | "last" | "take" | "drop" | "distinct" | "OrderBy" | "orderBy" | "sortedBy" | "OrderByDescending" | "orderByDescending"
+            | "first" | "last" | "take" | "drop" | "skip" | "sublist" | "firstWhere" | "addAll" | "clear" | "distinct" | "OrderBy" | "orderBy" | "sortedBy" | "OrderByDescending" | "orderByDescending"
             | "sortedDescending" | "takeLast" | "lastIndexOf" | "removeAt" | "filterNot" | "takeWhile" | "dropWhile"
             | "split" | "Split" | "splitlines" | "toSet" | "toList" | "reversed"
             | "Where" | "Select" | "Sum" | "First" | "Last" | "Count" | "Any" | "All" | "Aggregate" | "aggregate" | "Fold" | "fold"
@@ -9520,6 +9521,40 @@ fn emit_builtin_method(
                     if let Expr::Var(v) = recv_expr { b.define(v, res); }
                     return Ok(Some(last));
                 }
+                "insert" if av.len() == 2 && em.dart => {
+                    // Dart `List.insert(index, element)`: insert at index, shifting the rest.
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    b.define("__li_i", zero);
+                    b.define("__li_out", out);
+                    b.while_loop(
+                        |bb| { let i = bb.load("__li_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__li_i").map_err(|e| alloc::format!("{}", e))?;
+                            let at = bb.bin(BO::Eq, i, av[0]);
+                            let cur = bb.load("__li_out").map_err(|e| alloc::format!("{}", e))?;
+                            let cur2 = bb.if_else_value(at,
+                                |bb3| Ok(bb3.builtin(B::Append, &[cur, av[1]], Ty::Unit)),
+                                |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[recv, i]);
+                            let nx = bb.builtin(B::Append, &[cur2, x], Ty::Unit);
+                            bb.define("__li_out", nx);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__li_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    // If index == length, append at the end.
+                    let cur = b.load("__li_out").map_err(|e| alloc::format!("{}", e))?;
+                    let at_end = b.bin(BO::Ge, av[0], n);
+                    let res = b.if_else_value(at_end,
+                        |bb2| Ok(bb2.builtin(B::Append, &[cur, av[1]], Ty::Unit)),
+                        |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                    if let Expr::Var(v) = recv_expr { b.define(v, res); }
+                    return Ok(Some(b.const_i64(0)));
+                }
                 "insert" => {
                     if av.len() != 1 { return Ok(None); }
                     // Set-style insert: append only when the element is not already present.
@@ -9743,6 +9778,117 @@ fn emit_builtin_method(
                     if av.len() != 1 { return Ok(None); }
                     let z = b.const_i64(0);
                     return Ok(Some(b.coll_op(CollOp::Slice, &[recv, z, av[0]])));
+                }
+                "skip" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    return Ok(Some(b.coll_op(CollOp::Slice, &[recv, av[0], n])));
+                }
+                "sublist" => {
+                    if av.len() == 1 {
+                        let n = b.coll_op(CollOp::Len, &[recv]);
+                        return Ok(Some(b.coll_op(CollOp::Slice, &[recv, av[0], n])));
+                    }
+                    if av.len() == 2 {
+                        return Ok(Some(b.coll_op(CollOp::Slice, &[recv, av[0], av[1]])));
+                    }
+                    return Ok(None);
+                }
+                "firstWhere" if av.len() >= 1 => {
+                    // Dart `firstWhere(pred[, orElse: () => default])`: first element passing the
+                    // predicate, else the orElse closure result (0 when absent). Named args are
+                    // parsed as `__named("orElse", closure)`.
+                    let f = av[0];
+                    let mut or_else_named: Option<(u32, bool)> = None;
+                    for (k, a) in margs.iter().enumerate().skip(1) {
+                        if let Expr::Call(nm, na) = a {
+                            if nm == "__named" && na.len() == 2 {
+                                if let Expr::Str(key) = &na[0] {
+                                    if key == "orElse" && k < av.len() {
+                                        let is_lam = matches!(&na[1], Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_));
+                                        or_else_named = Some((av[k], is_lam));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let res_name = alloc::format!("__fw_res_{}", b.block_count());
+                    let found_name = alloc::format!("__fw_found_{}", b.block_count());
+                    b.define(&res_name, zero);
+                    b.define(&found_name, zero);
+                    b.define("__fw_i", zero);
+                    b.while_loop(
+                        |bb| { let i = bb.load("__fw_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__fw_i").map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[recv, i]);
+                            let cond = bb.call_ind(f, x);
+                            let z = bb.const_i64(0);
+                            let yes = bb.bin(BO::Ne, cond, z);
+                            let fnd = bb.load(&found_name).map_err(|e| alloc::format!("{}", e))?;
+                            let not_yet = bb.bin(BO::Eq, fnd, z);
+                            let hit = bb.bin(BO::And, yes, not_yet);
+                            let nr = bb.if_else_value(hit, |_| Ok(x), |bb2| Ok(bb2.load(&res_name).map_err(|e| alloc::format!("{}", e))?)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&res_name, nr);
+                            let nf = bb.if_else_value(hit, |_| Ok(one), |_| Ok(fnd)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&found_name, nf);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__fw_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let fnd = b.load(&found_name).map_err(|e| alloc::format!("{}", e))?;
+                    let is_found = b.bin(BO::Ne, fnd, zero);
+                    let (or_else, or_else_lam) = match or_else_named {
+                        Some((v, l)) => (v, l),
+                        None => (if av.len() >= 2 { av[1] } else { zero }, matches!(margs.get(1), Some(Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_)))),
+                    };
+                    let resv = b.load(&res_name).map_err(|e| alloc::format!("{}", e))?;
+                    let out = b.if_else_value(is_found,
+                        |_| Ok(resv),
+                        |bb2| {
+                            if or_else_lam { return Ok(bb2.apply(or_else, &[])); }
+                            Ok(or_else)
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(out));
+                }
+                "addAll" if av.len() == 1 => {
+                    // Append every element of the argument list to this list (in place when the
+                    // receiver is a variable).
+                    let n = b.coll_op(CollOp::Len, &[av[0]]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let cur_name = alloc::format!("__aa_cur_{}", b.block_count());
+                    let src_name = alloc::format!("__aa_src_{}", b.block_count());
+                    b.define(&cur_name, recv);
+                    b.define(&src_name, av[0]);
+                    b.define("__aa_i", zero);
+                    b.while_loop(
+                        |bb| { let i = bb.load("__aa_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__aa_i").map_err(|e| alloc::format!("{}", e))?;
+                            let src = bb.load(&src_name).map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[src, i]);
+                            let cur = bb.load(&cur_name).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.builtin(B::Append, &[cur, x], Ty::Unit);
+                            bb.define(&cur_name, nx);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__aa_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let res = b.load(&cur_name).map_err(|e| alloc::format!("{}", e))?;
+                    if let Expr::Var(v) = recv_expr { b.define(v, res); }
+                    return Ok(Some(b.const_i64(0)));
+                }
+                "clear" => {
+                    let empty = b.coll_op(CollOp::NewList, &[]);
+                    if let Expr::Var(v) = recv_expr { b.define(v, empty); }
+                    return Ok(Some(b.const_i64(0)));
                 }
                 "drop" => {
                     if av.len() != 1 { return Ok(None); }
@@ -10045,6 +10191,22 @@ fn emit_builtin_method(
                 "get" | "Get" => {
                     if av.len() != 1 { return Ok(None); }
                     return Ok(Some(b.coll_op(CollOp::DictGet, &[recv, av[0]])));
+                }
+                "putIfAbsent" if av.len() == 2 => {
+                    // `m.putIfAbsent(k, () => v)`: insert and return the value only when the key
+                    // is absent; otherwise return the existing value.
+                    let cur = b.coll_op(CollOp::DictGet, &[recv, av[0]]);
+                    let z = b.const_i64(0);
+                    let present = b.bin(BO::Ne, cur, z);
+                    let v = b.if_else_value(present, |_| Ok(cur), |bb2| {
+                        let lam = margs.get(1).cloned();
+                        let val = if matches!(lam, Some(Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_))) {
+                            bb2.apply(av[1], &[])
+                        } else { av[1] };
+                        let _ = bb2.coll_op(CollOp::DictSet, &[recv, av[0], val]);
+                        Ok(val)
+                    }).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(v));
                 }
                 "containsKey" | "hasKey" => {
                     if av.len() != 1 { return Ok(None); }
@@ -17938,6 +18100,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let wf = emit_expr(em, b, &args[1])?;
                 let sf = emit_expr(em, b, &args[2])?;
                 return emit_linq(b, xs, wf, sf);
+            }
+            // `__named(name, value)` reaching expression emission (named argument not consumed
+            // by a named-argument-aware callee, e.g. `firstWhere(pred, orElse: f)`): evaluate to
+            // the value.
+            if name == "__named" && args.len() == 2 {
+                return emit_expr(em, b, &args[1]);
             }
             // `__tuple_get(i, t)` — element i of a tuple/list.
             if name == "__tuple_get" && args.len() == 2 {
