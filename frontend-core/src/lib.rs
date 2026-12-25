@@ -5467,7 +5467,8 @@ fn record_var_class_inner(em: &Emitter, var: &str, rhs: &Expr) {
                     | "ConcurrentHashMap" | "CopyOnWriteArrayList" | "CopyOnWriteArraySet" | "ConcurrentLinkedQueue"
                     | "LinkedBlockingQueue" | "ArrayBlockingQueue" | "ConcurrentLinkedDeque" | "ReentrantLock" | "Semaphore"
                     | "Stream" | "IntStream" | "HashSet" | "LinkedHashSet" | "TreeSet" | "ArrayDeque" | "Deque"
-                    | "Stack" | "Queue" | "PriorityQueue") {
+                    | "Stack" | "Queue" | "PriorityQueue" | "FileLock" | "FileChannel" | "SelectionKey"
+                    | "Selector" | "SocketChannel" | "ServerSocketChannel" | "AsynchronousFileChannel") {
                     let cls = if simple == "Entry" || simple == "Map$Entry" { "MapEntry" } else { simple };
                     em.var_types.borrow_mut().insert(var.to_string(), String::from(cls));
                 }
@@ -6077,7 +6078,7 @@ fn jamo_time_simple(c: &str) -> Option<&'static str> {
         "DateTimeFormatter" => "DateTimeFormatter", "DayOfWeek" => "DayOfWeek", "Month" => "Month",
         "Path" => "Path", "ZoneId" | "ZoneOffset" => "ZoneId", "LocalDate>" => "LocalDate",
         "Selector" => "Selector", "SocketChannel" => "SocketChannel", "ServerSocketChannel" => "ServerSocketChannel",
-        "FileChannel" => "FileChannel", "SelectionKey" => "SelectionKey",
+        "FileChannel" => "FileChannel", "SelectionKey" => "SelectionKey", "FileLock" => "FileLock",
         "AsynchronousFileChannel" => "AsynchronousFileChannel",
         "MappedByteBuffer" => "MappedByteBuffer",
         _ => return None,
@@ -6143,7 +6144,8 @@ fn jamo_time_method_result(cls: &str, m: &str) -> Option<&'static str> {
         "SelectionKey" => match m { "channel" => "SocketChannel", _ => return None },
         "SocketChannel" => match m { "socket" => "Socket", _ => return None },
         "ServerSocketChannel" => match m { "accept" => "SocketChannel", "socket" => "ServerSocket", "getLocalAddress" => "InetSocketAddress", _ => return None },
-        "FileChannel" => match m { "position" | "size" | "write" | "read" | "transferTo" | "transferFrom" => "FileChannel", "map" => "MappedByteBuffer", _ => return None },
+        "FileChannel" => match m { "position" | "size" | "write" | "read" | "transferTo" | "transferFrom" => "FileChannel", "map" => "MappedByteBuffer", "lock" | "tryLock" => "FileLock", _ => return None },
+        "FileLock" => match m { "channel" => "FileChannel", _ => return None },
         "MappedByteBuffer" => match m { "force" | "load" | "asReadOnlyBuffer" | "duplicate" | "slice" | "putInt" | "putLong" | "putShort" | "put" | "flip" | "clear" | "rewind" | "position" | "limit" | "getBytes" => "MappedByteBuffer", _ => return None },
         _ => return None,
     })
@@ -6517,6 +6519,16 @@ fn jamo_time_method(em: &Emitter, b: &mut FnBuilder, cls: &str, mname: &str, rec
             "transferTo" if av.len() == 3 => return Ok(Some(obj_call(b, "java/nio/channels/FileChannel", "transferTo", "(JJLjava/nio/channels/WritableByteChannel;)J", &av[..3], Ty::I64))),
             "transferFrom" if av.len() == 3 => return Ok(Some(obj_call(b, "java/nio/channels/FileChannel", "transferFrom", "(Ljava/nio/channels/ReadableByteChannel;JJ)J", &av[..3], Ty::I64))),
             "map" if av.len() >= 3 => return Ok(Some(obj_call(b, "java/nio/channels/FileChannel", "map", "(Ljava/nio/channels/FileChannel$MapMode;JJ)Ljava/nio/MappedByteBuffer;", &av[..3], Ty::I64))),
+            "lock" | "tryLock" if av.is_empty() => return Ok(Some(obj_call(b, "java/nio/channels/FileChannel", mname, "()Ljava/nio/channels/FileLock;", &[], Ty::I64))),
+            "lock" | "tryLock" if av.len() == 2 => return Ok(Some(obj_call(b, "java/nio/channels/FileChannel", mname, "(JJ)Ljava/nio/channels/FileLock;", &av[..2], Ty::I64))),
+            "lock" | "tryLock" if av.len() == 3 => return Ok(Some(obj_call(b, "java/nio/channels/FileChannel", mname, "(JJZ)Ljava/nio/channels/FileLock;", &av[..3], Ty::I64))),
+            _ => {}
+        },
+        "FileLock" => match mname {
+            "isValid" | "isShared" if av.is_empty() => return Ok(Some(obj_call(b, "java/nio/channels/FileLock", mname, "()Z", &[], Ty::Bool))),
+            "position" | "size" if av.is_empty() => return Ok(Some(obj_call(b, "java/nio/channels/FileLock", mname, "()J", &[], Ty::I64))),
+            "release" | "close" if av.is_empty() => { obj_call(b, "java/nio/channels/FileLock", mname, "()V", &[], Ty::Unit); return Ok(Some(b.const_i64(0))); }
+            "channel" if av.is_empty() => return Ok(Some(obj_call(b, "java/nio/channels/FileLock", "channel", "()Ljava/nio/channels/FileChannel;", &[], Ty::I64))),
             _ => {}
         },
         "AsynchronousFileChannel" => match mname {
