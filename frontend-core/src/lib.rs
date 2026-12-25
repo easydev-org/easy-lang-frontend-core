@@ -18238,8 +18238,9 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     let msg_expr = args.iter().find(|a| matches!(a, Expr::Str(_))).cloned();
                     if let Some(m) = msg_expr {
                         let mv = emit_expr(em, b, &m)?;
-                        let obj = b.new_obj(&["__msg"]);
+                        let obj = b.new_obj(&["__msg", "message"]);
                         b.obj_set(obj, "__msg", mv);
+                        b.obj_set(obj, "message", mv);
                         return Ok(obj);
                     }
                     return Ok(b.new_obj(&[]));
@@ -19177,6 +19178,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 return Ok(obj);
             }
             if is_std_class(&target) && !em.fns.contains_key(&target) && !em.methods.contains_key(&target) {
+                // Standard exception construction without `new` (Kotlin/Java/scalar style):
+                // `Exception("msg")` stores the message in `__msg` (also exposed as `message`).
+                if let Some(m) = args.iter().find(|a| matches!(a, Expr::Str(_))) {
+                    let mv = emit_expr(em, b, m)?;
+                    let obj = b.new_obj(&["__msg", "message"]);
+                    b.obj_set(obj, "__msg", mv);
+                    b.obj_set(obj, "message", mv);
+                    return Ok(obj);
+                }
                 return Ok(b.new_obj(&[]));
             }
             // `__apply(closure_expr, args…)` — immediate invocation of a lambda literal.
