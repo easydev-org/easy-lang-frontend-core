@@ -7965,7 +7965,16 @@ fn emit_host_jvm_static(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Exp
                         _ => String::new(),
                     };
                     let simple = recv_cls.rsplit('.').next().unwrap_or(recv_cls.as_str()).trim_end_matches("<>");
-                    let is_java_list = matches!(simple, "ArrayList" | "LinkedList" | "List" | "CopyOnWriteArrayList");
+                    // A Java array (`String[]`) is an internal list in this subset, not a JDK
+                    // Iterable; only real JDK list objects go through String.join(CharSequence,
+                    // Iterable).
+                    let is_array = match &args[1] {
+                        Expr::Var(v) => em.var_type_names.get(v).map(|t| t.ends_with("[]")).unwrap_or(false)
+                            || recv_cls.contains('[')
+                            || recv_cls.starts_with("Array"),
+                        _ => false,
+                    };
+                    let is_java_list = !is_array && matches!(simple, "ArrayList" | "LinkedList" | "List" | "CopyOnWriteArrayList");
                     if is_java_list && em.var_types.borrow().values().any(|_| false) { unreachable!(); }
                     if is_java_list {
                         let s = b.call_extern("ext/jvm/box-str(J)J", &[sep], Ty::I64);
@@ -8921,11 +8930,11 @@ fn emit_builtin_method(
                     if av.len() != 1 { return Ok(None); }
                     return Ok(Some(b.builtin(B::Find, &[recv, av[0]], Ty::I64)));
                 }
-                "contains" | "startsWith" | "endsWith" | "hasPrefix" | "hasSuffix" | "includes" => {
+                "contains" | "Contains" | "startsWith" | "StartsWith" | "endsWith" | "EndsWith" | "hasPrefix" | "hasSuffix" | "includes" => {
                     if av.len() != 1 { return Ok(None); }
                     let op = match name {
-                        "startsWith" | "hasPrefix" => B::StartsWith,
-                        "endsWith" | "hasSuffix" => B::EndsWith,
+                        "startsWith" | "StartsWith" | "hasPrefix" => B::StartsWith,
+                        "endsWith" | "EndsWith" | "hasSuffix" => B::EndsWith,
                         _ => B::Contains,
                     };
                     return Ok(Some(b.builtin(op, &[recv, av[0]], Ty::Bool)));
