@@ -859,6 +859,24 @@ impl P {
         if self.at_op("-") { self.i += 1; return Ok(Expr::Neg(Box::new(self.unary()?))); }
         let mut e = self.primary()?;
         while self.at_op("#") {
+            // `M#{K => V, ...}` — map update (`maps:put` chained over the base map).
+            if matches!(self.peek_n(1), Some(Tok::Op(o)) if o == "{") {
+                self.i += 2; // # and {
+                let mut pairs: Vec<(Expr, Expr)> = Vec::new();
+                while !self.at_op("}") && self.peek().is_some() {
+                    let k = self.expr()?;
+                    if !self.at_op("=>") { return Err("erl: expected => in map update".into()); }
+                    self.i += 1;
+                    let v = self.expr()?;
+                    pairs.push((k, v));
+                    if self.at_op(",") { self.i += 1; } else { break; }
+                }
+                self.expect_op("}")?;
+                for (k, v) in pairs {
+                    e = Expr::Call(String::from("maps:put"), alloc::vec![k, v, e]);
+                }
+                continue;
+            }
             // `R#rec.field` — access field by declaration index; result is `__getrec(R, idx)`.
             self.i += 1;
             let rname = match self.bump() { Some(Tok::Atom(n)) => n, _ => return Err("erl: rec name".into()) };
@@ -1082,6 +1100,15 @@ impl P {
                         "gen_server:call" => return Ok(Expr::Call(String::from("__gs_call"), args)),
                         "gen_server:cast" => return Ok(Expr::Call(String::from("__gs_cast"), args)),
                         "gen_server:stop" => return Ok(Expr::Call(String::from("__gs_stop"), args)),
+                        _ => {}
+                    }
+                    // OTP `gen_statem` behaviour API: state machine process with state name,
+                    // data and callback_mode (state_functions / handle_event_function).
+                    match a.as_str() {
+                        "gen_statem:start_link" => return Ok(Expr::Call(String::from("__statem_start"), args)),
+                        "gen_statem:call" => return Ok(Expr::Call(String::from("__statem_call"), args)),
+                        "gen_statem:cast" => return Ok(Expr::Call(String::from("__statem_cast"), args)),
+                        "gen_statem:stop" => return Ok(Expr::Call(String::from("__statem_stop"), args)),
                         _ => {}
                     }
                     // OTP `supervisor` behaviour API (init/1 -> {ok, {Flags, ChildSpecs}} with
@@ -1449,7 +1476,7 @@ pub fn parse(src: &str) -> Result<Ast, String> {
             // Bit-string pattern bindings: param `__binp#A,B` -> A = (packed >> (8*(n-1))) & 0xFF.
             // The packed value is `[value, bitlength]`; bind each field to its byte chunk. The
             // body may reference the parameter by its raw name, so alias it to `__binp` first.
-            if let Some((pname, rest)) = params.iter().find_map(|(n, _)| n.split_once('#').map(|(a, b)| (a.to_string(), b.to_string()))) {
+            if let Some((pname, rest)) = params.iter().find_map(|(n, _)| n.strip_prefix("__binp#").map(|b| (String::from("__binp"), b.to_string()))) {
                 let names: Vec<&str> = rest.split(',').filter(|x| !x.is_empty()).collect();
                 let nf = names.len() as i64;
                 let full = params.iter().find(|(n, _)| n.contains('#')).map(|(n, _)| n.clone()).unwrap_or(pname);
@@ -1662,13 +1689,13 @@ pub fn parse(src: &str) -> Result<Ast, String> {
     }
     // `apply(Fun, Args)` dynamic dispatch: synthesize a dispatcher over all user functions
     // (arity 0..3) so OTP child specs `{Mod, Fun, Args}` can start children dynamically.
-    if (src.contains("apply(") || src.contains("supervisor:")) && !funcs.iter().any(|f| f.name == "__erl_apply") {
+    if (src.contains("apply(") || src.contains("supervisor:") || src.contains("gen_statem:")) && !funcs.iter().any(|f| f.name == "__erl_apply") {
         let fns: Vec<(String, usize)> = funcs.iter().filter(|f| !f.name.starts_with("__")) .map(|f| (f.name.clone(), f.params.len())).collect();
         let mut chain: Vec<Stmt> = Vec::new();
         // Build: case Fun of "name" -> call; ... ; _ -> 0 end, guarded by arity.
         let mut cases: Vec<(LambdaPat, Vec<Stmt>)> = Vec::new();
         for (fname, arity) in &fns {
-            if *arity > 3 { continue; }
+            if *arity > 4 { continue; }
             let mut args: Vec<Expr> = Vec::new();
             for k in 0..*arity {
                 args.push(Expr::Call(String::from("__tuple_get"), alloc::vec![Expr::Int(k as i64), Expr::Var(String::from("__a"))]));
@@ -1683,7 +1710,7 @@ pub fn parse(src: &str) -> Result<Ast, String> {
         let mut body: Vec<Stmt> = Vec::new();
         // Emit simple if-chain in a single function body using a multi-clause lambda dispatch on __f.
         for (fname, arity) in &fns {
-            if *arity > 3 { continue; }
+            if *arity > 4 { continue; }
             let mut args: Vec<Expr> = Vec::new();
             for k in 0..*arity {
                 args.push(Expr::Call(String::from("__tuple_get"), alloc::vec![Expr::Int(k as i64), Expr::Var(String::from("__a"))]));
@@ -1706,6 +1733,15 @@ pub fn parse(src: &str) -> Result<Ast, String> {
     // prefixed `__sup_` and never clash with user functions.
     if src.contains("supervisor:") && !funcs.iter().any(|f| f.name == "__sup_start") {
         let rt_ast = parse(SUPERVISOR_RUNTIME)?;
+        for f in rt_ast.funcs {
+            if !funcs.iter().any(|x| x.name == f.name) { funcs.push(f); }
+        }
+    }
+    // OTP `gen_statem` behaviour: inject the embedded state-machine runtime (a lightweight
+    // process whose loop keeps the current state name and data; callbacks are dispatched via
+    // `__erl_apply` to either `StateName/3` or `handle_event/4` depending on `callback_mode/0`).
+    if src.contains("gen_statem:") && !funcs.iter().any(|f| f.name == "__statem_start") {
+        let rt_ast = parse(STATEM_RUNTIME)?;
         for f in rt_ast.funcs {
             if !funcs.iter().any(|x| x.name == f.name) { funcs.push(f); }
         }
@@ -1745,3 +1781,10 @@ pub fn parse(src: &str) -> Result<Ast, String> {
         dart_structs: alloc::collections::BTreeMap::new(),
     })
 }
+
+/// Embedded OTP `gen_statem` runtime (same Erlang subset): `init/1` returns
+/// `{ok, StateName, Data}`; callbacks run in the spawned state-machine process and return
+/// `{next_state, S, Data}`, `{keep_state, Data}`, `{keep_state_and_data}`, `{repeat_state, ...}`,
+/// `{stop, Reason[, Data]}` or `{stop_and_reply, Reason, Actions, Data}`, optionally with an
+/// actions list containing `{reply, From, Reply}`.
+const STATEM_RUNTIME: &str = "%% OTP `gen_statem` behaviour runtime (parsed by the eramo Erlang parser).\n__statem_start(Args) ->\n  Init = __erl_apply(\"init\", [Args]),\n  StateName = element(2, Init),\n  Data = element(3, Init),\n  Mode = __statem_mode(),\n  Pid = spawn(fun() -> __statem_loop(StateName, Data, Mode) end),\n  {ok, Pid}.\n__statem_mode() ->\n  M = __erl_apply(\"callback_mode\", []),\n  if M == 0 -> \"state_functions\"; true -> M end.\n__statem_loop(StateName, Data, Mode) ->\n  receive\n    {statemreq, Op, Arg, From} ->\n      {Reply, NS, ND, Stop} = __statem_do(Op, Arg, StateName, Data, Mode),\n      if Op == cast -> ok; true -> From ! {statemrep, From, Reply} end,\n      if Stop -> ok;\n         true -> __statem_loop(NS, ND, Mode)\n      end\n  end.\n__statem_do(call, Req, StateName, Data, Mode) ->\n  R = __statem_callback(call, Req, StateName, Data, Mode),\n  {Actions, NS, ND, Stop} = __statem_update(R, StateName, Data),\n  {__statem_reply(Actions), NS, ND, Stop};\n__statem_do(cast, Msg, StateName, Data, Mode) ->\n  R = __statem_callback(cast, Msg, StateName, Data, Mode),\n  {_, NS, ND, Stop} = __statem_update(R, StateName, Data),\n  {ok, NS, ND, Stop};\n__statem_do(stop, _Arg, StateName, Data, Mode) ->\n  __erl_apply(\"terminate\", [normal, StateName, Data]),\n  {ok, StateName, Data, true}.\n__statem_callback(call, Req, StateName, Data, Mode) ->\n  if Mode == \"handle_event_function\" ->\n       __erl_apply(\"handle_event\", [{call, 0}, Req, StateName, Data]);\n     true ->\n       __erl_apply(StateName, [{call, 0}, Req, Data])\n  end;\n__statem_callback(cast, Msg, StateName, Data, Mode) ->\n  if Mode == \"handle_event_function\" ->\n       __erl_apply(\"handle_event\", [cast, Msg, StateName, Data]);\n     true ->\n       __erl_apply(StateName, [cast, Msg, Data])\n  end.\n__statem_update(R, StateName, Data) ->\n  Tag = element(1, R),\n  N = tuple_size(R),\n  if Tag == \"next_state\" ->\n       NS = element(2, R),\n       ND = element(3, R),\n       A = if N >= 4 -> element(4, R); true -> [] end,\n       {A, NS, ND, false};\n     Tag == \"keep_state\" ->\n       ND = element(2, R),\n       A = if N >= 3 -> element(3, R); true -> [] end,\n       {A, StateName, ND, false};\n     Tag == \"keep_state_and_data\" ->\n       A = if N >= 2 -> element(2, R); true -> [] end,\n       {A, StateName, Data, false};\n     Tag == \"repeat_state\" ->\n       ND = element(2, R),\n       A = if N >= 3 -> element(3, R); true -> [] end,\n       {A, StateName, ND, false};\n     Tag == \"repeat_state_and_data\" ->\n       A = if N >= 2 -> element(2, R); true -> [] end,\n       {A, StateName, Data, false};\n     Tag == \"stop\" ->\n       ND = if N >= 3 -> element(3, R); true -> Data end,\n       {[], StateName, ND, true};\n     Tag == \"stop_and_reply\" ->\n       A = element(3, R),\n       ND = element(4, R),\n       {A, StateName, ND, true};\n     true -> {[], StateName, Data, false}\n  end.\n__statem_reply(Actions) ->\n  if Actions == [] -> 0;\n     true ->\n       A = hd(Actions),\n       if element(1, A) == \"reply\" -> element(3, A);\n          true -> __statem_reply(tl(Actions))\n       end\n  end.\n__statem_call(Pid, Req) ->\n  Me = self(),\n  Pid ! {statemreq, call, Req, Me},\n  receive {statemrep, Me, Reply} -> Reply end.\n__statem_cast(Pid, Msg) ->\n  Me = self(),\n  Pid ! {statemreq, cast, Msg, Me},\n  ok.\n__statem_stop(Pid) ->\n  Me = self(),\n  Pid ! {statemreq, stop, 0, Me},\n  receive {statemrep, Me, _R} -> ok end.\n";
