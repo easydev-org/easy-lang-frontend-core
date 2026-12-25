@@ -1221,9 +1221,14 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                         assign("__q", call("__list_push", alloc::vec![idx(v("box"), 2), v("__react")])),
                         set(v("box"), 2, v("__q")),
                     ], alloc::vec![
-                        // already settled: continue inline with the settled value (a fast-path
-                        // await on a completed result does not suspend or yield to the scheduler)
-                        Stmt::ExprStmt(call("__apply", alloc::vec![v("__wcont"), E::Call(String::from("__box_value"), alloc::vec![v("box")])])),
+                        // already settled: continue inline with the settled value for plain
+                        // promise boxes (a fast-path await does not yield to the scheduler);
+                        // scope boxes keep the deferred scheduling path so nested loops unwind.
+                        Stmt::If(eq(len(v("box")), iv(5)), alloc::vec![
+                            Stmt::ExprStmt(call("__sched_push", alloc::vec![v("sched"), idx(v("sched"), 0), v("cbox"), v("__wcont"), v("scope"), E::Call(String::from("__box_value"), alloc::vec![v("box")])])),
+                        ], alloc::vec![
+                            Stmt::ExprStmt(call("__apply", alloc::vec![v("__wcont"), E::Call(String::from("__box_value"), alloc::vec![v("box")])])),
+                        ]),
                     ]),
                 ]),
                 ], alloc::vec![]),
