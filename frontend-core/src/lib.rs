@@ -1060,7 +1060,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     // Kotlin helpers also back `lazy { }.value`, `Thread.currentThread().name` and the
     // coroutine-context accessors, which appear in the AST as stdlib calls/fields rather than
     // as helper calls.
-    if ast.kotlin && ordered.iter().any(|f| body_has_call(&f.body, "lazy") || body_has_call(&f.body, "Thread.currentThread") || body_has_call(&f.body, "newSingleThreadContext") || body_has_call(&f.body, "CoroutineName") || body_has_call(&f.body, "awaitAll"))
+    if ast.kotlin && ordered.iter().any(|f| body_has_call(&f.body, "lazy") || body_has_call(&f.body, "Thread.currentThread") || body_has_call(&f.body, "newSingleThreadContext") || body_has_call(&f.body, "CoroutineName") || body_has_call(&f.body, "awaitAll") || body_has_call(&f.body, "Job") || body_has_call(&f.body, "SupervisorJob") || body_has_call(&f.body, "CompletableDeferred") || body_has_call(&f.body, "__new_CompletableDeferred") || body_has_call(&f.body, "__is_completed"))
     { has_promise_cb = true; }
     if ast.dart && (ordered.iter().any(|f| body_has_call(&f.body, "__promise_settle"))
         || ordered.iter().any(|f| f.body.iter().any(stmt_uses_dart_lib))
@@ -1317,6 +1317,13 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 Stmt::Return(land(eq(idx(v("box"), 0), iv(2)), E::Bin(BinOp::Or,
                     Box::new(E::Bin(BinOp::Lt, Box::new(len(v("box"))), Box::new(iv(8)))),
                     Box::new(lor(eq(idx(v("box"), 4), iv(0)), eq(idx(v("box"), 4), iv(2))))))),
+            ]));
+            // __is_completed(box) -> bool: true once settled (state 1) or cancelled (state 0).
+            ordered.push(mkfn("__is_completed", alloc::vec![("box", Ty::I64)], alloc::vec![
+                Stmt::If(eq(len(v("box")), iv(0)), alloc::vec![Stmt::Return(iv(0))], alloc::vec![]),
+                Stmt::Return(E::Bin(BinOp::Or,
+                    Box::new(eq(idx(v("box"), 0), iv(1))),
+                    Box::new(eq(idx(v("box"), 0), iv(0))))),
             ]));
             // __kt_wait_box(box) -> box: block the calling OS thread until the box is settled.
             // Used for `join()` on a worker-dispatched job called outside a suspension point
@@ -13159,6 +13166,11 @@ fn kotlin_rewrite_coro_expr(e: &mut Expr, suspend_names: &[String], ctr: &mut us
             *e = Expr::Call(String::from("__is_active"), alloc::vec![r]);
             return;
         }
+        Expr::Field(recv, fname) if fname == "isCompleted" => {
+            let r = (**recv).clone();
+            *e = Expr::Call(String::from("__is_completed"), alloc::vec![r]);
+            return;
+        }
         _ => {}
     }
 }
@@ -18230,6 +18242,25 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if em.kotlin && name == "Mutex" && args.is_empty() {
                 return Ok(b.const_i64(0));
             }
+            // Kotlin `CompletableDeferred<T>()` (pending) / `CompletableDeferred(v)` (completed).
+            if em.kotlin && (name == "CompletableDeferred" || name == "__new_CompletableDeferred") {
+                let h = helper_index(em, "__promise_make");
+                if let Some(a) = args.first() {
+                    let v = emit_expr(em, b, a)?;
+                    let one = b.const_i64(1);
+                    return Ok(b.call(h, &[one, v], Ty::I64));
+                }
+                let two = b.const_i64(2);
+                let z = b.const_i64(0);
+                return Ok(b.call(h, &[two, z], Ty::I64));
+            }
+            // Kotlin `Job()` / `SupervisorJob()`: an active job box (pending until cancelled).
+            if em.kotlin && (name == "Job" || name == "SupervisorJob" || name == "__new_Job" || name == "__new_SupervisorJob") && args.is_empty() {
+                let h = helper_index(em, "__promise_make");
+                let two = b.const_i64(2);
+                let z = b.const_i64(0);
+                return Ok(b.call(h, &[two, z], Ty::I64));
+            }
             if em.kotlin && name == "emit" && args.len() == 1 {
                 return emit_expr(em, b, &args[0]);
             }
@@ -20688,6 +20719,26 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         // Invoke the block closure (lambda or lifted closure) with no arguments.
                         let fv = emit_expr(em, b, &margs[0])?;
                         return Ok(b.apply(fv, &[]));
+                    }
+                    "complete" if margs.len() == 1 => {
+                        // CompletableDeferred.complete(v): settle the box and run reactions.
+                        let rv = emit_expr(em, b, recv)?;
+                        let v = emit_expr(em, b, &margs[0])?;
+                        let z = b.const_i64(0);
+                        let _ = b.call(helper_index(em, "__coro_settle"), &[z, rv, v], Ty::I64);
+                        return Ok(b.const_bool(true));
+                    }
+                    "completeExceptionally" if margs.len() == 1 => {
+                        let rv = emit_expr(em, b, recv)?;
+                        let e = emit_expr(em, b, &margs[0])?;
+                        let z = b.const_i64(0);
+                        let _ = b.call(helper_index(em, "__coro_settle"), &[z, rv, e], Ty::I64);
+                        return Ok(b.const_bool(true));
+                    }
+                    "cancelAndJoin" if margs.is_empty() => {
+                        let rv = emit_expr(em, b, recv)?;
+                        let _ = b.call(helper_index(em, "__cancel"), &[rv], Ty::I64);
+                        return Ok(b.const_i64(0));
                     }
                     "send" if margs.len() == 1 => {
                         // Channel.send(v): append v to the channel's item list (in place).
