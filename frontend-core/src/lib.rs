@@ -1055,7 +1055,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     // Note: the coroutine helpers block below also emits `__cur_thread`/`__cur_ctx_name`/
     // `__kt_lazy_get`/`__kt_sched`; any reference to them (even outside a coroutine builder, e.g.
     // `Thread.currentThread().name` or `lazy { }.value`) must pull in the helper block.
-    if ast.kotlin && ordered.iter().any(|f| ["__coro_driver", "__coro_launch", "__coro_launch_opt", "__coro_start_box", "__coro_with_context", "__coro_scope", "__coro_timeout", "__coro_suspend", "__coro_settle", "__delay", "__await", "__promise_make", "__promise_settle", "__promise_coerce", "__kt_ctx_plus", "__kt_ctx_get", "__kt_ctx_apply", "__kt_ctx_restore", "__kt_lazy_get", "__cur_thread", "__cur_ctx_name", "__kt_sched", "__kt_await_all_box", "__kt_stateflow_emit", "__kt_sharedflow_emit", "__kt_select", "__kt_chan_take", "__kt_chan_items", "__kt_chan_take", "__kt_chan_send", "__kt_chan_receive", "__kt_mutex_is_locked", "__kt_stateflow_collect", "__kt_sharedflow_collect", "__new_Channel"]
+    if ast.kotlin && ordered.iter().any(|f| ["__coro_driver", "__coro_launch", "__coro_launch_opt", "__coro_start_box", "__coro_with_context", "__coro_scope", "__coro_timeout", "__coro_suspend", "__coro_settle", "__delay", "__await", "__promise_make", "__promise_settle", "__promise_coerce", "__kt_ctx_plus", "__kt_ctx_get", "__kt_ctx_apply", "__kt_ctx_restore", "__kt_lazy_get", "__cur_thread", "__cur_ctx_name", "__kt_sched", "__kt_await_all_box", "__kt_stateflow_emit", "__kt_sharedflow_emit", "__kt_select", "__kt_chan_take", "__kt_chan_items", "__kt_chan_take", "__kt_chan_send", "__kt_chan_receive", "__kt_produce", "__kt_mutex_is_locked", "__kt_stateflow_collect", "__kt_sharedflow_collect", "__new_Channel"]
         .iter().any(|n| body_has_call(&f.body, n))) { has_promise_cb = true; }
     // Kotlin helpers also back `lazy { }.value`, `Thread.currentThread().name` and the
     // coroutine-context accessors, which appear in the AST as stdlib calls/fields rather than
@@ -2377,6 +2377,22 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 let _ = &mut poll_body;
                 ordered.push(mkfn("__kt_select_poll", alloc::vec![("sched", Ty::I64), ("box", Ty::I64), ("branches", Ty::I64), ("start", Ty::I64)], poll_body));
             }
+            // __kt_produce(fn) -> channel wrapper pre-filled with each `send(v)` in fn's body and
+            // closed (eager model; receives and iteration return the values in order).
+            ordered.push(mkfn("__kt_produce", alloc::vec![("fn", Ty::I64)], alloc::vec![
+                letset("__tag", E::Str(String::from("channel"))),
+                letset("__items", call("__list_push", alloc::vec![E::List(alloc::vec![]), iv(0)])),
+                Stmt::ExprStmt(E::Call(String::from("__list_pop"), alloc::vec![v("__items")])),
+                letset("__cap", iv(1)),
+                letset("__closed", E::List(alloc::vec![iv(1)])),
+                letset("__sw", E::List(alloc::vec![])),
+                letset("__rw", E::List(alloc::vec![])),
+                letset("__ch", E::List(alloc::vec![v("__tag"), v("__items"), v("__closed"), v("__cap"), v("__sw"), v("__rw")])),
+                // Run the builder lambda with a `send` collector: `fn` is emitted as a closure
+                // that captures a function value `send` (injected at emission, see below).
+                Stmt::ExprStmt(call("__apply", alloc::vec![v("fn"), v("__ch")])),
+                Stmt::Return(v("__ch")),
+            ]));
             // __kt_mutex_is_locked(m) -> bool: Mutex object's `locked` flag.
             ordered.push(mkfn("__kt_mutex_is_locked", alloc::vec![("m", Ty::I64)], alloc::vec![
                 Stmt::Return(E::Bin(BinOp::Ne, Box::new(E::Call(String::from("__obj_get"), alloc::vec![v("m"), E::Str(String::from("locked"))])), Box::new(iv(0)))),
@@ -13213,7 +13229,38 @@ fn kotlin_rewrite_coro_stmt(st: &mut Stmt, suspend_names: &[String], ctr: &mut u
     }
 }
 
-fn kotlin_coro_lambda(body: Vec<Stmt>) -> Expr {
+fn kotlin_coro_lambda(mut body: Vec<Stmt>) -> Expr {
+    // Inside a coroutine builder lambda, Kotlin's `this` is the builder's own scope; rewrite
+    // bare `this` references to the scope box parameter so closure lifting doesn't capture a
+    // nonexistent outer `this`.
+    fn re_expr(e: &mut Expr) {
+        match e {
+            Expr::Var(n) if n == "this" => { *n = String::from("__scope"); }
+            Expr::Bin(_, a, b) => { re_expr(a); re_expr(b); }
+            Expr::Neg(a) | Expr::Not(a) | Expr::Field(a, _) => re_expr(a),
+            Expr::Call(_, a) | Expr::List(a) => for x in a { re_expr(x); },
+            Expr::Method(r, _, a) => { re_expr(r); for x in a { re_expr(x); } }
+            Expr::Index(a, b) => { re_expr(a); re_expr(b); }
+            Expr::Record(f) => for (_, v) in f { re_expr(v); },
+            Expr::Dict(kv) => for (k, v) in kv { re_expr(k); re_expr(v); },
+            Expr::Lambda(_, b) | Expr::NamedLambda(_, _, b) => re_stmts(b),
+            _ => {}
+        }
+    }
+    fn re_stmts(body: &mut [Stmt]) {
+        for s in body {
+            match s {
+                Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => re_expr(e),
+                Stmt::If(c, t, e) => { re_expr(c); re_stmts(t); re_stmts(e); }
+                Stmt::While(c, b) => { re_expr(c); re_stmts(b); }
+                Stmt::ForEach(_, c, b) => { re_expr(c); re_stmts(b); }
+                Stmt::Block(b) => re_stmts(b),
+                Stmt::Try(t, _, _, h, fin) => { re_stmts(t); re_stmts(h); re_stmts(fin); }
+                _ => {}
+            }
+        }
+    }
+    re_stmts(&mut body);
     Expr::Lambda(
         alloc::vec![String::from("__box"), String::from("__sched"), String::from("__scope")],
         body,
@@ -13472,6 +13519,37 @@ fn kotlin_rewrite_coro_expr(e: &mut Expr, suspend_names: &[String], ctr: &mut us
                 // flowOf(a, b, c): a cold flow represented as its element list.
                 *e = Expr::Call(String::from("__flow_of"), args.clone());
                 return;
+            }
+            if n == "produce" && !args.is_empty() {
+                // produce<Int> { send(v); ... }: collect each sent value and build a channel
+                // pre-filled with those values and closed (eager model).
+                fn collect_sends(stmts: &[Stmt], out: &mut Vec<Expr>) -> bool {
+                    for st in stmts {
+                        match st {
+                            Stmt::ExprStmt(x) | Stmt::Return(x) => match x {
+                                Expr::Call(en, ea) if en == "send" && ea.len() == 1 => out.push(ea[0].clone()),
+                                Expr::Call(en, ea) if en == "close" && ea.is_empty() => {}
+                                _ => return false,
+                            },
+                            Stmt::Block(x) => { if !collect_sends(x, out) { return false; } }
+                            _ => return false,
+                        }
+                    }
+                    true
+                }
+                if let Some(last) = args.last_mut() {
+                    let body_opt = match last { Expr::Lambda(_, body) => Some(core::mem::take(body)), _ => None };
+                    if let Some(body) = body_opt {
+                        let mut vals = Vec::new();
+                        if collect_sends(&body, &mut vals) {
+                            *e = Expr::Call(String::from("__kt_produce"), alloc::vec![Expr::List(vals)]);
+                            return;
+                        }
+                        let lam = Expr::Lambda(Vec::new(), body);
+                        *e = Expr::Call(String::from("__kt_produce"), alloc::vec![lam]);
+                        return;
+                    }
+                }
             }
             if n == "flow" && !args.is_empty() {
                 // flow { emit(x); ... }: run the builder once with a collector that appends each
@@ -16076,6 +16154,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
         Expr::Bool(v) => b.const_bool(*v),
         Expr::Str(s) => b.const_str(s),
         Expr::Var(n) => {
+            if em.kotlin && n == "this" && b.load("this").is_err() {
+                // Inside a coroutine builder lambda, `this` is the enclosing scope.
+                return Ok(if let Ok(sc) = b.load("__scope") { sc } else { b.const_i64(0) });
+            }
             // Dart `dart:math` constants.
             if em.dart && n == "pi" && b.load("pi").is_err() { return Ok(b.const_f64(3.141592653589793)); }
             if em.dart && n == "e" && b.load("e").is_err() { return Ok(b.const_f64(2.718281828459045)); }
@@ -16149,6 +16231,9 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         // and a bare class name passed to `reflectClass(C)` is resolved there.
                         if em.dart && n == "MirrorSystem" {
                             b.const_i64(0)
+                        } else if em.kotlin && n == "this" {
+                            // Inside a coroutine builder lambda, `this` is the enclosing scope.
+                            if let Ok(sc) = b.load("__scope") { sc } else { b.const_i64(0) }
                         } else {
                             return Err(alloc::format!("demo: undefined var `{}`", n))
                         }
@@ -19092,6 +19177,77 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let subs = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
                 return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[replay, cache, extra, subs]));
             }
+            if em.kotlin && name == "__kt_produce" && args.len() == 1 {
+                if let Expr::List(vals) = &args[0] {
+                    let tag = b.const_str("channel");
+                    let items = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                    let zero = b.const_i64(0);
+                    let closed = b.coll_op(easy_lang_ir::CollOp::NewList, &[zero]);
+                    let cap = b.const_i64(2);
+                    let sw = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                    let rw = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                    let ch = b.coll_op(easy_lang_ir::CollOp::NewList, &[tag, items, closed, cap, sw, rw]);
+                    let ch_name = alloc::format!("__pr_ch_{}", b.block_count());
+                    b.define(&ch_name, ch);
+                    for v_e in vals {
+                        let v = emit_expr(em, b, v_e)?;
+                        let c = b.load(&ch_name).map_err(|e| alloc::format!("{}", e))?;
+                        let it = b.call(helper_index(em, "__kt_chan_items"), &[c], Ty::I64);
+                        b.builtin(easy_lang_ir::B::Append, &[it, v], Ty::Unit);
+                    }
+                    let c = b.load(&ch_name).map_err(|e| alloc::format!("{}", e))?;
+                    b.call(helper_index(em, "__kt_chan_close"), &[c], Ty::I64);
+                    return Ok(c);
+                }
+                // Build a channel pre-filled with each top-level `send(v)` value in the lambda.
+                let body_opt: Option<Vec<Stmt>> = match &args[0] {
+                    Expr::Lambda(_, body) => Some(body.clone()),
+                    Expr::ClosureRef(fname, _) => em.funcs.iter().find(|f| &f.name == fname).map(|f| f.body.clone()),
+                    _ => None,
+                };
+                let tag = b.const_str("channel");
+                let items = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                let zero = b.const_i64(0);
+                let closed = b.coll_op(easy_lang_ir::CollOp::NewList, &[zero]);
+                let one = b.const_i64(1);
+                let cap = b.const_i64(2);
+                let sw = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                let rw = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                let ch = b.coll_op(easy_lang_ir::CollOp::NewList, &[tag, items, closed, cap, sw, rw]);
+                let ch_name = alloc::format!("__pr_ch_{}", b.block_count());
+                b.define(&ch_name, ch);
+                if let Some(body) = body_opt {
+                    for st in &body {
+                        let mut cur = st;
+                        loop {
+                            match cur {
+                                Stmt::ExprStmt(e) | Stmt::Return(e) => {
+                                    if let Expr::Call(en, ea) = e {
+                                        if en == "send" && ea.len() == 1 {
+                                            let v = emit_expr(em, b, &ea[0])?;
+                                            let c = b.load(&ch_name).map_err(|e| alloc::format!("{}", e))?;
+                                            let it = b.call(helper_index(em, "__kt_chan_items"), &[c], Ty::I64);
+                                            b.builtin(easy_lang_ir::B::Append, &[it, v], Ty::Unit);
+                                        } else if en == "close" {
+                                            let c = b.load(&ch_name).map_err(|e| alloc::format!("{}", e))?;
+                                            b.call(helper_index(em, "__kt_chan_close"), &[c], Ty::I64);
+                                        } else {
+                                            let _ = emit_expr(em, b, e)?;
+                                        }
+                                    }
+                                    break;
+                                }
+                                Stmt::Block(x) if x.len() == 1 => { cur = &x[0]; }
+                                _ => break,
+                            }
+                        }
+                    }
+                }
+                let _ = one;
+                let c = b.load(&ch_name).map_err(|e| alloc::format!("{}", e))?;
+                b.call(helper_index(em, "__kt_chan_close"), &[c], Ty::I64);
+                return Ok(c);
+            }
             if em.kotlin && name == "__flow_build" && args.len() == 1 {
                 // The builder lambda body consists of `emit(v)` calls; collect those values.
                 let mut vals = Vec::new();
@@ -22022,6 +22178,32 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                             return Ok(b.load("__dw_out").map_err(|e| alloc::format!("{}", e))?);
                         }
                         return Ok(xs);
+                    }
+                    "launchIn" if margs.len() == 1 => {
+                        // flow.launchIn(scope): launch a child coroutine that collects the flow.
+                        let (base, layers) = flow_unwrap_layers(recv);
+                        let xs = emit_expr(em, b, &base)?;
+                        // Eager flow model: the flow already has its elements; run the
+                        // onStart/onEach/onCompletion side-effect layers now and return a
+                        // completed job box.
+                        if !layers.is_empty() {
+                            let _ = emit_flow_layered(em, b, xs, &layers, None, false);
+                        }
+                        let one = b.const_i64(1);
+                        let zero = b.const_i64(0);
+                        let rs = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[one, zero, rs]));
+                    }
+                    "consumeEach" if margs.len() == 1 => {
+                        // Channel.consumeEach { body }: iterate the channel's buffered items and
+                        // close the channel afterwards (the lambda receives each item).
+                        let rv = emit_expr(em, b, recv)?;
+                        let items = b.call(helper_index(em, "__kt_chan_items"), &[rv], Ty::I64);
+                        let f = emit_expr(em, b, &margs[0])?;
+                        let out = emit_array_method(em, b, "forEach", items, f)?;
+                        let _ = out;
+                        let _ = b.call(helper_index(em, "__kt_chan_close"), &[rv], Ty::I64);
+                        return Ok(b.const_i64(0));
                     }
                     "collect" if margs.len() == 1 => {
                         // Flow.collect { body }: apply body to each element (for-each). When the

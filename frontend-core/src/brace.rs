@@ -4891,6 +4891,14 @@ impl P {
                 let def = default.unwrap_or(Expr::Int(0));
                 e = Expr::Call(alloc::string::String::from("__switchv"), alloc::vec![Expr::List(pairs), def]);
                 continue;
+            } else if self.syn.kotlin && self.at_op("{") && matches!(&e, Expr::Var(_)) && !self.no_brace_lit && self.is_brace_lambda() {
+                // Kotlin trailing-lambda call on an arbitrary callee (`produce<Int> { ... }`,
+                // `flow { ... }`, user HOFs) after optional type arguments were skipped.
+                let name = match e { Expr::Var(n) => n, _ => String::new() };
+                let mut lam = self.primary()?;
+                Self::adjust_scope_lambda(&name, &mut lam);
+                e = Expr::Call(name, alloc::vec![lam]);
+                continue;
             } else if self.at_op("{") && !self.no_brace_lit {
                 // Go composite literal `P{3, 4}` — only when `e` is a bare type name (Var).
                 if let Expr::Var(name) = &e {
