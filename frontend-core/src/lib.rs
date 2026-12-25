@@ -11426,6 +11426,11 @@ fn emit_foreach(em: &Emitter, b: &mut FnBuilder, var: &str, coll: &Expr, body: &
         }
     }
     let mut list = emit_expr(em, b, coll)?;
+    // Kotlin `for (x in channel)`: a Channel wrapper is `["channel", items, closed, cap, ...]`;
+    // iterate its item list (the helper is the identity for plain lists).
+    if em.kotlin {
+        list = b.call(helper_index(em, "__kt_chan_items"), &[list], Ty::I64);
+    }
     // jamo: iterating a hosted JDK Set/Deque (host collection handle) marshals it into an
     // internal list first so element iteration works on both interpreter and JVM target.
     if em.host_jvm && !em.kotlin {
