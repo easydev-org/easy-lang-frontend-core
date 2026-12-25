@@ -3096,12 +3096,25 @@ impl P {
                     let mut toks: Vec<Tk> = Vec::new();
                     while !self.at_op(")") && !matches!(self.peek(), Tk::Eof) { toks.push(self.peek().clone()); self.i += 1; }
                     self.eat_op(")")?;
-                    // `T e` (Java/C#) or `e: T` (Kotlin) or `e` alone.
-                    let ids: Vec<String> = toks.iter().filter_map(|t| if let Tk::Id(n) = t { Some(n.clone()) } else { None }).collect();
+                    // `T e` / qualified `System.Exception e` (Java/C#), `e: T` (Kotlin), or `e` alone.
+                    // `toks` keeps dots, so join the type tokens before the variable name.
                     let has_colon = toks.iter().any(|t| matches!(t, Tk::Op(o) if *o == ":"));
-                    if has_colon && ids.len() >= 2 { cvar = Some(ids[0].clone()); ctype = Some(ids[1].clone()); }
-                    else if ids.len() >= 2 { ctype = Some(ids[0].clone()); cvar = Some(ids[1].clone()); }
-                    else if let Some(n) = ids.first() { cvar = Some(n.clone()); }
+                    let ids: Vec<String> = toks.iter().filter_map(|t| if let Tk::Id(n) = t { Some(n.clone()) } else { None }).collect();
+                    if has_colon && ids.len() >= 2 {
+                        cvar = Some(ids[0].clone());
+                        ctype = Some(ids[ids.len() - 1].clone());
+                    } else if ids.len() >= 2 {
+                        cvar = Some(ids[ids.len() - 1].clone());
+                        // Type = all tokens before the last identifier, joined without whitespace
+                        // (so `System.Exception` stays a single qualified name).
+                        let last_id_pos = toks.iter().rposition(|t| matches!(t, Tk::Id(_))).unwrap_or(toks.len());
+                        let tpart: String = toks[..last_id_pos].iter().map(|t| -> String { match t {
+                            Tk::Id(n) => n.clone(),
+                            Tk::Op(o) => o.to_string(),
+                            _ => String::new(),
+                        } }).collect();
+                        ctype = Some(tpart.split('.').next_back().unwrap_or("Exception").to_string());
+                    } else if let Some(n) = ids.first() { cvar = Some(n.clone()); }
                 }
                 handler = self.parse_block_as_stmts()?;
             }

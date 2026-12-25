@@ -10609,8 +10609,13 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
                 |bb, exc| {
                     if let Some(n) = &cvar {
                         bb.define(n, exc);
+                        // The thrown payload/message (a string for `new Exception("msg")`) is
+                        // exposed as `e.Message` (C#), `e.message` (JS) or `e.getMessage()`
+                        // (Java). The payload itself is the exception value for message-only
+                        // throws; `__msg` is set when an exception object carries one.
+                        bb.define(&alloc::format!("{}__msg", n), exc);
                         let msg = bb.obj_get(exc, "__msg");
-                        bb.define(&alloc::format!("{}__msg", n), msg);
+                        bb.define(&alloc::format!("{}__msg_field", n), msg);
                     }
                     emit_block(em, bb, &hb).map_err(SsaError::Msg)
                 },
@@ -15543,13 +15548,20 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if em.host_jvm {
                 if let Some(v) = emit_host_jvm_static(em, b, name, args)? { return Ok((v)); }
             }
-            if (name == "Math.max" || name == "Math.Max" || name == "math.max") && args.len() == 2 {
-                let a = emit_expr(em, b, &args[0])?; let bb = emit_expr(em, b, &args[1])?;
-                return Ok(b.builtin(easy_lang_ir::B::Max, &[a, bb], Ty::I64));
+            if (name == "Math.max" || name == "Math.Max" || name == "math.max") && args.len() >= 2 {
+                // Variadic (JS `Math.max(a, b, c)`): fold pairwise Max.
+                let mut acc = emit_expr(em, b, &args[0])?;
+                for a in &args[1..] { let v = emit_expr(em, b, a)?; acc = b.builtin(easy_lang_ir::B::Max, &[acc, v], Ty::I64); }
+                return Ok(acc);
             }
-            if (name == "Math.min" || name == "Math.Min" || name == "math.min") && args.len() == 2 {
-                let a = emit_expr(em, b, &args[0])?; let bb = emit_expr(em, b, &args[1])?;
-                return Ok(b.builtin(easy_lang_ir::B::Min, &[a, bb], Ty::I64));
+            if (name == "Math.min" || name == "Math.Min" || name == "math.min") && args.len() >= 2 {
+                let mut acc = emit_expr(em, b, &args[0])?;
+                for a in &args[1..] { let v = emit_expr(em, b, a)?; acc = b.builtin(easy_lang_ir::B::Min, &[acc, v], Ty::I64); }
+                return Ok(acc);
+            }
+            if (name == "Math.sqrt" || name == "Math.Sqrt" || name == "math.sqrt") && args.len() == 1 {
+                let a = emit_expr(em, b, &args[0])?;
+                return Ok(b.builtin(easy_lang_ir::B::NumSqrt, &[a], Ty::F64));
             }
             if (name == "Math.pow" || name == "Math.Pow" || name == "math.pow") && args.len() == 2 {
                 let a = emit_expr(em, b, &args[0])?; let bb = emit_expr(em, b, &args[1])?;
@@ -15589,7 +15601,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let a = emit_expr(em, b, &args[0])?;
                 // JS Math.floor/ceil on ints is identity; use runtime NumFloor/NumCeil/NumRound
                 // which round numeric values and return ints.
-                let bop = match name { "Math.floor" => easy_lang_ir::B::NumFloor, "Math.ceil" => easy_lang_ir::B::NumCeil, "Math.round" | "Math.trunc" => easy_lang_ir::B::NumRound, _ => unreachable!() };
+                let bop = match name { "Math.floor" => easy_lang_ir::B::NumFloor, "Math.ceil" => easy_lang_ir::B::NumCeil, "Math.trunc" => easy_lang_ir::B::NumTrunc, _ => easy_lang_ir::B::NumRound };
                 return Ok(b.builtin(bop, &[a], Ty::I64));
             }
             if (name == "Object.keys" || name == "Object.values" || name == "Object.entries") && args.len() == 1 {
@@ -15682,7 +15694,18 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 return emit_expr(em, b, &args[0]);
             }
             if (name == "Array.isArray" || name == "Array.of") && !args.is_empty() {
-                if name == "Array.isArray" { return Ok(b.const_bool(true)); }
+                if name == "Array.isArray" {
+                    // True only for list/array values (`[...]`, `Array.of`, `Array.from`, a list
+                    // variable); strings/numbers/objects are not arrays in JS.
+                    let a = &args[0];
+                    let is_arr = match a {
+                        Expr::List(_) => true,
+                        Expr::Call(n, _) if matches!(n.as_str(), "Array.of" | "Array.from") => true,
+                        Expr::Var(v) => matches!(recv_kind_of(em, a), RecvKind::List) || em.var_types.borrow().get(v).map(|t| t.contains("Array") || t == "List").unwrap_or(false),
+                        _ => false,
+                    };
+                    return Ok(b.const_bool(is_arr));
+                }
                 let mut vs = Vec::new();
                 for a in args { vs.push(emit_expr(em, b, a)?); }
                 return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &vs));
@@ -17494,7 +17517,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     }
                     return b.load("__set_out").map_err(|e| alloc::format!("{}", e));
                 }
-                if em.host_js && matches!(tyname, "Map" | "WeakMap" | "WeakSet" | "Error" | "RegExp" | "Date") {
+                if em.host_js && tyname == "Error" {
+                    // JS `new Error("msg")`: an error object whose `.message` is the message text.
+                    let msg = args.first().map(|a| emit_expr(em, b, a)).transpose()?.unwrap_or_else(|| b.const_str(""));
+                    let obj = b.new_obj(&["__msg"]);
+                    b.obj_set(obj, "__msg", msg);
+                    return Ok(obj);
+                }
+                if em.host_js && matches!(tyname, "Map" | "WeakMap" | "WeakSet" | "RegExp" | "Date") {
                     let sym = js_sym_new(tyname);
                     return Ok(b.call_extern(&sym, &[], Ty::Unit));
                 }
@@ -19088,9 +19118,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     }
                 }
             }
-            // Java exception `e.getMessage()` on a caught standard exception: payload message.
-            if em.host_jvm && mname == "getMessage" && margs.is_empty() {
+            // Java exception `e.getMessage()` / C# `e.Message` / JS `e.message` on a caught
+            // exception: the payload message (a string) or the exception's `__msg` field.
+            if (mname == "getMessage" || mname == "Message" || mname == "message") && margs.is_empty() {
                 if let Expr::Var(v) = &**recv {
+                    // `new Exception("boom")` stores its message object; when the thrown value is
+                    // the message string itself, `__msg` already holds it.
+                    if let Ok(m) = b.load(&alloc::format!("{}__msg_field", v)) {
+                        return Ok(m);
+                    }
                     if let Ok(m) = b.load(&alloc::format!("{}__msg", v)) {
                         return Ok(if matches!(b.ty_of(m), Ty::Str) { m } else { b.as_str(m) });
                     }
@@ -20426,6 +20462,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
         Expr::Field(a, fname) => {
+            // C# `e.Message` / JS `e.message` (and Java `e.getMessage` property style) on a
+            // caught exception variable: the message payload.
+            if matches!(fname.as_str(), "Message" | "message") {
+                if let Expr::Var(v) = &**a {
+                    if let Ok(m) = b.load(&alloc::format!("{}__msg_field", v)) {
+                        return Ok(m);
+                    }
+                }
+            }
             // Java NIO `FileChannel.MapMode` constants (READ_ONLY/READ_WRITE/PRIVATE) used as
             // map-mode markers (encoded as 0/1/2).
             if em.host_jvm {
