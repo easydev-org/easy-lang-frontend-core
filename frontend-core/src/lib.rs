@@ -17037,6 +17037,83 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let sep = emit_expr(em, b, &args[1])?;
                 return Ok(b.builtin(easy_lang_ir::B::Join, &[sep, xs], Ty::Str));
             }
+            // ---- Erlang STDLIB BIFs ----
+            if (name == "lists:member" || name == "member") && args.len() == 2 {
+                let x = emit_expr(em, b, &args[0])?;
+                let l = emit_expr(em, b, &args[1])?;
+                return Ok(b.builtin(easy_lang_ir::B::Contains, &[l, x], Ty::Bool));
+            }
+            if (name == "lists:all" || name == "lists:any") && args.len() == 2 {
+                // `lists:all(Pred, List)` / `lists:any(Pred, List)`.
+                let f = emit_expr(em, b, &args[0])?;
+                let l = emit_expr(em, b, &args[1])?;
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[l]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let mut_all = name.ends_with("all");
+                let res_name = alloc::format!("__la_res_{}", b.block_count());
+                let l_name = alloc::format!("__la_l_{}", b.block_count());
+                let init_v = b.const_bool(mut_all);
+                b.define(&res_name, init_v);
+                b.define(&l_name, l);
+                b.define("__la_i", zero);
+                b.while_loop(
+                    |bb| { let i = bb.load("__la_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(easy_lang_ir::BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__la_i").map_err(|e| alloc::format!("{}", e))?;
+                        let lv = bb.load(&l_name).map_err(|e| alloc::format!("{}", e))?;
+                        let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[lv, i]);
+                        let r = bb.call_ind(f, x);
+                        let ok = bb.bin(easy_lang_ir::BinOp::Ne, r, zero);
+                        let cur = bb.load(&res_name).map_err(|e| alloc::format!("{}", e))?;
+                        let nv = if mut_all {
+                            bb.bin(easy_lang_ir::BinOp::And, cur, ok)
+                        } else {
+                            bb.bin(easy_lang_ir::BinOp::Or, cur, ok)
+                        };
+                        bb.define(&res_name, nv);
+                        let i2 = bb.bin(easy_lang_ir::BinOp::Add, i, one);
+                        bb.define("__la_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(b.load(&res_name).map_err(|e| alloc::format!("{}", e))?);
+            }
+            if (name == "maps:size" || name == "erlang:map_size" || name == "map_size") && args.len() == 1 {
+                let m = emit_expr(em, b, &args[0])?;
+                return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[m]));
+            }
+            if (name == "integer_to_list" || name == "erlang:integer_to_list") && args.len() == 1 {
+                let v = emit_expr(em, b, &args[0])?;
+                return Ok(b.builtin(easy_lang_ir::B::Str, &[v], Ty::Str));
+            }
+            if (name == "list_to_integer" || name == "erlang:list_to_integer") && args.len() == 1 {
+                let v = emit_expr(em, b, &args[0])?;
+                return Ok(b.builtin(easy_lang_ir::B::StrToInt, &[v], Ty::I64));
+            }
+            if (name == "atom_to_list" || name == "erlang:atom_to_list") && args.len() == 1 {
+                let v = emit_expr(em, b, &args[0])?;
+                return Ok(b.builtin(easy_lang_ir::B::Str, &[v], Ty::Str));
+            }
+            if (name == "list_to_atom" || name == "erlang:list_to_atom") && args.len() == 1 {
+                return emit_expr(em, b, &args[0]);
+            }
+            if (name == "trunc" || name == "erlang:trunc") && args.len() == 1 {
+                let v = emit_expr(em, b, &args[0])?;
+                return Ok(b.builtin(easy_lang_ir::B::NumTrunc, &[v], Ty::I64));
+            }
+            if (name == "round" || name == "erlang:round") && args.len() == 1 {
+                let v = emit_expr(em, b, &args[0])?;
+                return Ok(b.builtin(easy_lang_ir::B::NumRound, &[v], Ty::I64));
+            }
+            if (name == "is_atom" || name == "erlang:is_atom") && args.len() == 1 {
+                // Atoms are represented as strings in this model (so a literal string is also
+                // reported as str); numbers/bools are ints and report false.
+                let v = emit_expr(em, b, &args[0])?;
+                let kind = b.builtin(easy_lang_ir::B::TypeOf, &[v], Ty::Str);
+                let sk = b.const_str("str");
+                return Ok(b.bin(easy_lang_ir::BinOp::Eq, kind, sk));
+            }
             // `is_process_alive(Pid)` — real liveness query on the cooperative process scheduler.
             if (name == "is_process_alive" || name == "erlang:is_process_alive") && args.len() == 1 {
                 let p = emit_expr(em, b, &args[0])?;
