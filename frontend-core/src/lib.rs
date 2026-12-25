@@ -1055,7 +1055,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     // Note: the coroutine helpers block below also emits `__cur_thread`/`__cur_ctx_name`/
     // `__kt_lazy_get`/`__kt_sched`; any reference to them (even outside a coroutine builder, e.g.
     // `Thread.currentThread().name` or `lazy { }.value`) must pull in the helper block.
-    if ast.kotlin && ordered.iter().any(|f| ["__coro_driver", "__coro_launch", "__coro_launch_opt", "__coro_start_box", "__coro_with_context", "__coro_scope", "__coro_timeout", "__coro_suspend", "__coro_settle", "__delay", "__await", "__promise_make", "__promise_settle", "__promise_coerce", "__kt_ctx_plus", "__kt_ctx_get", "__kt_ctx_apply", "__kt_ctx_restore", "__kt_lazy_get", "__cur_thread", "__cur_ctx_name", "__kt_sched", "__kt_await_all_box", "__kt_stateflow_emit", "__kt_sharedflow_emit", "__kt_select", "__kt_chan_take", "__kt_chan_items", "__kt_chan_take", "__kt_stateflow_collect", "__kt_sharedflow_collect", "__new_Channel"]
+    if ast.kotlin && ordered.iter().any(|f| ["__coro_driver", "__coro_launch", "__coro_launch_opt", "__coro_start_box", "__coro_with_context", "__coro_scope", "__coro_timeout", "__coro_suspend", "__coro_settle", "__delay", "__await", "__promise_make", "__promise_settle", "__promise_coerce", "__kt_ctx_plus", "__kt_ctx_get", "__kt_ctx_apply", "__kt_ctx_restore", "__kt_lazy_get", "__cur_thread", "__cur_ctx_name", "__kt_sched", "__kt_await_all_box", "__kt_stateflow_emit", "__kt_sharedflow_emit", "__kt_select", "__kt_chan_take", "__kt_chan_items", "__kt_chan_take", "__kt_chan_send", "__kt_chan_receive", "__kt_stateflow_collect", "__kt_sharedflow_collect", "__new_Channel"]
         .iter().any(|n| body_has_call(&f.body, n))) { has_promise_cb = true; }
     // Kotlin helpers also back `lazy { }.value`, `Thread.currentThread().name` and the
     // coroutine-context accessors, which appear in the AST as stdlib calls/fields rather than
@@ -1202,8 +1202,9 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                         assign("__q", call("__list_push", alloc::vec![idx(v("box"), 2), v("__react")])),
                         set(v("box"), 2, v("__q")),
                     ], alloc::vec![
-                        // already settled: schedule now with the settled value
-                        Stmt::ExprStmt(call("__sched_push", alloc::vec![v("sched"), idx(v("sched"), 0), v("cbox"), v("cont"), v("scope"), E::Call(String::from("__box_value"), alloc::vec![v("box")])])),
+                        // already settled: continue inline with the settled value (a fast-path
+                        // await on a completed result does not suspend or yield to the scheduler)
+                        Stmt::ExprStmt(call("__apply", alloc::vec![v("cont"), E::Call(String::from("__box_value"), alloc::vec![v("box")])])),
                     ]),
                 ]),
                 ], alloc::vec![]),
@@ -2081,6 +2082,125 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 Stmt::ExprStmt(E::Call(String::from("__list_pop"), alloc::vec![v("__ch")])),
                 Stmt::Return(v("__v")),
             ]));
+            // __kt_chan_can_send(ch) -> 1 if a value can be handed off without blocking.
+            ordered.push(mkfn("__kt_chan_can_send", alloc::vec![("ch", Ty::I64)], alloc::vec![
+                Stmt::If(eq(call("__kt_chan_closed", alloc::vec![v("ch")]), iv(1)), alloc::vec![Stmt::Return(iv(1))], alloc::vec![]),
+                Stmt::If(E::Bin(BinOp::And, Box::new(E::Bin(BinOp::Ge, Box::new(len(v("ch"))), Box::new(iv(6)))), Box::new(E::Bin(BinOp::Gt, Box::new(len(idx(v("ch"), 5))), Box::new(iv(0))))), alloc::vec![Stmt::Return(iv(1))], alloc::vec![]),
+                letset("__cap", call("__kt_chan_cap", alloc::vec![v("ch")])),
+                Stmt::If(lt(v("__cap"), iv(0)), alloc::vec![Stmt::Return(iv(1))], alloc::vec![]),
+                letset("__n", len(call("__kt_chan_items", alloc::vec![v("ch")]))),
+                Stmt::If(lt(v("__n"), v("__cap")), alloc::vec![Stmt::Return(iv(1))], alloc::vec![]),
+                Stmt::Return(iv(0)),
+            ]));
+            // __kt_chan_send(sched, ch, v) -> promise box: delivers immediately when there is a
+            // waiting receiver or buffer room, else queues a pending sender box on ch[4].
+            ordered.push(mkfn("__kt_chan_send", alloc::vec![("sched", Ty::I64), ("ch", Ty::I64), ("v", Ty::I64)], alloc::vec![
+                // closed: complete quietly (subset)
+                Stmt::If(eq(call("__kt_chan_closed", alloc::vec![v("ch")]), iv(1)), alloc::vec![
+                    Stmt::Return(call("__promise_make", alloc::vec![iv(1), iv(0)])),
+                ], alloc::vec![]),
+                // waiting receiver: hand off directly
+                Stmt::If(E::Bin(BinOp::And, Box::new(E::Bin(BinOp::Ge, Box::new(len(v("ch"))), Box::new(iv(6)))), Box::new(E::Bin(BinOp::Gt, Box::new(len(idx(v("ch"), 5))), Box::new(iv(0))))), alloc::vec![
+                    letset("__rw", idx(v("ch"), 5)),
+                    letset("__rb", idx(v("__rw"), 0)),
+                    // drop the first receiver
+                    letset("__nrw", len(v("__rw"))),
+                    letset("__i", iv(0)),
+                    Stmt::While(lt(v("__i"), sub(v("__nrw"), iv(1))), alloc::vec![
+                        Stmt::IndexAssign(v("__rw"), v("__i"), E::Index(Box::new(v("__rw")), Box::new(add(v("__i"), iv(1))))),
+                        assign("__i", add(v("__i"), iv(1))),
+                    ]),
+                    Stmt::ExprStmt(E::Call(String::from("__list_pop"), alloc::vec![v("__rw")])),
+                    Stmt::ExprStmt(call("__coro_settle", alloc::vec![v("sched"), v("__rb"), v("v")])),
+                    Stmt::Return(call("__promise_make", alloc::vec![iv(1), iv(0)])),
+                ], alloc::vec![]),
+                letset("__cap", call("__kt_chan_cap", alloc::vec![v("ch")])),
+                letset("__it", call("__kt_chan_items", alloc::vec![v("ch")])),
+                letset("__n", len(v("__it"))),
+                Stmt::If(lor(lt(v("__cap"), iv(0)), lt(v("__n"), v("__cap"))), alloc::vec![
+                    Stmt::ExprStmt(call("__list_push", alloc::vec![v("__it"), v("v")])),
+                    Stmt::Return(call("__promise_make", alloc::vec![iv(1), iv(0)])),
+                ], alloc::vec![]),
+                // blocked: create a pending sender box carrying v and queue it
+                letset("__sb", call("__promise_make", alloc::vec![iv(2), v("v")])),
+                set(v("__sb"), 1, v("v")),
+                Stmt::ExprStmt(call("__list_push", alloc::vec![idx(v("ch"), 4), v("__sb")])),
+                Stmt::If(E::Bin(BinOp::Lt, Box::new(len(v("ch"))), Box::new(iv(6))), alloc::vec![
+                    // non-wrapper plain list has only 4 slots: attach waiters lazily
+                    set(v("ch"), 4, E::List(alloc::vec![v("__sb")])),
+                ], alloc::vec![]),
+                Stmt::Return(v("__sb")),
+            ]));
+            // __kt_chan_receive(sched, ch) -> promise box: takes a buffered item (FIFO, waking a
+            // waiting sender into the freed slot), else a waiting sender's value directly, else
+            // queues a pending receiver box on ch[5].
+            ordered.push(mkfn("__kt_chan_receive", alloc::vec![("sched", Ty::I64), ("ch", Ty::I64)], alloc::vec![
+                letset("__it", call("__kt_chan_items", alloc::vec![v("ch")])),
+                letset("__n", len(v("__it"))),
+                Stmt::If(E::Bin(BinOp::Gt, Box::new(v("__n")), Box::new(iv(0))), alloc::vec![
+                    letset("__v", idx(v("__it"), 0)),
+                    letset("__i", iv(0)),
+                    Stmt::While(lt(v("__i"), sub(v("__n"), iv(1))), alloc::vec![
+                        Stmt::IndexAssign(v("__it"), v("__i"), E::Index(Box::new(v("__it")), Box::new(add(v("__i"), iv(1))))),
+                        assign("__i", add(v("__i"), iv(1))),
+                    ]),
+                    Stmt::ExprStmt(E::Call(String::from("__list_pop"), alloc::vec![v("__it")])),
+                    // Wake one waiting sender into the freed buffer slot (if any): the value
+                    // moves into the buffer and the sender's continuation is queued, while the
+                    // receiver returns inline with the already-taken item.
+                    Stmt::If(E::Bin(BinOp::And, Box::new(E::Bin(BinOp::Ge, Box::new(len(v("ch"))), Box::new(iv(6)))), Box::new(E::Bin(BinOp::Gt, Box::new(len(idx(v("ch"), 4))), Box::new(iv(0))))), alloc::vec![
+                        letset("__cap", call("__kt_chan_cap", alloc::vec![v("ch")])),
+                        Stmt::If(lor(lt(v("__cap"), iv(0)), lt(len(v("__it")), v("__cap"))), alloc::vec![
+                            letset("__sw", idx(v("ch"), 4)),
+                            letset("__sb", idx(v("__sw"), 0)),
+                            letset("__nsw", len(v("__sw"))),
+                            letset("__i", iv(0)),
+                            Stmt::While(lt(v("__i"), sub(v("__nsw"), iv(1))), alloc::vec![
+                                Stmt::IndexAssign(v("__sw"), v("__i"), E::Index(Box::new(v("__sw")), Box::new(add(v("__i"), iv(1))))),
+                                assign("__i", add(v("__i"), iv(1))),
+                            ]),
+                            Stmt::ExprStmt(E::Call(String::from("__list_pop"), alloc::vec![v("__sw")])),
+                            Stmt::ExprStmt(call("__list_push", alloc::vec![v("__it"), idx(v("__sb"), 1)])),
+                            Stmt::ExprStmt(call("__coro_settle", alloc::vec![v("sched"), v("__sb"), iv(0)])),
+                        ], alloc::vec![]),
+                    ], alloc::vec![]),
+                    Stmt::Return(call("__promise_make", alloc::vec![iv(1), v("__v")])),
+                ], alloc::vec![]),
+                // waiting sender (buffer empty, e.g. rendezvous): take directly and wake the sender
+                Stmt::If(E::Bin(BinOp::And, Box::new(E::Bin(BinOp::Ge, Box::new(len(v("ch"))), Box::new(iv(6)))), Box::new(E::Bin(BinOp::Gt, Box::new(len(idx(v("ch"), 4))), Box::new(iv(0))))), alloc::vec![
+                    letset("__sw", idx(v("ch"), 4)),
+                    letset("__sb", idx(v("__sw"), 0)),
+                    letset("__nsw", len(v("__sw"))),
+                    letset("__i", iv(0)),
+                    Stmt::While(lt(v("__i"), sub(v("__nsw"), iv(1))), alloc::vec![
+                        Stmt::IndexAssign(v("__sw"), v("__i"), E::Index(Box::new(v("__sw")), Box::new(add(v("__i"), iv(1))))),
+                        assign("__i", add(v("__i"), iv(1))),
+                    ]),
+                    Stmt::ExprStmt(E::Call(String::from("__list_pop"), alloc::vec![v("__sw")])),
+                    letset("__sv", idx(v("__sb"), 1)),
+                    // Rendezvous handoff: return the receiver's result already settled (the
+                    // receiver continues inline) and wake the sender through a following
+                    // scheduler step, matching kotlinx's rendezvous ordering.
+                    letset("__res", call("__promise_make", alloc::vec![iv(1), v("__sv")])),
+                    letset("__wake", E::Lambda(Vec::new(), alloc::vec![
+                        Stmt::ExprStmt(call("__coro_settle", alloc::vec![v("sched"), v("__sb"), iv(0)])),
+                    ])),
+                    letset("__wb", call("__promise_make", alloc::vec![iv(2), iv(0)])),
+                    Stmt::ExprStmt(call("__sched_push", alloc::vec![v("sched"), idx(v("sched"), 0), v("__wb"), v("__wake"), iv(0), iv(0)])),
+                    Stmt::Return(v("__res")),
+                ], alloc::vec![]),
+                Stmt::If(eq(call("__kt_chan_closed", alloc::vec![v("ch")]), iv(1)), alloc::vec![
+                    Stmt::Return(call("__promise_make", alloc::vec![iv(1), iv(0)])),
+                ], alloc::vec![]),
+                letset("__rb", call("__promise_make", alloc::vec![iv(2), iv(0)])),
+                Stmt::If(E::Bin(BinOp::Ge, Box::new(len(v("ch"))), Box::new(iv(6))), alloc::vec![
+                    Stmt::ExprStmt(call("__list_push", alloc::vec![idx(v("ch"), 5), v("__rb")])),
+                ], alloc::vec![]),
+                Stmt::Return(v("__rb")),
+            ]));
+            // __kt_chan_await_send(sched, ch, v) -> promise box: wait for room (polling the
+            // virtual clock) then send. __kt_chan_await_receive(sched, ch) -> promise box: wait
+            // for an item (or a waiting sender) then receive.
             // __kt_select(sched, branches) -> promise box: first branch whose awaitable is ready
             // (or timeout reached) wins; branch descriptor = [kind, target, transform].
             //   kind 0: Deferred box (ready when box[0] == 1)
@@ -13123,6 +13243,24 @@ fn kotlin_rewrite_coro_expr(e: &mut Expr, suspend_names: &[String], ctr: &mut us
                 }
             }
         }
+        Expr::Method(recv, mname, margs) if mname == "send" && margs.len() == 1 => {
+            // Channel.send(v): suspend only when the buffer is full (or rendezvous with no
+            // waiting receiver).
+            let r = (**recv).clone();
+            let val = margs[0].clone();
+            *e = Expr::Call(String::from("__await"), alloc::vec![Expr::Call(String::from("__kt_chan_send"), alloc::vec![
+                Expr::Var(String::from("__sched")), r, val,
+            ])]);
+            return;
+        }
+        Expr::Method(recv, mname, margs) if mname == "receive" && margs.is_empty() => {
+            // Channel.receive(): suspend while the channel is empty and no sender is waiting.
+            let r = (**recv).clone();
+            *e = Expr::Call(String::from("__await"), alloc::vec![Expr::Call(String::from("__kt_chan_receive"), alloc::vec![
+                Expr::Var(String::from("__sched")), r,
+            ])]);
+            return;
+        }
         Expr::Method(recv, mname, margs) if margs.is_empty() => {
             let m = mname.clone();
             // `.join()` / `.start()` on a real OS thread handle (`[handle, alive]`) vs a
@@ -18536,7 +18674,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     Some(a) => emit_expr(em, b, a)?,
                     None => zero,
                 };
-                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[tag, items, closed, cap]));
+                // slots: 0 tag, 1 items, 2 closed_cell, 3 capacity, 4 send_waiters, 5 recv_waiters
+                let sw = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                let rw = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[tag, items, closed, cap, sw, rw]));
             }
             if let Some(tyname_full) = name.strip_prefix("__new_") {
                 // Qualified type names (`java.util.ArrayList`, `java.util.ArrayList<>`) use their last
@@ -22092,7 +22233,9 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 // without static type info so captured variables inside lifted lambdas work too.
                 if fname == "isEmpty" {
                     let rv = emit_expr(em, b, a)?;
-                    let n = b.coll_op(easy_lang_ir::CollOp::Len, &[rv]);
+                    // Channel wrapper: empty when its item list is empty.
+                    let it = b.call(helper_index(em, "__kt_chan_items"), &[rv], Ty::I64);
+                    let n = b.coll_op(easy_lang_ir::CollOp::Len, &[it]);
                     let z = b.const_i64(0);
                     return Ok(b.bin(BinOp::Eq, n, z));
                 }
