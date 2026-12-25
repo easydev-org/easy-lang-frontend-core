@@ -5019,6 +5019,8 @@ fn record_dart_type(em: &Emitter, var: &str, rhs: &Expr) {
             "Finalizer" | "__new_Finalizer" => Some("Finalizer"),
             "NativeFinalizer" | "__new_NativeFinalizer" => Some("NativeFinalizer"),
             "ReceivePort" | "__new_ReceivePort" => Some("ReceivePort"),
+            _ if n.starts_with("Stream.") => Some("Stream"),
+            _ if n.starts_with("__new_Stream") => Some("Stream"),
             "InternetAddress.loopbackIPv4" => Some("InternetAddress"),
             _ => None,
             }
@@ -11939,6 +11941,15 @@ fn emit_foreach(em: &Emitter, b: &mut FnBuilder, var: &str, coll: &Expr, body: &
     if em.kotlin && em.fns.contains_key("__kt_chan_items") {
         list = b.call(helper_index(em, "__kt_chan_items"), &[list], Ty::I64);
     }
+    // Dart `await for (x in stream)` / `for (x in stream)`: a Stream object carries its
+    // elements in `__elems` (plain lists already are element lists).
+    if em.dart {
+        let kind = b.builtin(easy_lang_ir::B::TypeOf, &[list], Ty::Str);
+        let list_k = b.const_str("list");
+        let is_list = b.bin(BinOp::Eq, kind, list_k);
+        let e = b.obj_get(list, "__elems");
+        list = b.if_else_value(is_list, |_| Ok(list), |_| Ok(e)).map_err(|er| alloc::format!("{}", er))?;
+    }
     // jamo: iterating a hosted JDK Set/Deque (host collection handle) marshals it into an
     // internal list first so element iteration works on both interpreter and JVM target.
     if em.host_jvm && !em.kotlin {
@@ -16538,6 +16549,50 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
                 let rv = emit_expr(em, b, recv)?;
                 let elems = elems_of(b, rv)?;
                 return Ok(Some(b.coll_op(CollOp::Len, &[elems])));
+            }
+            if mname == "last" && margs.is_empty() {
+                let rv = emit_expr(em, b, recv)?;
+                let elems = elems_of(b, rv)?;
+                let n = b.coll_op(CollOp::Len, &[elems]);
+                let one = b.const_i64(1);
+                let i = b.bin(BO::Sub, n, one);
+                return Ok(Some(b.coll_op(CollOp::ListGet, &[elems, i])));
+            }
+            if mname == "isEmpty" && margs.is_empty() {
+                let rv = emit_expr(em, b, recv)?;
+                let elems = elems_of(b, rv)?;
+                let n = b.coll_op(CollOp::Len, &[elems]);
+                let z = b.const_i64(0);
+                return Ok(Some(b.bin(BO::Eq, n, z)));
+            }
+            if mname == "toSet" && margs.is_empty() {
+                let rv = emit_expr(em, b, recv)?;
+                let elems = elems_of(b, rv)?;
+                let n = b.coll_op(CollOp::Len, &[elems]);
+                let out = b.coll_op(CollOp::NewList, &[]);
+                let z = b.const_i64(0);
+                let one = b.const_i64(1);
+                b.define("__sts_i", z);
+                b.define("__sts_out", out);
+                let ne = alloc::format!("__sts_e_{}", b.block_count());
+                b.define(&ne, elems);
+                let nec = ne.clone();
+                b.while_loop(
+                    |bb| { let i = bb.load("__sts_i")?; Ok(bb.bin(BO::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__sts_i")?;
+                        let src = bb.load(&nec)?;
+                        let x = bb.coll_op(CollOp::ListGet, &[src, i]);
+                        let cur = bb.load("__sts_out")?;
+                        let has = bb.builtin(B::Contains, &[cur, x], Ty::Bool);
+                        let nx = bb.if_else_value(has, |_| Ok(cur), |b2| Ok(b2.builtin(B::Append, &[cur, x], Ty::Unit))).map_err(|e| alloc::format!("{}", e))?;
+                        bb.define("__sts_out", nx);
+                        let i2 = bb.bin(BO::Add, i, one);
+                        bb.define("__sts_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(Some(b.load("__sts_out").map_err(|e| alloc::format!("{}", e))?));
             }
             if (mname == "map" || mname == "where") && margs.len() == 1 {
                 let rv = emit_expr(em, b, recv)?;
@@ -24837,11 +24892,11 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         }
                     }
                 }
-                if fname == "first" {
-                    // Stream.value(5).first / stream.first — the first stream element (property
-                    // access form of `first`), be it a stream literal or a stream-typed variable.
+                if matches!(fname.as_str(), "first" | "last" | "length" | "isEmpty") {
+                    // Stream.value(5).first / stream.first — stream property accessors, be it a
+                    // stream literal or a stream-typed variable.
                     let is_stream = match &**a {
-                        Expr::Call(n, _) => n.starts_with("Stream."),
+                        Expr::Call(n, _) => n.starts_with("Stream.") || n.starts_with("__new_Stream"),
                         _ => recv_cls_of(em, a).as_deref() == Some("Stream"),
                     };
                     if is_stream {
@@ -24851,8 +24906,24 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         let is_list = b.bin(BinOp::Eq, kind, list_k);
                         let e = b.obj_get(rv, "__elems");
                         let elems = b.if_else_value(is_list, |bb| Ok(rv), |bb| Ok(e)).map_err(|er| alloc::format!("{}", er))?;
-                        let z = b.const_i64(0);
-                        return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[elems, z]));
+                        match fname.as_str() {
+                            "first" => {
+                                let z = b.const_i64(0);
+                                return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[elems, z]));
+                            }
+                            "last" => {
+                                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[elems]);
+                                let one = b.const_i64(1);
+                                let idx = b.bin(BinOp::Sub, n, one);
+                                return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[elems, idx]));
+                            }
+                            "length" => return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[elems])),
+                            _ => {
+                                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[elems]);
+                                let z = b.const_i64(0);
+                                return Ok(b.bin(BinOp::Eq, n, z));
+                            }
+                        }
                     }
                     if let Expr::Var(v) = &**a {
                         if em.dart_obj_vars.borrow().get(v).map(|c| c == "ReceivePort").unwrap_or(false) {
