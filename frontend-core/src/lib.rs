@@ -13889,6 +13889,12 @@ fn kotlin_rewrite_coro_expr(e: &mut Expr, suspend_names: &[String], ctr: &mut us
             *e = Expr::Call(String::from("__kt_mutex_is_locked"), alloc::vec![r]);
             return;
         }
+        Expr::Field(recv, fname) if fname == "availablePermits" => {
+            // Kotlin coroutines `Semaphore.availablePermits` property.
+            let r = (**recv).clone();
+            *e = Expr::Call(String::from("__obj_get"), alloc::vec![r, Expr::Str(String::from("permits"))]);
+            return;
+        }
         _ => {}
     }
 }
@@ -19624,6 +19630,16 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 b.obj_set(mtx, "locked", zero);
                 return Ok(mtx);
             }
+            if em.kotlin && name == "Semaphore" && args.len() <= 1 {
+                // kotlinx.coroutines.sync.Semaphore: identity object `{permits}`.
+                let sem = b.new_obj(&["permits"]);
+                let n = match args.first() {
+                    Some(a) => emit_expr(em, b, a)?,
+                    None => b.const_i64(0),
+                };
+                b.obj_set(sem, "permits", n);
+                return Ok(sem);
+            }
             // Kotlin `CompletableDeferred<T>()` (pending) / `CompletableDeferred(v)` (completed).
             if em.kotlin && (name == "CompletableDeferred" || name == "__new_CompletableDeferred") {
                 let h = helper_index(em, "__promise_make");
@@ -22147,6 +22163,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         b.obj_set(rv, "locked", one);
                         return Ok(b.const_i64(0));
                     }
+                    "tryLock" if margs.is_empty() => {
+                        let rv = emit_expr(em, b, recv)?;
+                        let z = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        let cur = b.obj_get(rv, "locked");
+                        let free = b.bin(BinOp::Eq, cur, z);
+                        let _ = b.if_else(free, |bb| { bb.obj_set(rv, "locked", one); Ok(()) }, |_| Ok(()));
+                        return Ok(free);
+                    }
                     "unlock" if margs.is_empty() => {
                         let rv = emit_expr(em, b, recv)?;
                         let zero = b.const_i64(0);
@@ -22158,6 +22183,52 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         let z = b.const_i64(0);
                         let v = b.obj_get(rv, "locked");
                         return Ok(b.bin(BinOp::Ne, v, z));
+                    }
+                    "availablePermits" if margs.is_empty() => {
+                        let rv = emit_expr(em, b, recv)?;
+                        return Ok(b.obj_get(rv, "permits"));
+                    }
+                    "acquire" if margs.len() <= 1 => {
+                        let rv = emit_expr(em, b, recv)?;
+                        let one = b.const_i64(1);
+                        let dec = if margs.len() == 1 { emit_expr(em, b, &margs[0])? } else { one };
+                        let cur = b.obj_get(rv, "permits");
+                        let nx = b.bin(BinOp::Sub, cur, dec);
+                        b.obj_set(rv, "permits", nx);
+                        return Ok(b.const_i64(0));
+                    }
+                    "release" if margs.len() <= 1 => {
+                        let rv = emit_expr(em, b, recv)?;
+                        let one = b.const_i64(1);
+                        let inc = if margs.len() == 1 { emit_expr(em, b, &margs[0])? } else { one };
+                        let cur = b.obj_get(rv, "permits");
+                        let nx = b.bin(BinOp::Add, cur, inc);
+                        b.obj_set(rv, "permits", nx);
+                        return Ok(b.const_i64(0));
+                    }
+                    "tryAcquire" if margs.len() <= 1 => {
+                        let rv = emit_expr(em, b, recv)?;
+                        let one = b.const_i64(1);
+                        let need = if margs.len() == 1 { emit_expr(em, b, &margs[0])? } else { one.clone() };
+                        let cur = b.obj_get(rv, "permits");
+                        let ok = b.bin(BinOp::Ge, cur, need);
+                        let nx = b.bin(BinOp::Sub, cur, need);
+                        let _ = b.if_else(ok, |bb| { bb.obj_set(rv, "permits", nx); Ok(()) }, |_| Ok(()));
+                        return Ok(ok);
+                    }
+                    "withPermit" if margs.len() == 1 => {
+                        // Semaphore.withPermit { body }: acquire one permit, run body, release.
+                        let rv = emit_expr(em, b, recv)?;
+                        let one = b.const_i64(1);
+                        let cur = b.obj_get(rv, "permits");
+                        let nx = b.bin(BinOp::Sub, cur, one);
+                        b.obj_set(rv, "permits", nx);
+                        let fv = emit_expr(em, b, &margs[0])?;
+                        let res = b.apply(fv, &[]);
+                        let cur2 = b.obj_get(rv, "permits");
+                        let nx2 = b.bin(BinOp::Add, cur2, one);
+                        b.obj_set(rv, "permits", nx2);
+                        return Ok(res);
                     }
                     "complete" if margs.len() == 1 => {
                         // CompletableDeferred.complete(v): settle the box and run reactions.
@@ -22340,6 +22411,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     }
                     "asFlow" if margs.is_empty() => {
                         // List.asFlow(): a cold flow is the list itself.
+                        return emit_expr(em, b, recv);
+                    }
+                    "limitedParallelism" if margs.len() == 1 => {
+                        // Dispatchers.*.limitedParallelism(n): cooperative model -> same dispatcher.
                         return emit_expr(em, b, recv);
                     }
                     "onEach" | "onStart" | "onCompletion" | "filter" | "map"
