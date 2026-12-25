@@ -5880,7 +5880,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
         },
         Expr::Field(_, f) => match f.as_str() {
             "instanceMembers" => RecvKind::Dict,
-            "keys" | "values" => RecvKind::List,
+            "keys" | "values" | "reversed" | "entries" => RecvKind::List,
             "stdout" | "stderr" => RecvKind::Str,
             _ => RecvKind::Unknown,
         },
@@ -5902,7 +5902,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             "stream" | "filter" | "map" | "mapToInt" | "mapToLong" | "mapToDouble" | "sorted"
             | "reversed" | "toList" | "toSet" | "where" | "every" | "any" | "count" | "fold" | "joinToString"
             | "first" | "last" | "take" | "drop" | "skip" | "sublist" | "firstWhere" | "addAll" | "clear" | "distinct" | "OrderBy" | "orderBy" | "sortedBy" | "OrderByDescending" | "orderByDescending"
-            | "sortedDescending" | "takeLast" | "lastIndexOf" | "removeAt" | "filterNot" | "takeWhile" | "dropWhile"
+            | "sortedDescending" | "takeLast" | "lastIndexOf" | "removeAt" | "filterNot" | "takeWhile" | "dropWhile" | "skipWhile" | "indexWhere"
             | "split" | "Split" | "splitlines" | "toSet" | "toList" | "reversed"
             | "Where" | "Select" | "Sum" | "First" | "Last" | "Count" | "Any" | "All" | "Aggregate" | "aggregate" | "Fold" | "fold"
             | "asFlow" | "onEach" | "onStart" | "onCompletion" | "distinctUntilChanged" | "single" | "singleOrNull"
@@ -15087,6 +15087,168 @@ fn dart_is_proc_stream(em: &Emitter, e: &Expr) -> bool {
 
 fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, margs: &[Expr]) -> Result<Option<u32>, String> {
     use easy_lang_ir::{B, BinOp as BO, CollOp};
+    if em.dart && mname == "codeUnitAt" && margs.len() == 1 {
+        // Dart `'abc'.codeUnitAt(i)` -> UTF-16 code unit of the character at i (byte of the
+        // string's byte sequence for ASCII input).
+        let sv = emit_expr(em, b, recv)?;
+        let iv = emit_expr(em, b, &margs[0])?;
+        let bytes = b.call_extern("ext/jvm/str-bytes(J)J", &[sv], Ty::I64);
+        return Ok(Some(b.call_extern("ext/jvm/byte-get(JJ)J", &[bytes, iv], Ty::I64)));
+    }
+    if em.dart && mname == "replaceFirst" && margs.len() == 2 {
+        let sv = emit_expr(em, b, recv)?;
+        let pat = emit_expr(em, b, &margs[0])?;
+        let rep = emit_expr(em, b, &margs[1])?;
+        return Ok(Some(b.builtin(easy_lang_ir::B::Replace, &[sv, pat, rep], Ty::Str)));
+    }
+    if em.dart && (mname == "trimLeft" || mname == "trimRight") && margs.is_empty() {
+        // Dart `trimLeft`/`trimRight`: drop leading/trailing ASCII spaces.
+        let sv = emit_expr(em, b, recv)?;
+        let z = b.const_i64(0);
+        let one = b.const_i64(1);
+        let n = b.coll_op(easy_lang_ir::CollOp::Len, &[sv]);
+        let space = b.const_str(" ");
+        let sn = alloc::format!("__tr_s_{}", b.block_count());
+        b.define(&sn, sv);
+        if mname == "trimLeft" {
+            b.define("__tr_i", z);
+            let sc = sn.clone();
+            b.while_loop(
+                |bb| {
+                    let i = bb.load("__tr_i").map_err(|e| alloc::format!("{}", e))?;
+                    let inr = bb.bin(BO::Lt, i, n);
+                    let t = bb.load(&sc).map_err(|e| alloc::format!("{}", e))?;
+                    let c1 = bb.const_i64(1); let e1 = bb.bin(BO::Add, i, c1);
+                    let ch = bb.coll_op(easy_lang_ir::CollOp::Slice, &[t, i, e1]);
+                    let sp = bb.bin(BO::Eq, ch, space);
+                    Ok(bb.bin(BinOp::And, inr, sp))
+                },
+                |bb| {
+                    let i = bb.load("__tr_i").map_err(|e| alloc::format!("{}", e))?;
+                    let i2 = bb.bin(BO::Add, i, one);
+                    bb.define("__tr_i", i2);
+                    Ok(())
+                },
+            ).map_err(|e| alloc::format!("{}", e))?;
+            let st = b.load("__tr_i").map_err(|e| alloc::format!("{}", e))?;
+            let t = b.load(&sn).map_err(|e| alloc::format!("{}", e))?;
+            return Ok(Some(b.coll_op(easy_lang_ir::CollOp::Slice, &[t, st, n])));
+        }
+        // trimRight: find the first trailing-space run from the end.
+        b.define("__tr_i", n);
+        let sc = sn.clone();
+        b.while_loop(
+            |bb| {
+                let i = bb.load("__tr_i").map_err(|e| alloc::format!("{}", e))?;
+                let gt = bb.bin(BO::Gt, i, z);
+                let t = bb.load(&sc).map_err(|e| alloc::format!("{}", e))?;
+                let c1b = bb.const_i64(1); let i1 = bb.bin(BO::Sub, i, c1b);
+                let ch = bb.coll_op(easy_lang_ir::CollOp::Slice, &[t, i1, i]);
+                let sp = bb.bin(BO::Eq, ch, space);
+                Ok(bb.bin(BinOp::And, gt, sp))
+            },
+            |bb| {
+                let i = bb.load("__tr_i").map_err(|e| alloc::format!("{}", e))?;
+                let i2 = bb.bin(BO::Sub, i, one);
+                bb.define("__tr_i", i2);
+                Ok(())
+            },
+        ).map_err(|e| alloc::format!("{}", e))?;
+        let en = b.load("__tr_i").map_err(|e| alloc::format!("{}", e))?;
+        let t = b.load(&sn).map_err(|e| alloc::format!("{}", e))?;
+        return Ok(Some(b.coll_op(easy_lang_ir::CollOp::Slice, &[t, z, en])));
+    }
+    if em.dart && mname == "toRadixString" && margs.len() == 1 && !dart_bigint_expr(em, recv) {
+        let v = emit_expr(em, b, recv)?;
+        let radix = emit_expr(em, b, &margs[0])?;
+        let bi = b.builtin(easy_lang_ir::B::IoBigIntFrom, &[v], Ty::I64);
+        return Ok(Some(b.builtin(easy_lang_ir::B::IoBigIntToStr, &[bi, radix], Ty::I64)));
+    }
+    if em.dart && mname == "containsValue" && margs.len() == 1 {
+        let mv = emit_expr(em, b, recv)?;
+        let needle = emit_expr(em, b, &margs[0])?;
+        let vals = b.builtin(easy_lang_ir::B::Values, &[mv], Ty::Unit);
+        return Ok(Some(b.builtin(easy_lang_ir::B::Contains, &[vals, needle], Ty::Bool)));
+    }
+    if em.dart && mname == "indexWhere" && margs.len() == 1 {
+        let xs = emit_expr(em, b, recv)?;
+        let f = emit_expr(em, b, &margs[0])?;
+        let n = b.coll_op(easy_lang_ir::CollOp::Len, &[xs]);
+        let z = b.const_i64(0);
+        let one = b.const_i64(1);
+        let m1 = b.const_i64(-1);
+        b.define("__iw_i", z);
+        b.define("__iw_out", m1);
+        let xs_n = alloc::format!("__iw_xs_{}", b.block_count());
+        b.define(&xs_n, xs);
+        let xc = xs_n.clone();
+        b.while_loop(
+            |bb| { let i = bb.load("__iw_i").map_err(|e| alloc::format!("{}", e))?; let o = bb.load("__iw_out").map_err(|e| alloc::format!("{}", e))?; let unf = bb.bin(BO::Eq, o, m1); let inr = bb.bin(BO::Lt, i, n); Ok(bb.bin(BinOp::And, unf, inr)) },
+            |bb| {
+                let i = bb.load("__iw_i").map_err(|e| alloc::format!("{}", e))?;
+                let src = bb.load(&xc).map_err(|e| alloc::format!("{}", e))?;
+                let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[src, i]);
+                let r = bb.call_ind(f, x);
+                let hit = bb.bin(BO::Ne, r, z);
+                let o = bb.load("__iw_out").map_err(|e| alloc::format!("{}", e))?;
+                let no = bb.if_else_value(hit, |_| Ok(i), |_| Ok(o)).map_err(|e| alloc::format!("{}", e))?;
+                bb.define("__iw_out", no);
+                let i2 = bb.bin(BO::Add, i, one);
+                bb.define("__iw_i", i2);
+                Ok(())
+            },
+        ).map_err(|e| alloc::format!("{}", e))?;
+        return Ok(Some(b.load("__iw_out").map_err(|e| alloc::format!("{}", e))?));
+    }
+    if em.dart && (mname == "takeWhile" || mname == "skipWhile") && margs.len() == 1 {
+        let xs = emit_expr(em, b, recv)?;
+        let f = emit_expr(em, b, &margs[0])?;
+        let n = b.coll_op(easy_lang_ir::CollOp::Len, &[xs]);
+        let z = b.const_i64(0);
+        let one = b.const_i64(1);
+        let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+        b.define("__tkw_i", z);
+        b.define("__tkw_out", out);
+        b.define("__tkw_on", if mname == "takeWhile" { one } else { z });
+        let xs_n = alloc::format!("__tkw_xs_{}", b.block_count());
+        b.define(&xs_n, xs);
+        let xc = xs_n.clone();
+        b.while_loop(
+            |bb| { let i = bb.load("__tkw_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+            |bb| {
+                let i = bb.load("__tkw_i").map_err(|e| alloc::format!("{}", e))?;
+                let src = bb.load(&xc).map_err(|e| alloc::format!("{}", e))?;
+                let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[src, i]);
+                let cur = bb.load("__tkw_out").map_err(|e| alloc::format!("{}", e))?;
+                if mname == "takeWhile" {
+                    let on = bb.load("__tkw_on").map_err(|e| alloc::format!("{}", e))?;
+                    let cond = bb.bin(BO::Ne, on, z);
+                    let p = bb.call_ind(f, x);
+                    let pok = bb.bin(BO::Ne, p, z);
+                    let keep = bb.bin(BinOp::And, cond, pok);
+                    let nx = bb.if_else_value(keep, |b2| Ok(b2.builtin(easy_lang_ir::B::Append, &[cur, x], Ty::Unit)), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                    bb.define("__tkw_out", nx);
+                    let _ = bb.define("__tkw_on", keep);
+                } else {
+                    let on = bb.load("__tkw_on").map_err(|e| alloc::format!("{}", e))?;
+                    let skipping = bb.bin(BO::Eq, on, z);
+                    let p = bb.call_ind(f, x);
+                    let pok = bb.bin(BO::Ne, p, z);
+                    let still_skip = bb.bin(BinOp::And, skipping, pok);
+                    let keep = bb.bin(BO::Eq, still_skip, z);
+                    let nx = bb.if_else_value(keep, |b2| Ok(b2.builtin(easy_lang_ir::B::Append, &[cur, x], Ty::Unit)), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                    bb.define("__tkw_out", nx);
+                    let onev = bb.const_i64(1);
+                    let nv = bb.if_else_value(still_skip, |_| Ok(z), |_| Ok(onev)).map_err(|e| alloc::format!("{}", e))?;
+                    bb.define("__tkw_on", nv);
+                }
+                let i2 = bb.bin(BO::Add, i, one);
+                bb.define("__tkw_i", i2);
+                Ok(())
+            },
+        ).map_err(|e| alloc::format!("{}", e))?;
+        return Ok(Some(b.load("__tkw_out").map_err(|e| alloc::format!("{}", e))?));
+    }
     if em.dart && mname == "compareTo" && margs.len() == 1 && !dart_bigint_expr(em, recv) {
         let rv = emit_expr(em, b, recv)?;
         let ov = emit_expr(em, b, &margs[0])?;
@@ -19123,6 +19285,35 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if name == "String.fromCharCode" && args.len() == 1 {
                 let v = emit_expr(em, b, &args[0])?;
                 return Ok(b.call_extern("ext/jvm/char-str(J)J", &[v], Ty::Str));
+            }
+            if name == "String.fromCharCodes" && args.len() == 1 {
+                // Dart `String.fromCharCodes(codes)`: concatenate one-character strings.
+                let xs = emit_expr(em, b, &args[0])?;
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[xs]);
+                let z = b.const_i64(0);
+                let one = b.const_i64(1);
+                let empty = b.const_str("");
+                let xn = alloc::format!("__fcc_x_{}", b.block_count());
+                b.define(&xn, xs);
+                b.define("__fcc_i", z);
+                b.define("__fcc_out", empty);
+                let xc = xn.clone();
+                b.while_loop(
+                    |bb| { let i = bb.load("__fcc_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__fcc_i").map_err(|e| alloc::format!("{}", e))?;
+                        let src = bb.load(&xc).map_err(|e| alloc::format!("{}", e))?;
+                        let c = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[src, i]);
+                        let ch = bb.call_extern("ext/jvm/char-str(J)J", &[c], Ty::Str);
+                        let cur = bb.load("__fcc_out").map_err(|e| alloc::format!("{}", e))?;
+                        let nx = bb.bin(BinOp::Add, cur, ch);
+                        bb.define("__fcc_out", nx);
+                        let i2 = bb.bin(BinOp::Add, i, one);
+                        bb.define("__fcc_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return b.load("__fcc_out").map_err(|e| alloc::format!("{}", e));
             }
             // Java class literal `P.class` -> Class object `[id, name, annotationsRecord]`.
             if name == "__class_lit" && args.len() == 1 {
