@@ -3040,7 +3040,7 @@ impl P {
             // for hosted-JVM (Java, which has no value-if) any statement that is not `else`.
             if matches!(self.peek(), Tk::Id(w) if matches!(w.as_str(), "break" | "continue" | "return" | "throw" | "if" | "for" | "while"))
                 || self.at_op(";")
-                || (self.syn.host_jvm && !self.at_kw("else")) {
+                || ((self.syn.host_jvm || self.syn.host_clr) && !self.at_kw("else")) {
                 let then = alloc::vec![self.parse_stmt()?];
                 let els = if self.at_kw("else") {
                     self.i += 1;
@@ -4137,7 +4137,20 @@ impl P {
                         }
                     }
                     if self.at_op("?") { self.i += 1; }
-                    l = Expr::Call(alloc::string::String::from("__is_type"), alloc::vec![l, Expr::Str(tyname)]);
+                    // C# pattern variable: `o is string s` / `o is int n` -> test + bind `s`/`n`
+                    // when true. Only when followed by an identifier that is not a keyword.
+                    if matches!(self.peek(), Tk::Id(w) if matches!(w.as_str(), "and" | "or" | "not")) {
+                        // boolean combinators are left to the expression grammar
+                    }
+                    let bind = if let Tk::Id(w) = self.peek().clone() {
+                        if !matches!(w.as_str(), "and" | "or" | "not" | "else" | "then") { Some(w) } else { None }
+                    } else { None };
+                    if let Some(bn) = bind {
+                        self.i += 1;
+                        l = Expr::Call(alloc::string::String::from("__is_pattern"), alloc::vec![l, Expr::Str(tyname), Expr::Str(bn)]);
+                    } else {
+                        l = Expr::Call(alloc::string::String::from("__is_type"), alloc::vec![l, Expr::Str(tyname)]);
+                    }
                     continue;
                 }
             }

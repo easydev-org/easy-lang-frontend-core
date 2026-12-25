@@ -16530,6 +16530,29 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 }
                 return Ok(emit_expr(em, b, &args[0])?);
             }
+            // C# `o is T name` pattern: test `o`'s runtime type and bind `name` to `o`'s value
+            // when it succeeds (the bound value is available in the subsequent statement).
+            if name == "__is_pattern" && args.len() == 3 {
+                let x = emit_expr(em, b, &args[0])?;
+                let tyname = if let Expr::Str(t) = &args[1] { t.clone() } else { String::new() };
+                let bind = if let Expr::Str(t) = &args[2] { t.clone() } else { String::new() };
+                let ok = if em.host_clr && matches!(tyname.as_str(), "int" | "long" | "string" | "String" | "double" | "float" | "bool" | "object" | "Object") {
+                    let xt = b.ty_of(x);
+                    let pv = match tyname.as_str() {
+                        "object" | "Object" => true,
+                        "string" | "String" => matches!(xt, Ty::Str),
+                        "bool" => matches!(xt, Ty::Bool),
+                        "double" | "float" => matches!(xt, Ty::F64),
+                        "int" | "long" => matches!(xt, Ty::I64 | Ty::I32),
+                        _ => true,
+                    };
+                    b.const_bool(pv)
+                } else { emit_type_test(em, b, x, &tyname)? };
+                // Define the variable unconditionally (with x) so later code can reference it; the
+                // `if` guard ensures the body only runs on a successful match.
+                if !bind.is_empty() { b.define(&bind, x); }
+                return Ok(ok);
+            }
             // Java `x instanceof T [bind]` — runtime type test against the object's class tag;
             // binds the narrowed variable when the test succeeds.
             if name == "__instanceof" && (args.len() == 2 || args.len() == 3) {
@@ -17349,6 +17372,21 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if name == "__is_type" && args.len() == 2 {
                 let v = emit_expr(em, b, &args[0])?;
                 let tyname = if let Expr::Str(t) = &args[1] { t.clone() } else { String::new() };
+                if em.host_clr && matches!(tyname.as_str(), "int" | "long" | "string" | "String" | "double" | "float" | "bool" | "object" | "Object") {
+                    // C# primitive `is` tests: decided from the expression's static register type
+                    // (int/long -> I64, double/float -> F64, string -> Str, bool -> Bool). `object`
+                    // matches any value.
+                    let xt = b.ty_of(v);
+                    let ok = match tyname.as_str() {
+                        "object" | "Object" => true,
+                        "string" | "String" => matches!(xt, Ty::Str),
+                        "bool" => matches!(xt, Ty::Bool),
+                        "double" | "float" => matches!(xt, Ty::F64),
+                        "int" | "long" => matches!(xt, Ty::I64 | Ty::I32),
+                        _ => true,
+                    };
+                    return Ok(b.const_bool(ok));
+                }
                 if em.dart && tyname.contains('<') {
                     return emit_dart_generic_type_test(em, b, v, &tyname, &args[0]);
                 }
@@ -20364,6 +20402,26 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                             return Ok(out);
                         }
                         "size" => return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[rv])),
+                        "values" | "keys" | "entries" => return Ok(rv),
+                        "forEach" if av.len() == 1 => {
+                            // Deduplicated list of values: iterate and call the callback with (x, x).
+                            let n = b.coll_op(easy_lang_ir::CollOp::Len, &[rv]);
+                            let zero = b.const_i64(0);
+                            let one = b.const_i64(1);
+                            b.define("__sf_i", zero);
+                            b.while_loop(
+                                |bb| { let i = bb.load("__sf_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(easy_lang_ir::BinOp::Lt, i, n)) },
+                                |bb| {
+                                    let i = bb.load("__sf_i").map_err(|e| alloc::format!("{}", e))?;
+                                    let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, i]);
+                                    let _ = bb.call_ind2(av[0], x, x);
+                                    let i2 = bb.bin(easy_lang_ir::BinOp::Add, i, one);
+                                    bb.define("__sf_i", i2);
+                                    Ok(())
+                                },
+                            ).map_err(|e| alloc::format!("{}", e))?;
+                            return Ok(b.const_i64(0));
+                        }
                         _ => {}
                     }
                 }
