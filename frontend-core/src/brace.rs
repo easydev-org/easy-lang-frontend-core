@@ -859,7 +859,7 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
 
 /// Kotlin SAM (functional interface) constructor names: `Runnable { ... }` / `Callable<T> { ... }`.
 fn is_kotlin_sam(n: &str) -> bool {
-    matches!(n, "Runnable" | "Callable" | "Comparator" | "Function" | "Consumer" | "Supplier" | "Predicate" | "Action" | "OnClickListener")
+    matches!(n, "Runnable" | "Callable" | "Comparator" | "Function" | "Consumer" | "Supplier" | "Predicate" | "Action" | "OnClickListener" | "CoroutineExceptionHandler")
 }
 
 /// Reconstruct the textual path of a receiver expression (for matching dotted print builtins).
@@ -4835,12 +4835,21 @@ impl P {
             } else if self.syn.kotlin && self.at_op("{") && matches!(&e, Expr::Var(n) if self.fn_names.contains(n) || is_kotlin_sam(n)) && !self.no_brace_lit {
                 // Kotlin trailing-lambda call `callIt { ... }` / SAM constructor `Runnable { ... }`.
                 let name = match &e { Expr::Var(n) => n.clone(), _ => String::new() };
+                // A SAM lambda with parameters (`CoroutineExceptionHandler { _, e -> ... }`)
+                // uses the normal Kotlin lambda parser so the `params ->` prefix is recognized.
+                if is_kotlin_sam(&name) && self.is_brace_lambda() {
+                    let lam = self.primary()?;
+                    // CoroutineExceptionHandler keeps its constructor name so the emitter wraps
+                    // the lambda in a coroutine-context element (`__kt_ceh`).
+                    e = if name == "CoroutineExceptionHandler" { Expr::Call(name, alloc::vec![lam]) } else { lam };
+                    continue;
+                }
                 let mut body = self.parse_block_as_stmts()?;
                 if let Some(Stmt::ExprStmt(_)) = body.last() {
                     if let Some(Stmt::ExprStmt(last)) = body.pop() { body.push(Stmt::Return(last)); }
                 }
                 let lam = Expr::Lambda(Vec::new(), body);
-                if is_kotlin_sam(&name) { e = lam; }
+                if is_kotlin_sam(&name) && name != "CoroutineExceptionHandler" { e = lam; }
                 else { e = Expr::Call(name, alloc::vec![lam]); }
                 continue;
             } else if self.at_kw("switch") && self.syn.host_clr && !self.no_brace_lit {

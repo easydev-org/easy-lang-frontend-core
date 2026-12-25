@@ -1060,7 +1060,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     // Kotlin helpers also back `lazy { }.value`, `Thread.currentThread().name` and the
     // coroutine-context accessors, which appear in the AST as stdlib calls/fields rather than
     // as helper calls.
-    if ast.kotlin && ordered.iter().any(|f| body_has_call(&f.body, "lazy") || body_has_call(&f.body, "Thread.currentThread") || body_has_call(&f.body, "newSingleThreadContext") || body_has_call(&f.body, "CoroutineName") || body_has_call(&f.body, "awaitAll") || body_has_call(&f.body, "Job") || body_has_call(&f.body, "SupervisorJob") || body_has_call(&f.body, "CompletableDeferred") || body_has_call(&f.body, "__new_CompletableDeferred") || body_has_call(&f.body, "__is_completed"))
+    if ast.kotlin && ordered.iter().any(|f| body_has_call(&f.body, "lazy") || body_has_call(&f.body, "Thread.currentThread") || body_has_call(&f.body, "newSingleThreadContext") || body_has_call(&f.body, "CoroutineName") || body_has_call(&f.body, "awaitAll") || body_has_call(&f.body, "Job") || body_has_call(&f.body, "SupervisorJob") || body_has_call(&f.body, "CompletableDeferred") || body_has_call(&f.body, "__new_CompletableDeferred") || body_has_call(&f.body, "__is_completed") || body_has_call(&f.body, "CoroutineExceptionHandler") || body_has_call(&f.body, "__kt_ceh") || body_has_call(&f.body, "__kt_ctx_handler"))
     { has_promise_cb = true; }
     if ast.dart && (ordered.iter().any(|f| body_has_call(&f.body, "__promise_settle"))
         || ordered.iter().any(|f| f.body.iter().any(stmt_uses_dart_lib))
@@ -1152,6 +1152,25 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
 
             // __coro_suspend(sched, cbox, box, cont, scope) -> 0
             ordered.push(mkfn("__coro_suspend", alloc::vec![("sched", Ty::I64), ("cbox", Ty::I64), ("box", Ty::I64), ("cont", Ty::I64), ("scope", Ty::I64)], alloc::vec![
+                // Wrap the continuation so a throw after resumption is routed to the coroutine's
+                // CoroutineExceptionHandler (if any) and the coroutine box settles so join/await
+                // completes.
+                letset("__wcont", E::Lambda(alloc::vec![String::from("__cv")], alloc::vec![
+                    Stmt::Try(
+                        alloc::vec![Stmt::ExprStmt(call("__apply", alloc::vec![v("cont"), v("__cv")]))],
+                        Some(String::from("__e")), None,
+                        alloc::vec![
+                            letset("__ctx", iv(0)),
+                            Stmt::If(E::Bin(BinOp::Ge, Box::new(len(v("cbox"))), Box::new(iv(8))), alloc::vec![assign("__ctx", idx(v("cbox"), 7))], alloc::vec![]),
+                            letset("__h", call("__kt_ctx_handler", alloc::vec![v("__ctx")])),
+                            Stmt::If(E::Bin(BinOp::Ne, Box::new(v("__h")), Box::new(iv(0))), alloc::vec![
+                                Stmt::ExprStmt(call("__apply", alloc::vec![v("__h"), v("cbox"), v("__e")])),
+                            ], alloc::vec![]),
+                            Stmt::ExprStmt(call("__coro_settle", alloc::vec![v("sched"), v("cbox"), iv(0)])),
+                        ],
+                        alloc::vec![],
+                    ),
+                ])),
                 // Worker OS-thread mode (`Dispatchers.Default`/`IO`): the worker thread blocks
                 // for the duration of the suspension instead of enqueueing into the virtual queue.
                 // A delay sleeps the worker; awaiting a promise/scope box polls until it settles,
@@ -1162,7 +1181,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                         // runtime timer re-submit the continuation to the work-stealing pool once
                         // the delay elapses (no blocking sleep on the worker).
                         letset("__dcont", E::Lambda(Vec::new(), alloc::vec![
-                            Stmt::ExprStmt(call("__kt_worker_cont_run", alloc::vec![v("sched"), v("cbox"), v("cont"), v("scope")])),
+                            Stmt::ExprStmt(call("__kt_worker_cont_run", alloc::vec![v("sched"), v("cbox"), v("__wcont"), v("scope")])),
                         ])),
                         Stmt::ExprStmt(call("__kt_delay_cont", alloc::vec![idx(v("box"), 3), v("__dcont")])),
                         Stmt::Return(iv(0)),
@@ -1178,7 +1197,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                     ]),
                     Stmt::ExprStmt(E::Call(String::from("__kt_mon_exit"), alloc::vec![v("box")])),
                     Stmt::If(eq(idx(v("box"), 0), iv(1)), alloc::vec![
-                        Stmt::ExprStmt(call("__apply", alloc::vec![v("cont"), E::Call(String::from("__box_value"), alloc::vec![v("box")])])),
+                        Stmt::ExprStmt(call("__apply", alloc::vec![v("__wcont"), E::Call(String::from("__box_value"), alloc::vec![v("box")])])),
                     ], alloc::vec![]),
                     Stmt::Return(iv(0)),
                 ], alloc::vec![]),
@@ -1187,7 +1206,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 Stmt::If(eq(idx(v("cbox"), 0), iv(2)), alloc::vec![
                 Stmt::If(eq(len(v("box")), iv(4)), alloc::vec![
                     // delay marker: due = clock + ms
-                    Stmt::ExprStmt(call("__sched_push", alloc::vec![v("sched"), add(idx(v("sched"), 0), idx(v("box"), 3)), v("cbox"), v("cont"), v("scope"), iv(0)])),
+                    Stmt::ExprStmt(call("__sched_push", alloc::vec![v("sched"), add(idx(v("sched"), 0), idx(v("box"), 3)), v("cbox"), v("__wcont"), v("scope"), iv(0)])),
                 ], alloc::vec![
                     // A promise box is pending at state 2; a scope box is pending while its body
                     // runs (2) and while its children are still outstanding (3). Wait for either
@@ -1197,14 +1216,14 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                         // A promise box carries its value in slot 1; a coroutineScope box (4 slots:
                         // [state, sid, reactions, result]) carries it in slot 3.
                         letset("__react", E::Lambda(Vec::new(), alloc::vec![
-                            Stmt::ExprStmt(call("__sched_push", alloc::vec![v("sched"), idx(v("sched"), 0), v("cbox"), v("cont"), v("scope"), E::Call(String::from("__box_value"), alloc::vec![v("box")])])),
+                            Stmt::ExprStmt(call("__sched_push", alloc::vec![v("sched"), idx(v("sched"), 0), v("cbox"), v("__wcont"), v("scope"), E::Call(String::from("__box_value"), alloc::vec![v("box")])])),
                         ])),
                         assign("__q", call("__list_push", alloc::vec![idx(v("box"), 2), v("__react")])),
                         set(v("box"), 2, v("__q")),
                     ], alloc::vec![
                         // already settled: continue inline with the settled value (a fast-path
                         // await on a completed result does not suspend or yield to the scheduler)
-                        Stmt::ExprStmt(call("__apply", alloc::vec![v("cont"), E::Call(String::from("__box_value"), alloc::vec![v("box")])])),
+                        Stmt::ExprStmt(call("__apply", alloc::vec![v("__wcont"), E::Call(String::from("__box_value"), alloc::vec![v("box")])])),
                     ]),
                 ]),
                 ], alloc::vec![]),
@@ -1243,7 +1262,18 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 set(v("__ws"), 7, v("cbox")),
                 letset("__wsaved", call("__kt_ctx_apply", alloc::vec![v("cbox")])),
                 Stmt::If(eq(idx(v("cbox"), 0), iv(2)), alloc::vec![
-                    Stmt::ExprStmt(call("__apply", alloc::vec![v("cont"), iv(0)])),
+                    Stmt::Try(
+                        alloc::vec![Stmt::ExprStmt(call("__apply", alloc::vec![v("cont"), iv(0)]))],
+                        Some(String::from("__e")), None,
+                        alloc::vec![
+                            letset("__h", call("__kt_ctx_handler", alloc::vec![idx(v("cbox"), 7)])),
+                            Stmt::If(E::Bin(BinOp::Ne, Box::new(v("__h")), Box::new(iv(0))), alloc::vec![
+                                Stmt::ExprStmt(call("__apply", alloc::vec![v("__h"), v("cbox"), v("__e")])),
+                            ], alloc::vec![]),
+                            Stmt::ExprStmt(call("__coro_settle", alloc::vec![v("__ws"), v("cbox"), iv(0)])),
+                        ],
+                        alloc::vec![],
+                    ),
                 ], alloc::vec![]),
                 Stmt::ExprStmt(call("__kt_ctx_restore", alloc::vec![v("__wsaved")])),
                 Stmt::If(land(eq(idx(v("cbox"), 0), iv(2)), eq(idx(v("cbox"), 4), iv(0))), alloc::vec![
@@ -1468,7 +1498,18 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 letset("__b", call("__promise_make_ctx", alloc::vec![iv(2), iv(0), v("__thr"), v("__cn")])),
                 set(v("__b"), 7, v("__cctx")),
                 letset("__run", E::Lambda(Vec::new(), alloc::vec![
-                    Stmt::ExprStmt(call("__apply", alloc::vec![v("fn"), v("__b"), v("sched"), v("scope")])),
+                    Stmt::Try(
+                        alloc::vec![Stmt::ExprStmt(call("__apply", alloc::vec![v("fn"), v("__b"), v("sched"), v("scope")]))],
+                        Some(String::from("__e")), None,
+                        alloc::vec![
+                            letset("__h", call("__kt_ctx_handler", alloc::vec![v("__cctx")])),
+                            Stmt::If(E::Bin(BinOp::Ne, Box::new(v("__h")), Box::new(iv(0))), alloc::vec![
+                                Stmt::ExprStmt(call("__apply", alloc::vec![v("__h"), v("__b"), v("__e")])),
+                            ], alloc::vec![]),
+                            Stmt::ExprStmt(call("__coro_settle", alloc::vec![v("sched"), v("__b"), iv(0)])),
+                        ],
+                        alloc::vec![],
+                    ),
                 ])),
                 letset("__ent", E::List(alloc::vec![idx(v("sched"), 0), v("__b"), v("__run"), v("scope"), iv(0), iv(1)])),
                 Stmt::If(E::Bin(BinOp::Eq, Box::new(v("lazy")), Box::new(iv(1))), alloc::vec![
@@ -1780,6 +1821,30 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 Stmt::If(eq(v("sched"), iv(0)), alloc::vec![Stmt::Return(E::List(alloc::vec![iv(0), E::Str(String::from("main")), E::Str(String::from("")), E::List(alloc::vec![])]))], alloc::vec![]),
                 Stmt::Return(idx(v("sched"), 6)),
             ]));
+            // __kt_ceh(lam) -> coroutine context carrying a CoroutineExceptionHandler element
+            // (encoded as a 3-slot marker `[2, 0, lam]` in the context's element list).
+            ordered.push(mkfn("__kt_ceh", alloc::vec![("lam", Ty::I64)], alloc::vec![
+                Stmt::Return(E::List(alloc::vec![
+                    iv(0), E::Str(String::from("")), E::Str(String::from("")),
+                    E::List(alloc::vec![E::List(alloc::vec![iv(2), iv(0), v("lam")])]), iv(0),
+                ])),
+            ]));
+            // __kt_ctx_handler(ctx) -> the CoroutineExceptionHandler lambda in ctx, or 0.
+            ordered.push(mkfn("__kt_ctx_handler", alloc::vec![("ctx", Ty::I64)], alloc::vec![
+                Stmt::If(E::Bin(BinOp::Lt, Box::new(len(v("ctx"))), Box::new(iv(4))), alloc::vec![Stmt::Return(iv(0))], alloc::vec![]),
+                letset("__els", idx(v("ctx"), 3)),
+                letset("__i", iv(0)),
+                Stmt::While(lt(v("__i"), len(v("__els"))), alloc::vec![
+                    letset("__el", E::Index(Box::new(v("__els")), Box::new(v("__i")))),
+                    Stmt::If(E::Bin(BinOp::And,
+                        Box::new(eq(len(v("__el")), iv(3))),
+                        Box::new(eq(idx(v("__el"), 0), iv(2)))), alloc::vec![
+                        Stmt::Return(idx(v("__el"), 2)),
+                    ], alloc::vec![]),
+                    assign("__i", add(v("__i"), iv(1))),
+                ]),
+                Stmt::Return(iv(0)),
+            ]));
             // __kt_ctx_elem(tl, value) -> 4-slot coroutine context carrying one ThreadContextElement
             // binding (a ThreadLocal set to `value` while the context is active).
             ordered.push(mkfn("__kt_ctx_elem", alloc::vec![("tl", Ty::I64), ("value", Ty::I64)], alloc::vec![
@@ -1796,6 +1861,10 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 letset("__i", iv(0)),
                 Stmt::While(lt(v("__i"), len(v("__els"))), alloc::vec![
                     letset("__el", E::Index(Box::new(v("__els")), Box::new(v("__i")))),
+                    Stmt::If(E::Bin(BinOp::And,
+                        Box::new(eq(len(v("__el")), iv(3))),
+                        Box::new(eq(idx(v("__el"), 0), iv(2)))), alloc::vec![],
+                    alloc::vec![
                     Stmt::If(eq(len(v("__el")), iv(2)), alloc::vec![
                         letset("__tl", idx(v("__el"), 0)),
                         letset("__old", call("__tl_get_obj", alloc::vec![v("__tl")])),
@@ -1805,6 +1874,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                         // Custom ThreadContextElement object: call its updateThreadContext(ctx).
                         letset("__old2", call("__kt_tce_update", alloc::vec![v("__el"), idx(v("box"), 7)])),
                         assign("__saved", call("__list_push", alloc::vec![v("__saved"), E::List(alloc::vec![iv(1), v("__el"), v("__old2")])])),
+                    ]),
                     ]),
                     assign("__i", add(v("__i"), iv(1))),
                 ]),
@@ -13209,6 +13279,11 @@ fn kotlin_rewrite_coro_expr(e: &mut Expr, suspend_names: &[String], ctr: &mut us
             if n == "delay" && args.len() == 1 {
                 let arg = args[0].clone();
                 *e = Expr::Call(String::from("__await"), alloc::vec![Expr::Call(String::from("__delay"), alloc::vec![arg])]);
+                return;
+            }
+            if n == "CoroutineExceptionHandler" && args.len() == 1 {
+                let lam = args[0].clone();
+                *e = Expr::Call(String::from("__kt_ceh"), alloc::vec![lam]);
                 return;
             }
             if n == "yield" && args.is_empty() {
