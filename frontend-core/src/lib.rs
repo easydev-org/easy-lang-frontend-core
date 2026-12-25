@@ -10577,15 +10577,24 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
                     }
                 }
             }
-            // Dart `Uint8List[i] = v`: store masked to a byte.
+            // Dart typed lists (`Uint8List`/`Int8List`/`Uint16List`/`Int16List`/`Uint32List`/
+            // `Int32List`/`Float32List`/`Float64List`) store masked/typed elements.
             if em.dart {
                 if let Expr::Var(vn) = &*a {
-                    if em.dart_obj_vars.borrow().get(vn).map(|c| c == "Uint8List").unwrap_or(false) {
+                    let cls = em.dart_obj_vars.borrow().get(vn).cloned().unwrap_or_default();
+                    if matches!(cls.as_str(), "Uint8List" | "Int8List" | "Uint16List" | "Int16List" | "Uint32List" | "Int32List" | "Float32List" | "Float64List") {
                         let rv = emit_expr(em, b, a)?;
                         let iv = emit_expr(em, b, i)?;
                         let vv = emit_expr(em, b, v)?;
-                        let mask = b.const_i64(255);
-                        let m = b.bin(BinOp::BitAnd, vv, mask);
+                        let m = match cls.as_str() {
+                            "Uint8List" => { let mask = b.const_i64(255); b.bin(BinOp::BitAnd, vv, mask) }
+                            "Uint16List" => { let mask = b.const_i64(65535); b.bin(BinOp::BitAnd, vv, mask) }
+                            "Uint32List" => { let mask = b.const_i64(0xffff_ffff); b.bin(BinOp::BitAnd, vv, mask) }
+                            "Float32List" | "Float64List" => {
+                                if matches!(b.ty_of(vv), Ty::F64) { vv } else { b.builtin(easy_lang_ir::B::ToDouble, &[vv], Ty::F64) }
+                            }
+                            _ => vv,
+                        };
                         let _ = b.coll_op(easy_lang_ir::CollOp::ListSet, &[rv, iv, m]);
                         return Ok(());
                     }
@@ -21424,18 +21433,23 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             return Err(alloc::format!("demo: unknown method `{}`", mname));
         }
         Expr::Index(a, i) => {
-            // Dart `Uint8List[i]` read: byte-masked int.
+            // Dart typed list read: mask unsigned widths, sign-extend signed narrow widths.
             if em.dart {
                 if let Expr::Var(vn) = &**a {
-                    if em.dart_obj_vars.borrow().get(vn).map(|c| c == "Uint8List" || c == "Int8List").unwrap_or(false) {
+                    let cls = em.dart_obj_vars.borrow().get(vn).cloned().unwrap_or_default();
+                    if matches!(cls.as_str(), "Uint8List" | "Int8List" | "Uint16List" | "Int16List" | "Uint32List" | "Int32List" | "Float32List" | "Float64List") {
                         let av = emit_expr(em, b, a)?;
                         let iv = emit_expr(em, b, i)?;
                         let g = b.coll_op(easy_lang_ir::CollOp::ListGet, &[av, iv]);
-                        if em.dart_obj_vars.borrow().get(vn).map(|c| c == "Uint8List").unwrap_or(false) {
-                            let m = b.const_i64(255);
-                            return Ok(b.bin(BinOp::BitAnd, g, m));
-                        }
-                        return Ok(g);
+                        return Ok(match cls.as_str() {
+                            "Uint8List" => { let m = b.const_i64(255); b.bin(BinOp::BitAnd, g, m) }
+                            "Int8List" => { let sh = b.const_i64(56); let l = b.bin(BinOp::Shl, g, sh); b.bin(BinOp::Shr, l, sh) }
+                            "Uint16List" => { let m = b.const_i64(65535); b.bin(BinOp::BitAnd, g, m) }
+                            "Int16List" => { let sh = b.const_i64(48); let l = b.bin(BinOp::Shl, g, sh); b.bin(BinOp::Shr, l, sh) }
+                            "Uint32List" => { let m = b.const_i64(0xffff_ffff); b.bin(BinOp::BitAnd, g, m) }
+                            "Int32List" => { let sh = b.const_i64(32); let l = b.bin(BinOp::Shl, g, sh); b.bin(BinOp::Shr, l, sh) }
+                            _ => g,
+                        });
                     }
                 }
             }
