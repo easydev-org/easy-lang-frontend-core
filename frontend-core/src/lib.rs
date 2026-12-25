@@ -15919,10 +15919,29 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let p = emit_expr(em, b, &args[0])?;
                 return Ok(b.builtin(easy_lang_ir::B::ProcExitKind, &[p], Ty::I64));
             }
-            // `process_flag(trap_exit, Bool)` / other process flags: accepted (the model has no
-            // OS signals; supervisors track their children explicitly).
+            // `process_flag(trap_exit, Bool)` — when true, linked-process exits arrive as
+            // `{'EXIT', Pid, Reason}` messages instead of terminating this process.
             if (name == "process_flag" || name == "erlang:process_flag") && args.len() == 2 {
+                let is_trap = matches!(&args[0], Expr::Str(f) | Expr::Var(f) if f == "trap_exit");
+                if is_trap {
+                    let v = emit_expr(em, b, &args[1])?;
+                    let z = b.const_i64(0);
+                    let iv = b.if_else_value(v, |bb| Ok(bb.const_i64(1)), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?;
+                    let _ = b.builtin(easy_lang_ir::B::ProcTrapExit, &[iv], Ty::I64);
+                }
                 return Ok(b.const_str("ok"));
+            }
+            // `link(Pid)` — link current process with Pid (bidirectional exit signals).
+            if (name == "link" || name == "erlang:link") && args.len() == 1 {
+                let p = emit_expr(em, b, &args[0])?;
+                let _ = b.builtin(easy_lang_ir::B::ProcLink, &[p], Ty::I64);
+                return Ok(b.const_str("ok"));
+            }
+            // `monitor(process, Pid)` — one-way monitor; returns a reference and delivers
+            // `{'DOWN', Ref, process, Pid, Reason}` to the caller when Pid exits.
+            if (name == "monitor" || name == "erlang:monitor") && args.len() == 2 {
+                let pid = emit_expr(em, b, &args[1])?;
+                return Ok(b.builtin(easy_lang_ir::B::ProcMonitor, &[pid], Ty::I64));
             }
             // `timer:sleep(Ms)` — the Erlang parser lowers it to the injected `__erl_sleep/1`
             // runtime (a cooperative receive that yields to the process scheduler).`
@@ -16479,6 +16498,104 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     }
                     _ => {}
                 }
+            }
+            // `__bin_iter(Bin)` — iterate a binary `[packed, bits]` as a list of byte values
+            // (big-endian); a plain list passes through.
+            if name == "__bin_iter" && args.len() == 1 {
+                let src = emit_expr(em, b, &args[0])?;
+                let res = (|| -> Result<u32, easy_lang_ir::SsaError> {
+                    let n = b.coll_op(easy_lang_ir::CollOp::Len, &[src]);
+                    let two = b.const_i64(2);
+                    let is_bin = b.bin(BinOp::Eq, n, two);
+                    let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                    let zero = b.const_i64(0);
+                    b.define("__bi_out", out);
+                    b.define("__bi_src", src);
+                    Ok(b.if_else_value(is_bin,
+                        |bb| {
+                            let sv = bb.load("__bi_src")?;
+                            let packed = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[sv, zero]);
+                            let one = bb.const_i64(1);
+                            let bits = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[sv, one]);
+                            let eight = bb.const_i64(8);
+                            let nbytes = bb.bin(BinOp::Div, bits, eight);
+                            let z2 = bb.const_i64(0);
+                            bb.define("__bi_i", z2);
+                            bb.while_loop(
+                                |b3| { let i = b3.load("__bi_i")?; Ok(b3.bin(BinOp::Lt, i, nbytes)) },
+                                |b3| {
+                                    let i = b3.load("__bi_i")?;
+                                    let one3 = b3.const_i64(1);
+                                    let eight3 = b3.const_i64(8);
+                                    let mask3 = b3.const_i64(255);
+                                    let ip1 = b3.bin(BinOp::Add, i, one3);
+                                    let rem = b3.bin(BinOp::Sub, nbytes, ip1);
+                                    let sh = b3.bin(BinOp::Mul, rem, eight3);
+                                    let fv = b3.bin(BinOp::Shr, packed, sh);
+                                    let fv = b3.bin(BinOp::BitAnd, fv, mask3);
+                                    let cur = b3.load("__bi_out")?;
+                                    let nx = b3.builtin(easy_lang_ir::B::Append, &[cur, fv], Ty::Unit);
+                                    b3.define("__bi_out", nx);
+                                    let i2 = b3.bin(BinOp::Add, i, one3);
+                                    b3.define("__bi_i", i2);
+                                    Ok(())
+                                },
+                            )?;
+                            Ok(bb.load("__bi_out")?)
+                        },
+                        |bb| Ok(bb.load("__bi_src")?),
+                    )?)
+                })().map_err(|e| alloc::format!("{}", e))?;
+                return Ok(res);
+            }
+            // `__bin_concat(List)` — concatenate binary chunks (each `[value, bits]`, or an
+            // 8-bit integer) into one big-endian binary `[packed, total_bits]`.
+            if name == "__bin_concat" && args.len() == 1 {
+                let xs = emit_expr(em, b, &args[0])?;
+                let res = (|| -> Result<u32, easy_lang_ir::SsaError> {
+                    let n = b.coll_op(easy_lang_ir::CollOp::Len, &[xs]);
+                    let zero = b.const_i64(0);
+                    let acc = b.coll_op(easy_lang_ir::CollOp::NewList, &[zero, zero]);
+                    b.define("__bc_acc", acc);
+                    b.define("__bc_xs", xs);
+                    b.define("__bc_i", zero);
+                    b.while_loop(
+                        |bb| { let i = bb.load("__bc_i")?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__bc_i")?;
+                            let xsv = bb.load("__bc_xs")?;
+                            let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[xsv, i]);
+                            let xl = bb.coll_op(easy_lang_ir::CollOp::Len, &[x]);
+                            let two = bb.const_i64(2);
+                            let is_pair = bb.bin(BinOp::Eq, xl, two);
+                            let z0 = bb.const_i64(0);
+                            let o0 = bb.const_i64(1);
+                            let eight = bb.const_i64(8);
+                            let m255 = bb.const_i64(255);
+                            let val = bb.if_else_value(is_pair,
+                                |bb2| Ok(bb2.coll_op(easy_lang_ir::CollOp::ListGet, &[x, z0])),
+                                |bb2| Ok(bb2.bin(BinOp::BitAnd, x, m255)),
+                            )?;
+                            let bits = bb.if_else_value(is_pair,
+                                |bb2| Ok(bb2.coll_op(easy_lang_ir::CollOp::ListGet, &[x, o0])),
+                                |bb2| Ok(eight),
+                            )?;
+                            let accv = bb.load("__bc_acc")?;
+                            let av = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[accv, z0]);
+                            let ab = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[accv, o0]);
+                            let shv = bb.bin(BinOp::Shl, av, bits);
+                            let nv = bb.bin(BinOp::BitOr, shv, val);
+                            let nb = bb.bin(BinOp::Add, ab, bits);
+                            let na = bb.coll_op(easy_lang_ir::CollOp::NewList, &[nv, nb]);
+                            bb.define("__bc_acc", na);
+                            let i2 = bb.bin(BinOp::Add, i, o0);
+                            bb.define("__bc_i", i2);
+                            Ok(())
+                        },
+                    )?;
+                    Ok(b.load("__bc_acc")?)
+                })().map_err(|e| alloc::format!("{}", e))?;
+                return Ok(res);
             }
             // `__tuple(a, b, ...)` — a tuple is a small list in this demo subset.
             if name == "__tuple" {

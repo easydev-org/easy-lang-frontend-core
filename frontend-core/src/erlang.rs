@@ -62,6 +62,19 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
             continue;
         }
         // atoms: lowercase-start ident (Erlang atoms), or quoted 'atom'
+        // quoted atom `'EXIT'` / `'DOWN'` (may contain uppercase and underscores)
+        if c == '\'' {
+            i += 1;
+            let mut s = String::new();
+            while i < b.len() && b[i] != '\'' {
+                if b[i] == '\\' && i + 1 < b.len() { i += 1; }
+                s.push(b[i]); i += 1;
+            }
+            if i >= b.len() { return Err("erl: unterminated atom".into()); }
+            i += 1;
+            out.push(Tok::Atom(s));
+            continue;
+        }
         if c.is_lowercase() || c == '_' {
             let mut s = String::new();
             while i < b.len() && (b[i].is_alphanumeric() || b[i] == '_' || b[i] == '@' || (b[i] == ':' && i + 1 < b.len() && (b[i + 1].is_lowercase() || b[i + 1] == '_'))) { s.push(b[i]); i += 1; }
@@ -865,6 +878,70 @@ impl P {
             let mut parts: Vec<(Expr, i64)> = Vec::new();
             while !self.at_op(">>") && self.peek().is_some() {
                 let e = self.expr()?;
+                // Binary comprehension `[[ E || Pat <- Bin ]]` / list comprehension inside
+                // `<< E || Pat <- List >>`: the first expression is followed by `||`.
+                if self.at_op("||") && parts.is_empty() {
+                    self.i += 1;
+                    let mut gen: Option<(LambdaPat, Expr)> = None;
+                    let mut filters: Vec<Expr> = Vec::new();
+                    loop {
+                        let save = self.i;
+                        // Binary chunk generator pattern `<<X>>` / `<<X:8>>`.
+                        if self.at_op("<<") {
+                            self.i += 1;
+                            let pv = match self.bump() {
+                                Some(Tok::Id(v)) => if v == "_" { LambdaPat::Wild } else { LambdaPat::Bind(v) },
+                                Some(Tok::Atom(a)) => LambdaPat::Lit(Expr::Str(a)),
+                                _ => LambdaPat::Wild,
+                            };
+                            if self.at_op(":") { self.i += 1; if matches!(self.peek(), Some(Tok::Num(_))) { self.i += 1; } }
+                            if self.at_op(">>") { self.i += 1; }
+                            if self.at_op("<-") || self.at_op("<=") {
+                                self.i += 1;
+                                let src = self.expr()?;
+                                gen = Some((pv, src));
+                                if self.at_op(",") { self.i += 1; continue; }
+                                break;
+                            }
+                            self.i = save;
+                        }
+                        if matches!(self.peek(), Some(Tok::Id(_)) | Some(Tok::Atom(_))) {
+                            let pat = match self.bump() {
+                                Some(Tok::Id(v)) => if v == "_" { LambdaPat::Wild } else { LambdaPat::Bind(v) },
+                                Some(Tok::Atom(a)) => LambdaPat::Lit(Expr::Str(a)),
+                                _ => LambdaPat::Wild,
+                            };
+                            if self.at_op("<-") {
+                                self.i += 1;
+                                let src = self.expr()?;
+                                gen = Some((pat, src));
+                                if self.at_op(",") { self.i += 1; continue; }
+                                break;
+                            }
+                            self.i = save;
+                        }
+                        filters.push(self.expr()?);
+                        if self.at_op(",") { self.i += 1; continue; }
+                        break;
+                    }
+                    self.expect_op(">>")?;
+                    let (pat, src) = gen.ok_or_else(|| String::from("erl: binary comprehension needs a generator"))?;
+                    let item = Expr::Var(String::from("__bi"));
+                    // Each generated element is a binary chunk: build the mapped element expr
+                    // using a multi-clause lambda over the pattern, and collect chunks with
+                    // `__bin_concat`.
+                    let mut body = e;
+                    // In Erlang `<< X || <<X>> <= <<1,2,3>> >>`: the value expression (first) is
+                    // usually just `X`; wrap with chunk construction if it yields an int.
+                    for c in filters.into_iter().rev() {
+                        body = Expr::Call(String::from("__ternary"), alloc::vec![c, body, Expr::Int(0)]);
+                    }
+                    let map_lam = Expr::LambdaCases(alloc::vec![(pat, alloc::vec![Stmt::Return(body)])]);
+                    let iter_src = Expr::Call(String::from("__bin_iter"), alloc::vec![src]);
+                    let mapped = Expr::Call(String::from("lists:map"), alloc::vec![map_lam, iter_src]);
+                    let _ = item;
+                    return Ok(Expr::Call(String::from("__bin_concat"), alloc::vec![mapped]));
+                }
                 let w = if self.at_op(":") {
                     self.i += 1;
                     match self.bump() { Some(Tok::Num(n)) => n, _ => 8 }
