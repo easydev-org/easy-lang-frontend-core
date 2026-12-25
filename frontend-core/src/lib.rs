@@ -5872,7 +5872,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             "__zeros" | "__mdzeros" | "listOf" | "mutableListOf" | "arrayListOf" => RecvKind::List,
             "flowOf" | "__flow_of" | "__flow_build" | "emptyFlow" | "__new_emptyFlow" => RecvKind::List,
             "mapOf" | "mutableMapOf" | "hashMapOf" | "linkedMapOf" | "__new_Map" | "__typed_map" => RecvKind::Dict,
-            "__typed_set" | "__typed_list" => RecvKind::List,
+            "__typed_set" | "__typed_list" | "__range" | "__range_step" | "__down_to" | "__until" => RecvKind::List,
             "__mirror_members" | "__mirror_instance_members" | "keys" | "Keys" => RecvKind::Dict,
             "__mirror_class_symbol" | "__mirror_get_name" | "Symbol" | "__symbol_lit" => RecvKind::Str,
             "Object.keys" | "Object.values" | "Object.entries" | "Array.from" => RecvKind::List,
@@ -5906,7 +5906,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             | "split" | "Split" | "splitlines" | "toSet" | "toList" | "reversed"
             | "Where" | "Select" | "Sum" | "First" | "Last" | "Count" | "Any" | "All" | "Aggregate" | "aggregate" | "Fold" | "fold"
             | "asFlow" | "onEach" | "onStart" | "onCompletion" | "distinctUntilChanged" | "single" | "singleOrNull"
-            | "firstOrNull" | "lastOrNull" | "flatMapConcat" | "flatMapMerge" | "zip" | "chunked" | "scan" | "runningFold"
+            | "firstOrNull" | "lastOrNull" | "flatMapConcat" | "flatMapMerge" | "zip" | "chunked" | "scan" | "runningFold" | "sortedByDescending" | "maxOrNull" | "minOrNull" | "windowed" | "max" | "min"
             | "collectIndexed" | "collect" | "emptyFlow" | "reduce" | "catch" | "flowOn" | "conflate"
             | "firstOrNull" | "toMutableList" | "toTypedArray" | "deferred" | "expand" => RecvKind::List,
             _ => RecvKind::Unknown,
@@ -9798,9 +9798,99 @@ fn emit_builtin_method(
                     return Ok(Some(res2));
                 }
                 "stream" | "toList" | "asReversed" => return Ok(Some(recv)),
+                "max" | "maxOrNull" if av.is_empty() => {
+                    let z = b.const_i64(0);
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let has = b.bin(BO::Gt, n, z);
+                    let mx = b.builtin(B::MaxList, &[recv], Ty::I64);
+                    return Ok(Some(b.if_else_value(has, |_| Ok(mx), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "min" | "minOrNull" if av.is_empty() => {
+                    let z = b.const_i64(0);
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let has = b.bin(BO::Gt, n, z);
+                    let mn = b.builtin(B::MinList, &[recv], Ty::I64);
+                    return Ok(Some(b.if_else_value(has, |_| Ok(mn), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "windowed" if av.len() == 1 || av.len() == 2 => {
+                    // Kotlin `xs.windowed(size[, step])`: sliding windows as nested lists.
+                    let size = av[0];
+                    let step = if av.len() == 2 { av[1] } else { b.const_i64(1) };
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    b.define("__wd_i", zero);
+                    b.define("__wd_out", out);
+                    b.while_loop(
+                        |bb| { let i = bb.load("__wd_i").map_err(|e| alloc::format!("{}", e))?; let end = bb.bin(BO::Add, i, size); Ok(bb.bin(BO::Le, end, n)) },
+                        |bb| {
+                            let i = bb.load("__wd_i").map_err(|e| alloc::format!("{}", e))?;
+                            let end = bb.bin(BO::Add, i, size);
+                            let win = bb.coll_op(CollOp::Slice, &[recv, i, end]);
+                            let cur = bb.load("__wd_out").map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.builtin(B::Append, &[cur, win], Ty::Unit);
+                            bb.define("__wd_out", nx);
+                            let i2 = bb.bin(BO::Add, i, step);
+                            bb.define("__wd_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load("__wd_out").map_err(|e| alloc::format!("{}", e))?));
+                }
+                "zip" if av.len() == 1 && matches!(margs.first(), Some(Expr::List(_) | Expr::Var(_) | Expr::Call(..))) && !matches!(margs.first(), Some(Expr::Lambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_))) => {
+                    // Kotlin `a.zip(b)` without transform: list of Pair(first, second) records.
+                    let other = av[0];
+                    let na = b.coll_op(CollOp::Len, &[recv]);
+                    let nb = b.coll_op(CollOp::Len, &[other]);
+                    let lt_ab = b.bin(BO::Lt, na, nb);
+                    let min_n = b.if_else_value(lt_ab, |_| Ok(na), |_| Ok(nb)).map_err(|e| alloc::format!("{}", e))?;
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let an = alloc::format!("__z2_a_{}", b.block_count());
+                    let bn = alloc::format!("__z2_b_{}", b.block_count());
+                    let on = alloc::format!("__z2_o_{}", b.block_count());
+                    b.define("__z2_i", zero);
+                    b.define(&an, recv);
+                    b.define(&bn, other);
+                    b.define(&on, out);
+                    let anc = an.clone(); let bnc = bn.clone(); let onc = on.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__z2_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, min_n)) },
+                        |bb| {
+                            let i = bb.load("__z2_i").map_err(|e| alloc::format!("{}", e))?;
+                            let avv = bb.load(&anc).map_err(|e| alloc::format!("{}", e))?;
+                            let bvv = bb.load(&bnc).map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[avv, i]);
+                            let y = bb.coll_op(CollOp::ListGet, &[bvv, i]);
+                            let pair = bb.coll_op(CollOp::NewList, &[x, y]);
+                            let cur = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.builtin(B::Append, &[cur, pair], Ty::Unit);
+                            bb.define(&onc, nx);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__z2_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                }
                 "joinToString" => {
-                    // Kotlin 1-arg `joinToString(separator)`; `joinToString()` uses ", ".
-                    if av.len() == 1 { return Ok(Some(b.builtin(B::Join, &[av[0], recv], Ty::Str))); }
+                    // Kotlin `joinToString([separator][, transform])`: separator defaults to ",";
+                    // an optional transform lambda is applied to each element.
+                    let sep = if av.len() >= 1 { av[0] } else { b.const_str(",") };
+                    let xform: Option<u32> = if margs.len() >= 2 && matches!(margs[1], Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_)) {
+                        Some(emit_expr(em, b, &margs[1])?)
+                    } else { None };
+                    let elems = if let Some(f) = xform {
+                        emit_array_method(em, b, "map", recv, f)?
+                    } else { recv };
+                    return Ok(Some(b.builtin(B::Join, &[sep, elems], Ty::Str)));
+                }
+                "sortedByDescending" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let sorted = emit_builtin_method(em, b, RecvKind::List, "OrderBy", recv, recv_expr, av, margs)?;
+                    if let Some(v) = sorted { return Ok(Some(b.builtin(B::Reversed, &[v], Ty::Unit))); }
                     return Ok(None);
                 }
                 "sort" | "Sort" | "sorted" => {
