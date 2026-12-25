@@ -11343,7 +11343,15 @@ fn when_chain(em: &Emitter, b: &mut FnBuilder, items: &[Expr], default: &Expr, r
     }
     let pat_e = &items[1 + idx * 2];
     let arm_e = &items[2 + idx * 2];
-    let cond = if let Expr::Call(cn, ca) = pat_e {
+    // A boolean pattern (relational/`and`/`or` condition over the subject) is used directly as
+    // the arm guard; an equality pattern compares the subject against the pattern value.
+    let is_bool_pat = matches!(pat_e, Expr::Bin(op, ..) if matches!(op, BinOp::Gt | BinOp::Ge | BinOp::Lt | BinOp::Le | BinOp::And | BinOp::Or | BinOp::Eq | BinOp::Ne))
+        || matches!(pat_e, Expr::Not(_));
+    let cond = if is_bool_pat {
+        let cv = emit_expr(em, b, pat_e)?;
+        let z0 = b.const_i64(0);
+        b.bin(BinOp::Ne, cv, z0)
+    } else if let Expr::Call(cn, ca) = pat_e {
         if cn == "__cond" && ca.len() == 1 {
             let cv = emit_expr(em, b, &ca[0])?;
             let z = b.const_i64(0);

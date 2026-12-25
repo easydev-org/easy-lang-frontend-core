@@ -383,7 +383,7 @@ fn tokenize_with(src: &str, interp: bool, dart_single: bool) -> Result<Vec<Tk>, 
 /// Parse `src` with the given surface `Syntax` into a `easy_frontend_core::Ast`.
 pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     let toks = tokenize_with(src, syn.kotlin || syn.dart, syn.dart)?;
-    let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(), cur_class: String::new(), static_fields: Vec::new(), const_names: Vec::new(), cur_defaults: Vec::new(), mixins: alloc::collections::BTreeMap::new(), pending_mixins: Vec::new(), fn_names: alloc::collections::BTreeSet::new(), proto_methods: Vec::new(), pending_structs: Vec::new(), sealed_names: Vec::new(), sealed_whens: Vec::new(), declared_var_types: alloc::collections::BTreeMap::new(), async_names: Vec::new(), dart_typedefs: alloc::collections::BTreeMap::new(), class_tparams: alloc::collections::BTreeMap::new(), cur_tparams: Vec::new(), ann_decls: Vec::new(), ann_uses: Vec::new(), pending_anns: Vec::new(), dart_struct_current: None, dart_struct_union: false, dart_struct_fields: Vec::new(), dart_structs: alloc::collections::BTreeMap::new() };
+    let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(), cur_class: String::new(), cur_switch_scrut: None, static_fields: Vec::new(), const_names: Vec::new(), cur_defaults: Vec::new(), mixins: alloc::collections::BTreeMap::new(), pending_mixins: Vec::new(), fn_names: alloc::collections::BTreeSet::new(), proto_methods: Vec::new(), pending_structs: Vec::new(), sealed_names: Vec::new(), sealed_whens: Vec::new(), declared_var_types: alloc::collections::BTreeMap::new(), async_names: Vec::new(), dart_typedefs: alloc::collections::BTreeMap::new(), class_tparams: alloc::collections::BTreeMap::new(), cur_tparams: Vec::new(), ann_decls: Vec::new(), ann_uses: Vec::new(), pending_anns: Vec::new(), dart_struct_current: None, dart_struct_union: false, dart_struct_fields: Vec::new(), dart_structs: alloc::collections::BTreeMap::new() };
     let mut ast = Ast::new().with_memory(syn.memory).with_types(syn.types).with_generics(syn.generics);
     ast.host_jvm = syn.host_jvm;
     ast.host_clr = syn.host_clr;
@@ -891,7 +891,7 @@ fn expr_path(e: &Expr) -> alloc::string::String {
     }
 }
 
-struct P { t: Vec<Tk>, i: usize, syn: Syntax, in_method: bool, no_brace_lit: bool, cur_fields: Vec<String>, cur_locals: Vec<String>, enums: Vec<(String, Vec<String>)>, cur_class: String, static_fields: Vec<(String, String)>, const_names: Vec<String>, cur_defaults: Vec<Option<Expr>>, mixins: alloc::collections::BTreeMap<String, Vec<Func>>, pending_mixins: Vec<Func>, fn_names: alloc::collections::BTreeSet<String>, proto_methods: Vec<(String, String, Expr)>, pending_structs: Vec<StructDecl>, sealed_names: Vec<String>, sealed_whens: Vec<(String, Vec<String>)>, declared_var_types: alloc::collections::BTreeMap<String, String>, async_names: Vec<String>, dart_typedefs: alloc::collections::BTreeMap<String, (String, Vec<String>)>, class_tparams: alloc::collections::BTreeMap<String, Vec<String>>, cur_tparams: Vec<String>, ann_decls: Vec<crate::AnnDecl>, ann_uses: Vec<crate::AnnUse>, pending_anns: Vec<(String, Vec<(String, crate::AnnValue)>)>, dart_struct_current: Option<String>, dart_struct_union: bool, dart_struct_fields: Vec<(String, String)>, dart_structs: alloc::collections::BTreeMap<String, (bool, Vec<(String, String)>)> }
+struct P { t: Vec<Tk>, i: usize, syn: Syntax, in_method: bool, no_brace_lit: bool, cur_fields: Vec<String>, cur_locals: Vec<String>, enums: Vec<(String, Vec<String>)>, cur_class: String, cur_switch_scrut: Option<Expr>, static_fields: Vec<(String, String)>, const_names: Vec<String>, cur_defaults: Vec<Option<Expr>>, mixins: alloc::collections::BTreeMap<String, Vec<Func>>, pending_mixins: Vec<Func>, fn_names: alloc::collections::BTreeSet<String>, proto_methods: Vec<(String, String, Expr)>, pending_structs: Vec<StructDecl>, sealed_names: Vec<String>, sealed_whens: Vec<(String, Vec<String>)>, declared_var_types: alloc::collections::BTreeMap<String, String>, async_names: Vec<String>, dart_typedefs: alloc::collections::BTreeMap<String, (String, Vec<String>)>, class_tparams: alloc::collections::BTreeMap<String, Vec<String>>, cur_tparams: Vec<String>, ann_decls: Vec<crate::AnnDecl>, ann_uses: Vec<crate::AnnUse>, pending_anns: Vec<(String, Vec<(String, crate::AnnValue)>)>, dart_struct_current: Option<String>, dart_struct_union: bool, dart_struct_fields: Vec<(String, String)>, dart_structs: alloc::collections::BTreeMap<String, (bool, Vec<(String, String)>)> }
 
 impl P {
     /// Parse a sequence of `@Name` / `@Name(args...)` annotations at the current position
@@ -1639,6 +1639,33 @@ impl P {
         Ok(StructDecl { name, tparams: Vec::new(), base, ifaces: Vec::new(), fields, methods })
     }
 
+    /// C# relational pattern `> 10`, `>= 3`, `< 5`, `<= 2`, optionally combined with `and`/`or`
+    /// and a leading `not`. Returns a boolean expression over `scrut` (the switch subject passed
+    /// via `self.cur_switch_scrut`), or None when the next token is not a relational operator.
+    fn csharp_relational_pat(&mut self) -> Option<Expr> {
+        let mut neg = false;
+        if matches!(self.peek(), Tk::Id(w) if w == "not") { self.i += 1; neg = true; }
+        let scrut = self.cur_switch_scrut.clone()?;
+        let op = match self.peek() { Tk::Op(o) if matches!(*o, ">" | ">=" | "<" | "<=") => *o, _ => { if neg { self.i -= 1; } return None; } };
+        self.i += 1;
+        let rhs = match self.mul() { Ok(v) => v, Err(_) => return None };
+        let bop = match op { ">" => BinOp::Gt, ">=" => BinOp::Ge, "<" => BinOp::Lt, _ => BinOp::Le };
+        let mut cond = Expr::Bin(bop, Box::new(scrut.clone()), Box::new(rhs));
+        loop {
+            if matches!(self.peek(), Tk::Id(w) if w == "and" || w == "or") {
+                let is_and = matches!(self.peek(), Tk::Id(w) if w == "and");
+                self.i += 1;
+                // right-hand side: another relational or equality pattern literal
+                let next_scrut = scrut.clone();
+                let rhs2 = if let Tk::Op(o) = self.peek() { if matches!(*o, ">" | ">=" | "<" | "<=") { let o2 = *o; self.i += 1; let r = self.mul().ok()?; let b2 = match o2 { ">" => BinOp::Gt, ">=" => BinOp::Ge, "<" => BinOp::Lt, _ => BinOp::Le }; Expr::Bin(b2, Box::new(next_scrut), Box::new(r)) } else { self.mul().ok()? } } else { self.mul().ok()? };
+                cond = Expr::Bin(if is_and { BinOp::And } else { BinOp::Or }, Box::new(cond), Box::new(rhs2));
+                continue;
+            }
+            break;
+        }
+        if neg { Some(Expr::Not(Box::new(cond))) } else { Some(cond) }
+    }
+
     fn parse_class(&mut self) -> Result<StructDecl, String> {
         self.i += 1;
         let name = self.ident()?;
@@ -2234,8 +2261,9 @@ impl P {
                     self.i += 1;
                     while matches!(self.peek(), Tk::Id(_)) || self.at_op(",") || self.at_op(".") { self.i += 1; }
                 }
-                // Dart arrow member method `int twice() => x * 2;`
-                if self.syn.dart && self.at_op("=>") {
+                // Dart arrow member method `int twice() => x * 2;` and C# expression-bodied
+                // member `static int F(int x) => x switch { ... };`.
+                if (self.syn.dart || self.syn.host_clr) && self.at_op("=>") {
                     self.i += 1;
                     let prev_cf = core::mem::replace(&mut self.cur_fields, fields.iter().map(|(n, _t): &(String, Ty)| n.clone()).collect());
                     let prev_loc = core::mem::replace(&mut self.cur_locals, params.iter().map(|(n, _)| n.clone()).collect());
@@ -2245,7 +2273,7 @@ impl P {
                     self.cur_locals = prev_loc;
                     let body = alloc::vec![Stmt::Return(expr)];
                     self.fn_names.insert(mname.clone());
-                methods.push(Func { name: mname, tparams: Vec::new(), params, ret: if ret == Ty::Unit { mt } else { ret }, body, is_static, is_export: false, defaults: Vec::new() });
+                    methods.push(Func { name: mname, tparams: Vec::new(), params, ret: if ret == Ty::Unit { mt } else { ret }, body, is_static, is_export: false, defaults: Vec::new() });
                     continue;
                 }
                 // Scala member methods: `def f(x): T = { body }` — consume a `=` before `{`.
@@ -4820,6 +4848,7 @@ impl P {
                 self.i += 1;
                 self.eat_op("{")?;
                 let scrut = e.clone();
+                self.cur_switch_scrut = Some(scrut.clone());
                 let mut pairs: Vec<Expr> = alloc::vec![scrut];
                 let mut default: Option<Expr> = None;
                 while !self.at_op("}") && !matches!(self.peek(), Tk::Eof) {
@@ -4832,7 +4861,14 @@ impl P {
                         default = Some(self.expr()?);
                     } else {
                         self.no_brace_lit = true;
-                        let pat = self.expr()?;
+                        // Relational pattern `> 10` => `scrut > 10`; `not ...` / `and` / `or`
+                        // combinations are built from the scrutinee expression `e`.
+                        let pat = if let Some(rel) = self.csharp_relational_pat() {
+                            rel
+                        } else {
+                            let p0 = self.expr()?;
+                            p0
+                        };
                         self.no_brace_lit = false;
                         if self.at_op("=>") { self.i += 1; }
                         let val = self.expr()?;
@@ -4841,6 +4877,7 @@ impl P {
                     }
                     if self.at_op(",") { self.i += 1; } else { break; }
                 }
+                self.cur_switch_scrut = None;
                 self.eat_op("}")?;
                 let def = default.unwrap_or(Expr::Int(0));
                 e = Expr::Call(alloc::string::String::from("__switchv"), alloc::vec![Expr::List(pairs), def]);
