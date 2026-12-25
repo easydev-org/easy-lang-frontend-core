@@ -1826,6 +1826,7 @@ impl P {
                 self.cur_fields = prev_cf;
                 self.cur_locals = prev_loc;
                 let real_name = if mname == "constructor" { String::from("__ctor") } else { mname.clone() };
+                if is_static && real_name != "__ctor" { self.static_fields.push((name.clone(), real_name.clone())); }
                 self.fn_names.insert(mname.clone());
                 methods.push(Func { name: real_name, tparams: Vec::new(), params, ret, body, is_static, is_export: false, defaults: Vec::new() });
                 let _ = ret;
@@ -1959,6 +1960,7 @@ impl P {
                 let prev_cf = core::mem::replace(&mut self.cur_fields, fields.iter().map(|(n, _t): &(String, Ty)| n.clone()).collect());
                 let body = self.parse_block_body()?;
                 self.cur_fields = prev_cf;
+                self.static_fields.push((name.clone(), String::from("__static_init")));
                 methods.push(Func { name: String::from("__static_init"), tparams: Vec::new(), params: Vec::new(), ret: Ty::Unit, body, is_static: true, is_export: false, defaults: Vec::new() });
                 continue;
             }
@@ -2107,9 +2109,15 @@ impl P {
                 if self.at_op(";") { self.i += 1; }
                 // Store as a field plus a synthetic `__fieldinit` method body entry: the class
                 // initializer runs at construction. Keep the initializer expression in a field
-                // initializer list on the StructDecl (see `field_inits`).
+                // initializer list on the StructDecl (see `field_inits`). Static fields (JS
+                // `static x = 5`) live on the shared per-class object instead.
                 fields.push((nm.clone(), Ty::I64));
-                field_inits.push((nm, init));
+                if is_static {
+                    self.static_fields.push((name.clone(), nm.clone()));
+                    static_inits.push((nm, init));
+                } else {
+                    field_inits.push((nm, init));
+                }
                 continue;
             }
             // member: Type name ( `(` => method, else field )

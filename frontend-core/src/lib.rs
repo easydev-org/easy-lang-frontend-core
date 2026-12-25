@@ -2553,12 +2553,15 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
             let mut pre: Vec<Stmt> = Vec::new();
             let main_cls = em.structs.iter().find(|(_, sd)| sd.methods.iter().any(|m| m.is_static && (m.name == "main" || m.name == "Main"))).map(|(c, _)| c.clone());
             for cls in &ast.static_init_classes {
-                let nm = if main_cls.as_ref().map(|s| s.as_str()) == Some(cls) { String::from("this") } else { alloc::format!("__static_{}", cls) };
-                pre.push(Stmt::Let(nm, None, Expr::Call(alloc::format!("__new_{}", cls), Vec::new())));
+                let nm = alloc::format!("__static_{}", cls);
+                pre.push(Stmt::Let(nm.clone(), None, Expr::Call(alloc::format!("__new_{}", cls), Vec::new())));
+                if main_cls.as_ref().map(|s| s.as_str()) == Some(cls) {
+                    pre.push(Stmt::Let(String::from("this"), None, Expr::Var(nm)));
+                }
             }
             for (fname, _) in &static_inits {
                 let cls = fname.strip_suffix("____static_init").unwrap_or(fname);
-                let nm = if main_cls.as_ref().map(|s| s.as_str()) == Some(cls) { String::from("this") } else { alloc::format!("__static_{}", cls) };
+                let nm = alloc::format!("__static_{}", cls);
                 pre.push(Stmt::ExprStmt(Expr::Call(fname.clone(), alloc::vec![Expr::Var(nm)])));
             }
             pre.extend(core::mem::take(&mut mf.body));
@@ -10145,6 +10148,20 @@ fn emit_array_method(em: &Emitter, b: &mut FnBuilder, which: &str, xs: u32, f: u
     b.load("__am_out").map_err(|e| alloc::format!("{}", e))
 }
 
+/// The shared per-class static object for class `cls` (JS/Python static fields & methods):
+/// prefer the `__static_<cls>` local, then `this` when emitting a method of the same class,
+/// else allocate and bind one.
+fn static_obj_of(em: &Emitter, b: &mut FnBuilder, cls: &str) -> Result<u32, String> {
+    if let Ok(v) = b.load(&alloc::format!("__static_{}", cls)) { return Ok(v); }
+    if *em.cur_class.borrow() == cls {
+        if let Ok(v) = b.load("this") { return Ok(v); }
+    }
+    let flds: Vec<&str> = em.structs.get(cls).map(|sd| sd.fields.iter().map(|(n, _)| n.as_str()).collect()).unwrap_or_default();
+    let sv = b.new_obj(&flds);
+    b.define(&alloc::format!("__static_{}", cls), sv);
+    Ok(sv)
+}
+
 fn emit_func(em: &Emitter, f: &Func) -> Result<easy_lang_ir::Func, String> {
     *em.current_fn.borrow_mut() = f.name.clone();
     em.var_types.borrow_mut().clear();
@@ -10222,6 +10239,9 @@ fn emit_func(em: &Emitter, f: &Func) -> Result<easy_lang_ir::Func, String> {
             _ => entry_cls.clone(),
         };
         if let Some(cls) = cls_opt {
+            if em.static_classes.iter().any(|c| c == &cls) && f.params.iter().any(|(n, _)| n == "this") {
+                if let Ok(sv) = b.load("this") { b.define(&alloc::format!("__static_{}", cls), sv); }
+            }
             if em.static_classes.iter().any(|c| c == &cls) && !f.params.iter().any(|(n, _)| n == "this") {
                 // The entry `main` of the class receives its static-fields object as `this` from
                 // the prelude; other static methods use `__static_<Class>` / the caller's `this`.
@@ -10235,6 +10255,7 @@ fn emit_func(em: &Emitter, f: &Func) -> Result<easy_lang_ir::Func, String> {
                         sv
                     }
                 };
+                b.define(&alloc::format!("__static_{}", cls), sv);
                 b.define("this", sv);
             }
         }
@@ -10679,6 +10700,18 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             }
         }
         Stmt::FieldAssign(a, fname, v) => {
+            // Static field write through the class name: `A.x = v` updates the shared per-class
+            // static object `__static_A`.
+            if let Expr::Var(cls) = a {
+                if em.static_classes.iter().any(|c| c == cls)
+                    && em.structs.get(cls).map(|sd| sd.fields.iter().any(|(f, _)| f == fname)).unwrap_or(false)
+                {
+                    let sv = static_obj_of(em, b, cls)?;
+                    let val = emit_expr(em, b, v)?;
+                    b.obj_set(sv, fname, val);
+                    return Ok(());
+                }
+            }
             if em.dart && fname == "value" {
                 if let Some(kind) = dart_ptr_kind(em, a) {
                     let ptr = emit_expr(em, b, a)?;
@@ -20011,6 +20044,23 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
         Expr::Method(recv, mname, margs) => {
+            // Static method call through the class name: `A.m(...)` -> `A__m(...)` with the
+            // shared per-class static object as its hidden receiver.
+            if let Expr::Var(cls) = &**recv {
+                if em.static_classes.iter().any(|c| c == cls) {
+                    let key = alloc::format!("{}__{}", cls, mname);
+                    if let Some(&fi) = em.fns.get(&key) {
+                        let mut ca: Vec<u32> = Vec::new();
+                        let has_this = em.funcs.get(fi as usize).map(|g| g.params.first().map(|(n, _)| n == "this").unwrap_or(false)).unwrap_or(false);
+                        if has_this && !matches!(em.funcs.get(fi as usize), Some(g) if g.name.ends_with("____static_init") || g.name == "main") {
+                            ca.push(static_obj_of(em, b, cls)?);
+                        }
+                        for a in margs { ca.push(emit_expr(em, b, a)?); }
+                        let rt = ret_ty_of(em, fi);
+                        return Ok(b.call(fi, &ca, rt));
+                    }
+                }
+            }
             // `Object.wait()` / `wait(ms)` / `notify()` / `notifyAll()` on a lock object: real
             // condition-variable operations on the object's monitor (jamo and komo share the
             // same B::KtMonitorWait / KtMonitorNotify builtins).
@@ -21572,6 +21622,16 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
         Expr::Field(a, fname) => {
+            // Static field access through the class name: `A.x` reads the shared per-class
+            // static object `__static_A`.
+            if let Expr::Var(cls) = &**a {
+                if em.static_classes.iter().any(|c| c == cls)
+                    && em.structs.get(cls).map(|sd| sd.fields.iter().any(|(f, _)| f == fname)).unwrap_or(false)
+                {
+                    let sv = static_obj_of(em, b, cls)?;
+                    return Ok(b.obj_get(sv, fname));
+                }
+            }
             // C# tuple element properties `t.Item1`, `t.Item2`, ... on a tuple value (a list in
             // this subset): index the tuple by the 1-based item number.
             if em.host_clr {
