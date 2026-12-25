@@ -511,6 +511,9 @@ struct Emitter {
     /// Variables bound to an object-literal record (`const o = {a:1}`), used by `Object.keys/
     /// values` on the variable (records are not runtime dictionaries).
     obj_literal_aliases: core::cell::RefCell<BTreeMap<String, Expr>>,
+    /// Variables bound to a dictionary literal (`new Dictionary<string,int> { {"a",1} }` / `{k: v}`)
+    /// — indexed via CollOp::DictGet rather than a hosted CLR Dictionary get_Item.
+    dict_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
     /// Kotlin: whether a coroutine scheduler is present (for Thread.currentThread/coroutineContext).
     kotlin_sched_used: core::cell::Cell<bool>,
     /// Kotlin: variable names known to hold atomic boxes / lazy holders across function bodies
@@ -721,6 +724,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         jamo_iter_src: core::cell::RefCell::new(BTreeMap::new()),
         struct_field_classes: ast.struct_field_classes.clone(),
         obj_literal_aliases: core::cell::RefCell::new(BTreeMap::new()),
+        dict_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         kotlin_sched_used: core::cell::Cell::new(false),
         kotlin_atomic_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         kt_state_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
@@ -9847,24 +9851,53 @@ fn emit_linq(b: &mut FnBuilder, xs: u32, wf: u32, sf: u32) -> Result<u32, String
 /// `JSON.parse(str)`: for a string literal holding a flat JSON object `{"k": v, ...}`, build an
 /// object at compile time; non-literal inputs yield an empty object (demo subset).
 fn emit_json_parse(em: &Emitter, b: &mut FnBuilder, arg: &Expr) -> Result<u32, String> {
+    fn json_val(em: &Emitter, b: &mut FnBuilder, v: &str) -> Result<u32, String> {
+        let v = v.trim();
+        if v.starts_with('{') && v.ends_with('}') {
+            // Nested object: recursively parse its fields.
+            return emit_json_parse(em, b, &Expr::Str(String::from(v)));
+        }
+        if v.starts_with('[') && v.ends_with(']') {
+            // Array literal (recursively parsing elements).
+            let inner = &v[1..v.len() - 1];
+            let mut xs: Vec<u32> = Vec::new();
+            for part in split_json_top(inner) {
+                let part = part.trim();
+                if part.is_empty() { continue; }
+                xs.push(json_val(em, b, part)?);
+            }
+            return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &xs));
+        }
+        let reg = if let Ok(n) = v.parse::<i64>() { b.const_i64(n) }
+            else if let Ok(f) = v.parse::<f64>() { b.const_f64(f) }
+            else if v.starts_with('"') { b.const_str(v.trim_matches('"')) }
+            else if v == "true" { b.const_bool(true) }
+            else if v == "false" { b.const_bool(false) }
+            else if v == "null" { b.const_i64(0) }
+            else { b.const_str(v) };
+        Ok(reg)
+    }
     let mut names: Vec<String> = Vec::new();
     let mut vals: Vec<u32> = Vec::new();
     if let Expr::Str(txt) = arg {
         let t = txt.trim();
         if let Some(inner) = t.strip_prefix('{').and_then(|x| x.strip_suffix('}')) {
-            for part in inner.split(',') {
+            // Split top-level `k: v` pairs (keys may be quoted; values may be nested objects/arrays).
+            for part in split_json_top(inner) {
                 let part = part.trim();
                 if part.is_empty() { continue; }
-                if let Some((k, v)) = part.split_once(':') {
-                    let k = k.trim().trim_matches('"').to_string();
-                    let v = v.trim();
-                    let reg = if let Ok(n) = v.parse::<i64>() {
-                        b.const_i64(n)
-                    } else if v.starts_with('"') {
-                        b.const_str(v.trim_matches('"'))
-                    } else if v == "true" { b.const_bool(true) }
-                    else if v == "false" { b.const_bool(false) }
-                    else { b.const_i64(0) };
+                // Find the first top-level colon.
+                let mut depth = 0i32; let mut in_str = false; let mut colon = None;
+                let pcs: Vec<char> = part.chars().collect();
+                for (i, c) in pcs.iter().enumerate() {
+                    if *c == '"' { in_str = !in_str; continue; }
+                    if in_str { continue; }
+                    match c { '{' | '[' => depth += 1, '}' | ']' => depth -= 1, ':' if depth == 0 => { colon = Some(i); break; }, _ => {} }
+                }
+                if let Some(ci) = colon {
+                    let k = part[..ci].trim().trim_matches('"').to_string();
+                    let vtxt: String = pcs[ci + 1..].iter().collect();
+                    let reg = json_val(em, b, &vtxt)?;
                     names.push(k);
                     vals.push(reg);
                 }
@@ -9875,6 +9908,28 @@ fn emit_json_parse(em: &Emitter, b: &mut FnBuilder, arg: &Expr) -> Result<u32, S
     let obj = b.new_obj(&ns);
     for (n, v) in names.iter().zip(vals.iter()) { b.obj_set(obj, n, *v); }
     Ok(obj)
+}
+
+/// Split a JSON fragment on top-level commas (respecting nested `{}`/`[]` and quoted strings).
+fn split_json_top(s: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    for c in s.chars() {
+        if c == '"' { in_str = !in_str; cur.push(c); continue; }
+        if !in_str {
+            match c {
+                '{' | '[' => depth += 1,
+                '}' | ']' => depth -= 1,
+                ',' if depth == 0 => { out.push(core::mem::take(&mut cur)); continue; }
+                _ => {}
+            }
+        }
+        cur.push(c);
+    }
+    if !cur.trim().is_empty() { out.push(cur); }
+    out
 }
 
 /// Unwrap lazy side-effect layers (`onEach` / `onStart` / `onCompletion`) from a flow receiver
@@ -10231,6 +10286,7 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
     match s {
         Stmt::Let(n, dt, e) => {
             if let Expr::Record(_) = e { em.obj_literal_aliases.borrow_mut().insert(n.clone(), e.clone()); }
+            if matches!(e, Expr::Dict(_)) { em.dict_vars.borrow_mut().insert(n.clone()); }
             // `let x = if c then a else b` -> REAL value branch so only the taken arm runs
             // (recursion-safe). Works for C `? :` and Scala/other value-if alike.
             if let Expr::Call(f, args) = e {
@@ -10345,6 +10401,7 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
         }
         Stmt::Assign(n, e) => {
             if let Expr::Record(_) = e { em.obj_literal_aliases.borrow_mut().insert(n.clone(), e.clone()); }
+            if matches!(e, Expr::Dict(_)) { em.dict_vars.borrow_mut().insert(n.clone()); }
             let mut v = emit_expr(em, b, e)?;
             if em.int_vars.borrow().contains(n) {
                 v = b.as_i32(v);
@@ -15580,6 +15637,23 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // `JSON.parse(str)` — a minimal JSON object/array/int parser for the demo subset:
             // only `{"k": int, ...}` flat objects and integer/string values are recognised.
             if name == "JSON.parse" && args.len() == 1 {
+                // Top-level JSON array literal (`JSON.parse('[1,2,3]')`): build a list directly.
+                if let Expr::Str(txt) = &args[0] {
+                    let t = txt.trim();
+                    if t.starts_with('[') && t.ends_with(']') {
+                        let mut xs: Vec<u32> = Vec::new();
+                        for part in split_json_top(&t[1..t.len() - 1]) {
+                            let part = part.trim();
+                            if part.is_empty() { continue; }
+                            if part.starts_with('{') || part.starts_with('[') { xs.push(emit_json_parse(em, b, &Expr::Str(String::from(part)))?); }
+                            else if let Ok(n) = part.parse::<i64>() { xs.push(b.const_i64(n)); }
+                            else if let Ok(f) = part.parse::<f64>() { xs.push(b.const_f64(f)); }
+                            else if part.starts_with('"') { xs.push(b.const_str(part.trim_matches('"'))); }
+                            else { xs.push(b.const_str(part)); }
+                        }
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &xs));
+                    }
+                }
                 return emit_json_parse(em, b, &args[0]);
             }
             if name == "JSON.stringify" && args.len() == 1 {
@@ -20589,6 +20663,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 }
             }
             // Hosted dictionary read: `d[k]` -> get_Item / Map.get (Kotlin keeps value-model dicts).
+            // A dictionary built from a literal (`new Dictionary<..> { ... }`) lives in the
+            // value-model map representation, so read it with DictGet instead.
+            if em.host_clr {
+                if let Expr::Var(vn) = &**a {
+                    if em.dict_vars.borrow().contains(vn) {
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::DictGet, &[av, iv]));
+                    }
+                }
+            }
             if em.host_clr || (em.host_jvm && !em.kotlin) {
                 if matches!(recv_kind_of(em, a), RecvKind::Dict) {
                     if em.host_clr {

@@ -1031,6 +1031,31 @@ impl P {
                         if self.at_op("?") { self.i += 1; }
                     }
                 }
+                // `using System.Collections.Generic;` directive: skip the qualified namespace to `;`.
+                // (Handled in the statement parser before declaration detection; kept here for
+                // the type-position parser.)
+                // C#/C-family generic type arguments in declarations: `List<int>`, `Dictionary<string,int>`,
+                // `Nullable<int>` (any language with `<>` after a type name in type position).
+                if !self.syn.kotlin && self.at_op("<") {
+                    // Only treat `<` as type arguments when it is followed by a type/predefined id
+                    // and a matching `>` (avoid mistaking `a < b` comparisons in expression context;
+                    // `ty()` is only called in declaration positions).
+                    let mut depth = 0i32;
+                    let mut j = self.i;
+                    while j < self.t.len() {
+                        match &self.t[j] {
+                            Tk::Op("<") => depth += 1,
+                            Tk::Op(">") => { depth -= 1; if depth == 0 { j += 1; break; } }
+                            Tk::Eof => break,
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    if depth == 0 && j > self.i + 1 {
+                        self.i = j;
+                        if self.at_op("?") { self.i += 1; }
+                    }
+                }
                 Ok(t)
             }
             _ => Err("demo: expected type".to_string()),
@@ -5041,6 +5066,48 @@ impl P {
                         }
                     }
                     self.eat_op(")")?;
+                }
+                // C# collection initializer on a `new List<T> { 1, 2, 3 }` / `new Dictionary<K,V>
+                // { {k, v}, ... }` (brace after the constructor, not an anonymous class body).
+                // Parse a balanced brace block; if it looks like element items (literals/calls, or
+                // `{k, v}` pairs) build a list literal / list-of-pairs call, else fall back to the
+                // anonymous-class path below.
+                if self.at_op("{") && self.syn.host_clr && (tyn == "List" || tyn == "HashSet" || tyn == "Dictionary" || tyn == "SortedSet") {
+                    let save = self.i;
+                    self.i += 1;
+                    let mut elems: Vec<Expr> = Vec::new();
+                    let mut ok = true;
+                    while !self.at_op("}") && !matches!(self.peek(), Tk::Eof) {
+                        if self.at_op("{") {
+                            // Dictionary entry `{k, v}` -> pair expression.
+                            self.i += 1;
+                            let mut pair: Vec<Expr> = Vec::new();
+                            while !self.at_op("}") && !matches!(self.peek(), Tk::Eof) {
+                                pair.push(self.expr()?);
+                                if self.at_op(",") { self.i += 1; } else { break; }
+                            }
+                            if pair.len() != 2 || !self.at_op("}") { ok = false; break; }
+                            self.i += 1;
+                            elems.push(Expr::List(pair));
+                        } else {
+                            elems.push(self.expr()?);
+                        }
+                        if self.at_op(",") { self.i += 1; } else if !self.at_op("}") { ok = false; break; }
+                    }
+                    if ok && self.at_op("}") {
+                        self.i += 1;
+                        if tyn == "Dictionary" {
+                            // `new Dictionary<string,int> { {"a", 1}, {"b", 2} }` -> a dict literal.
+                            let mut fs: Vec<(Expr, Expr)> = Vec::new();
+                            let mut dok = true;
+                            for e2 in &elems {
+                                if let Expr::List(p) = e2 { if p.len() == 2 { fs.push((p[0].clone(), p[1].clone())); } else { dok = false; } } else { dok = false; }
+                            }
+                            if dok { return Ok(Expr::Dict(fs)); }
+                        }
+                        return Ok(Expr::List(elems));
+                    }
+                    self.i = save;
                 }
                 // Java anonymous class: `new F() { public int apply(int x) { ... } }` — a
                 // single-method anonymous implementation is semantically a lambda over the
