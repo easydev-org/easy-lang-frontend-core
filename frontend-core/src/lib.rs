@@ -2505,7 +2505,9 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         // by-value aggregates (`struct P p` -> param_types[k] = "P").
         if !f.params.is_empty() {
             let ptys: alloc::vec::Vec<String> = f.params.iter().map(|(pn, _)| {
-                em.var_type_names.get(pn).cloned().unwrap_or_default()
+                em.var_type_names.get(&alloc::format!("__param__{}__{}", f.name, pn))
+                    .or_else(|| em.var_type_names.get(pn))
+                    .cloned().unwrap_or_default()
             }).collect();
             if ptys.iter().any(|t| !t.is_empty()) { func.param_types = ptys; }
         }
@@ -2527,7 +2529,20 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 kind,
                 base: None,
                 ifaces: Vec::new(),
-                fields: sd.fields.iter().map(|(n, t)| (n.clone(), tyref_of(*t))).collect(),
+                fields: sd.fields.iter().map(|(n, t)| {
+                    // Nested aggregate field (`struct Outer { Inner inner; }`): the field's
+                    // semantic type is the named struct type, so backends can inline it by value.
+                    if let Some(cls) = ast.struct_field_classes.get(&sd.name).and_then(|m| m.get(n)) {
+                        if *t == Ty::I64 {
+                            if let Some(&id) = name_to_id.get(cls) {
+                                if ast.structs.iter().any(|s| &s.name == cls) {
+                                    return (n.clone(), TyRef::Named(id));
+                                }
+                            }
+                        }
+                    }
+                    (n.clone(), tyref_of(*t))
+                }).collect(),
                 methods: sd.methods.iter()
                     .filter(|m| m.name != "__ctor" && m.name != "__fieldinit" && m.name != "__static_init")
                     .map(|m| (m.name.clone(), FnSig {
