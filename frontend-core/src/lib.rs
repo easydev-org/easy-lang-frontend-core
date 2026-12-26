@@ -15267,7 +15267,9 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
         let bytes = b.call_extern("ext/jvm/str-bytes(J)J", &[sv], Ty::I64);
         return Ok(Some(b.call_extern("ext/jvm/byte-get(JJ)J", &[bytes, iv], Ty::I64)));
     }
-    if em.dart && mname == "replaceFirst" && margs.len() == 2 {
+    if em.dart && mname == "replaceFirst" && margs.len() == 2
+        && !matches!(margs.first(), Some(Expr::Call(n, _)) if n == "RegExp" || n.starts_with("__new_RegExp"))
+    {
         let sv = emit_expr(em, b, recv)?;
         let pat = emit_expr(em, b, &margs[0])?;
         let rep = emit_expr(em, b, &margs[1])?;
@@ -20542,7 +20544,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 return Ok(b.builtin(easy_lang_ir::B::Str, &[v], Ty::Str));
             }
             // `len(x)` / `x.length()` / `x.size()` — length of a string/list (CollOp::Len).
-            if (name == "len" || name == "length" || name == "size") && args.len() == 1 {
+            if (name == "len" || name == "length" || name == "size") && args.len() == 1
+                && !em.methods.contains_key(name)
+                && receiver_class_of(em, &args[0]).is_none()
+            {
                 let v = emit_expr(em, b, &args[0])?;
                 return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[v]));
             }
@@ -22427,7 +22432,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[av[0]]));
             }
             // String methods on a receiver: `s.upper()` / `s.lower()` and Java/C#/JS spellings.
-            if !av.is_empty() && av.len() == 1 {
+            if !av.is_empty() && av.len() == 1
+                && receiver_class_of(em, &args[0]).is_none()
+                && !em.methods.contains_key(&target)
+            {
                 if target == "upper" || target == "toUpperCase" || target == "ToUpper" { return Ok(b.builtin(easy_lang_ir::B::Upper, &[av[0]], Ty::Str)); }
                 if target == "lower" || target == "toLowerCase" || target == "ToLower" { return Ok(b.builtin(easy_lang_ir::B::Lower, &[av[0]], Ty::Str)); }
                 if target == "length" || target == "Length" { return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[av[0]])); }
