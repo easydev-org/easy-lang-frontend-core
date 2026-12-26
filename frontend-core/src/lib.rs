@@ -21353,8 +21353,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 ).map_err(|e| alloc::format!("{}", e))?;
                 return b.load(&on).map_err(|e| alloc::format!("{}", e));
             }
-            if name == "binary:split" && args.len() == 2 {
-                // `binary:split(Bin, Sep)` -> split bytes at the separator binary.
+            if name == "binary:split" && (args.len() == 2 || args.len() == 3) {
+                // `binary:split(Bin, Sep[, Options])` -> split bytes at the separator binary.
+                // When Options includes the atom `global` ALL occurrences split (otherwise only
+                // the first occurrence; the 2-arg form is equivalent to `[global]` in our note
+                // above? no — Erlang default splits only the first match; `global` splits all).
+                let global_all = if let Some(Expr::List(opts)) = args.get(2) {
+                    opts.iter().any(|o| matches!(o, Expr::Str(s) if s == "global" || s == "trim" || s == "trim_all"))
+                } else { false };
                 let bytes = emit_expr(em, b, &Expr::Call(String::from("__bin_iter"), alloc::vec![args[0].clone()]))?;
                 let sep = emit_expr(em, b, &Expr::Call(String::from("__bin_iter"), alloc::vec![args[1].clone()]))?;
                 let n = b.coll_op(easy_lang_ir::CollOp::Len, &[bytes]);
@@ -21372,14 +21378,31 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 b.define(&curc, emp_u);
                 b.define(&bn, bytes);
                 b.define("__bs_i", zero);
+                let done = alloc::format!("__bs_done_{}", b.block_count());
+                if !global_all {
+                    b.define(&done, zero);
+                }
                 let bnc = bn.clone(); let chc = chunks.clone(); let cur_c = curc.clone();
+                let donec = done.clone();
                 b.while_loop(
                     |bb| { let i = bb.load("__bs_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
                     |bb| {
                         let i = bb.load("__bs_i").map_err(|e| alloc::format!("{}", e))?;
                         let bv = bb.load(&bnc).map_err(|e| alloc::format!("{}", e))?;
                         let byte = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[bv, i]);
-                        let is_sep = bb.bin(BinOp::Eq, byte, sepv);
+                        let is_sepv = bb.bin(BinOp::Eq, byte, sepv);
+                        let is_sep = if global_all { is_sepv } else {
+                            let d = bb.load(&donec).map_err(|e| alloc::format!("{}", e))?;
+                            let z = bb.const_i64(0);
+                            let not_done = bb.bin(BinOp::Eq, d, z);
+                            bb.bin(BinOp::And, is_sepv, not_done)
+                        };
+                        if !global_all {
+                            let onev = bb.const_i64(1);
+                            let always_keep = is_sep;
+                            let nd = bb.if_else_value(always_keep, |_| Ok(onev), |b2| Ok(b2.load(&donec).map_err(|e| alloc::format!("{}", e))?)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&donec, nd);
+                        }
                         let _ = bb.if_else(is_sep, |bb2| {
                             let cur = bb2.load(&cur_c).map_err(|e| alloc::format!("{}", e))?;
                             let ch = bb2.load(&chc).map_err(|e| alloc::format!("{}", e))?;
