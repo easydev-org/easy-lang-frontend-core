@@ -893,6 +893,24 @@ fn expr_path(e: &Expr) -> alloc::string::String {
 
 struct P { t: Vec<Tk>, i: usize, syn: Syntax, in_method: bool, no_brace_lit: bool, cur_fields: Vec<String>, cur_locals: Vec<String>, enums: Vec<(String, Vec<String>)>, cur_class: String, cur_switch_scrut: Option<Expr>, static_fields: Vec<(String, String)>, const_names: Vec<String>, cur_defaults: Vec<Option<Expr>>, mixins: alloc::collections::BTreeMap<String, Vec<Func>>, pending_mixins: Vec<Func>, fn_names: alloc::collections::BTreeSet<String>, proto_methods: Vec<(String, String, Expr)>, pending_structs: Vec<StructDecl>, sealed_names: Vec<String>, sealed_whens: Vec<(String, Vec<String>)>, declared_var_types: alloc::collections::BTreeMap<String, String>, async_names: Vec<String>, dart_typedefs: alloc::collections::BTreeMap<String, (String, Vec<String>)>, class_tparams: alloc::collections::BTreeMap<String, Vec<String>>, cur_tparams: Vec<String>, ann_decls: Vec<crate::AnnDecl>, ann_uses: Vec<crate::AnnUse>, pending_anns: Vec<(String, Vec<(String, crate::AnnValue)>)>, dart_struct_current: Option<String>, dart_struct_union: bool, dart_struct_fields: Vec<(String, String)>, dart_structs: alloc::collections::BTreeMap<String, (bool, Vec<(String, String)>)> }
 
+/// Convert a lambda's trailing statement into a value-producing `return`: a trailing
+/// expression statement becomes `return e`; a trailing `if (c) a else b` (with expression
+/// statements in its branches) becomes `if (c) return a else return b`.
+fn lambda_tail_to_return(st: &mut Stmt) {
+    match st {
+        Stmt::ExprStmt(_) => {
+            let old = core::mem::replace(st, Stmt::Return(Expr::Int(0)));
+            if let Stmt::ExprStmt(e) = old { *st = Stmt::Return(e); }
+        }
+        Stmt::If(_, t, e) => {
+            if let Some(lt) = t.last_mut() { lambda_tail_to_return(lt); }
+            if let Some(le) = e.last_mut() { lambda_tail_to_return(le); }
+        }
+        Stmt::Block(b) => { if let Some(l) = b.last_mut() { lambda_tail_to_return(l); } }
+        _ => {}
+    }
+}
+
 impl P {
     /// Parse a sequence of `@Name` / `@Name(args...)` annotations at the current position
     /// (Java). Returns `(annotation name, explicit member values)`. `()` for a no-arg annotation
@@ -4269,7 +4287,13 @@ impl P {
     fn parse_lambda_body(&mut self) -> Result<Vec<Stmt>, String> {
         if self.at_op("{") {
             self.i += 1;
-            let body = self.parse_block_body()?;
+            let mut body = self.parse_block_body()?;
+            // Kotlin/C#/Dart block lambda: the trailing expression is the lambda's value. A
+            // trailing `if (...) a else b` parses as `Stmt::If` whose branches are expression
+            // statements, so convert those to `return` as well.
+            if let Some(last) = body.last_mut() {
+                lambda_tail_to_return(last);
+            }
             Ok(body)
         } else {
             let e = self.expr()?;
@@ -5638,10 +5662,9 @@ impl P {
                     body.push(st);
                 }
                 self.eat_op("}")?;
-                // Last ExprStmt becomes Return (lambda value).
-                if let Some(Stmt::ExprStmt(_)) = body.last() {
-                    if let Some(Stmt::ExprStmt(last)) = body.pop() { body.push(Stmt::Return(last)); }
-                }
+                // Last ExprStmt becomes Return (lambda value); a trailing `if` with expression
+                // branches becomes `if (...) return ... else return ...`.
+                if let Some(last) = body.last_mut() { lambda_tail_to_return(last); }
                 Ok(Expr::Lambda(params, body))
             }
             Tk::Op("{") => {

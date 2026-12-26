@@ -6066,7 +6066,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             | "asFlow" | "onEach" | "onStart" | "onCompletion" | "distinctUntilChanged" | "single" | "singleOrNull"
             | "firstOrNull" | "lastOrNull" | "flatMapConcat" | "flatMapMerge" | "zip" | "chunked" | "scan" | "runningFold" | "sortedByDescending" | "maxOrNull" | "minOrNull" | "windowed"
             | "collectIndexed" | "collect" | "emptyFlow" | "reduce" | "catch" | "flowOn" | "conflate"
-            | "firstOrNull" | "toMutableList" | "toTypedArray" | "deferred" | "expand" | "dropLast" | "zipWithNext" | "runningReduce" | "indexOfFirst" | "indexOfLast" | "foldIndexed" | "reduceIndexed" | "partition" | "takeLastWhile" | "dropLastWhile" | "getOrNull" | "getOrElse" | "toMutableList" | "toTypedArray" | "elementAtOrNull" => RecvKind::List,
+            | "firstOrNull" | "toMutableList" | "toTypedArray" | "deferred" | "expand" | "dropLast" | "zipWithNext" | "runningReduce" | "indexOfFirst" | "indexOfLast" | "foldIndexed" | "reduceIndexed" | "partition" | "takeLastWhile" | "dropLastWhile" | "getOrNull" | "getOrElse" | "toMutableList" | "toTypedArray" | "elementAtOrNull" | "filterNotNull" | "mapNotNull" => RecvKind::List,
             _ => RecvKind::Unknown,
         },
         _ => RecvKind::Unknown,
@@ -26109,6 +26109,69 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         let xs = emit_expr(em, b, recv)?;
                         let f = emit_expr(em, b, &margs[0])?;
                         return emit_array_method(em, b, "filter", xs, f);
+                    }
+                    "filterNotNull" if margs.is_empty() && em.kotlin => {
+                        // Kotlin `filterNotNull()`: keep elements that are not null (0 in the
+                        // demo value model).
+                        let xs = emit_expr(em, b, recv)?;
+                        let n = b.coll_op(easy_lang_ir::CollOp::Len, &[xs]);
+                        let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                        let zero = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        let xn = alloc::format!("__fnn_x_{}", b.block_count());
+                        let on = alloc::format!("__fnn_o_{}", b.block_count());
+                        b.define(&xn, xs);
+                        b.define(&on, out);
+                        b.define("__fnn_i", zero);
+                        let xc = xn.clone(); let oc = on.clone();
+                        b.while_loop(
+                            |bb| { let i = bb.load("__fnn_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(easy_lang_ir::BinOp::Lt, i, n)) },
+                            |bb| {
+                                let i = bb.load("__fnn_i").map_err(|e| alloc::format!("{}", e))?;
+                                let src = bb.load(&xc).map_err(|e| alloc::format!("{}", e))?;
+                                let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[src, i]);
+                                let keep = bb.bin(easy_lang_ir::BinOp::Ne, x, zero);
+                                let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                                let nx = bb.if_else_value(keep, |b2| Ok(b2.builtin(easy_lang_ir::B::Append, &[cur, x], Ty::Unit)), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                                bb.define(&oc, nx);
+                                let i2 = bb.bin(easy_lang_ir::BinOp::Add, i, one);
+                                bb.define("__fnn_i", i2);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return b.load(&on).map_err(|e| alloc::format!("{}", e));
+                    }
+                    "mapNotNull" if margs.len() == 1 && em.kotlin => {
+                        // Kotlin `mapNotNull { f }`: map and drop null (0) results.
+                        let xs = emit_expr(em, b, recv)?;
+                        let f = emit_expr(em, b, &margs[0])?;
+                        let mapped = emit_array_method(em, b, "map", xs, f)?;
+                        let n = b.coll_op(easy_lang_ir::CollOp::Len, &[mapped]);
+                        let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                        let zero = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        let mn = alloc::format!("__mnn_x_{}", b.block_count());
+                        let on = alloc::format!("__mnn_o_{}", b.block_count());
+                        b.define(&mn, mapped);
+                        b.define(&on, out);
+                        b.define("__mnn_i", zero);
+                        let mc = mn.clone(); let oc = on.clone();
+                        b.while_loop(
+                            |bb| { let i = bb.load("__mnn_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(easy_lang_ir::BinOp::Lt, i, n)) },
+                            |bb| {
+                                let i = bb.load("__mnn_i").map_err(|e| alloc::format!("{}", e))?;
+                                let src = bb.load(&mc).map_err(|e| alloc::format!("{}", e))?;
+                                let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[src, i]);
+                                let keep = bb.bin(easy_lang_ir::BinOp::Ne, x, zero);
+                                let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                                let nx = bb.if_else_value(keep, |b2| Ok(b2.builtin(easy_lang_ir::B::Append, &[cur, x], Ty::Unit)), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                                bb.define(&oc, nx);
+                                let i2 = bb.bin(easy_lang_ir::BinOp::Add, i, one);
+                                bb.define("__mnn_i", i2);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return b.load(&on).map_err(|e| alloc::format!("{}", e));
                     }
                     "awaitAll" if margs.is_empty() => {
                         // List<Deferred>.awaitAll(): await each deferred and return the results.
