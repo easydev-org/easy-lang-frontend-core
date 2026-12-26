@@ -894,7 +894,20 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     let mut templates: BTreeMap<String, Func> = BTreeMap::new();
     let mut ordered: Vec<Func> = Vec::new();
     if ast.dart {
-        // `__dart_delayed_cb(box, cb)` — microtask body for `Future.delayed(d, () => v)`:
+        // `__entry_key(p)` / `__entry_value(p)` — read the key/value of a `[key, value]` entry pair.
+    ordered.push(Func {
+        name: String::from("__entry_key"), tparams: Vec::new(),
+        params: alloc::vec![(String::from("p"), Ty::I64)], ret: Ty::I64,
+        is_static: false, is_export: false, defaults: Vec::new(),
+        body: alloc::vec![Stmt::Return(Expr::Index(Box::new(Expr::Var(String::from("p"))), Box::new(Expr::Int(0))))],
+    });
+    ordered.push(Func {
+        name: String::from("__entry_value"), tparams: Vec::new(),
+        params: alloc::vec![(String::from("p"), Ty::I64)], ret: Ty::I64,
+        is_static: false, is_export: false, defaults: Vec::new(),
+        body: alloc::vec![Stmt::Return(Expr::Index(Box::new(Expr::Var(String::from("p"))), Box::new(Expr::Int(1))))],
+    });
+    // `__dart_delayed_cb(box, cb)` — microtask body for `Future.delayed(d, () => v)`:
         // evaluate `cb()` (when present) and settle `box` with the result.
         ordered.push(Func {
             name: String::from("__dart_delayed_cb"), tparams: Vec::new(),
@@ -3199,6 +3212,35 @@ fn lift_lambdas_in_stmts(stmts: &mut Vec<Stmt>, lifted: &mut Vec<Func>, counter:
     }
 }
 
+/// Rewrite `p.key`/`p.value` (and `.first`/`.second`) field reads on the lambda parameter `p`
+/// into `p[0]`/`p[1]` (the `[key, value]` entry pair representation).
+fn rewrite_entry_field_reads_stmt(st: &mut Stmt, p: &str) {
+    match st {
+        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => rewrite_entry_field_reads_expr(e, p),
+        Stmt::If(c, t, e) => { rewrite_entry_field_reads_expr(c, p); for s in t { rewrite_entry_field_reads_stmt(s, p); } for s in e { rewrite_entry_field_reads_stmt(s, p); } }
+        Stmt::While(c, b) | Stmt::ForEach(_, c, b) => { rewrite_entry_field_reads_expr(c, p); for s in b { rewrite_entry_field_reads_stmt(s, p); } }
+        Stmt::Block(b) => for s in b { rewrite_entry_field_reads_stmt(s, p); },
+        Stmt::IndexAssign(a, i, v) => { rewrite_entry_field_reads_expr(a, p); rewrite_entry_field_reads_expr(i, p); rewrite_entry_field_reads_expr(v, p); }
+        Stmt::FieldAssign(a, _, v) => { rewrite_entry_field_reads_expr(a, p); rewrite_entry_field_reads_expr(v, p); }
+        _ => {}
+    }
+}
+fn rewrite_entry_field_reads_expr(e: &mut Expr, p: &str) {
+    match e {
+        Expr::Field(base, f) if matches!(&**base, Expr::Var(v) if v == p) && matches!(f.as_str(), "key" | "value" | "first" | "second") => {
+            let idx = if matches!(f.as_str(), "key" | "first") { 0i64 } else { 1i64 };
+            *e = Expr::Index(Box::new(Expr::Var(String::from(p))), Box::new(Expr::Int(idx)));
+        }
+        Expr::Bin(_, a, b) => { rewrite_entry_field_reads_expr(a, p); rewrite_entry_field_reads_expr(b, p); }
+        Expr::Neg(a) | Expr::Not(a) => rewrite_entry_field_reads_expr(a, p),
+        Expr::Call(_, a) | Expr::List(a) => for x in a { rewrite_entry_field_reads_expr(x, p); },
+        Expr::Method(r, _, a) => { rewrite_entry_field_reads_expr(r, p); for x in a { rewrite_entry_field_reads_expr(x, p); } }
+        Expr::Index(a, b) => { rewrite_entry_field_reads_expr(a, p); rewrite_entry_field_reads_expr(b, p); }
+        Expr::Field(a, _) => rewrite_entry_field_reads_expr(a, p),
+        _ => {}
+    }
+}
+
 fn lift_lambdas_in_expr(e: &mut Expr, lifted: &mut Vec<Func>, counter: &mut usize, changed: &mut bool, scope: &alloc::collections::BTreeSet<String>) {
     // Recurse into children first.
     match e {
@@ -3208,7 +3250,24 @@ fn lift_lambdas_in_expr(e: &mut Expr, lifted: &mut Vec<Func>, counter: &mut usiz
             if n == "__scope_inline" { /* emitted inline; do not lift */ }
             else { for x in a { lift_lambdas_in_expr(x, lifted, counter, changed, scope); } }
         },
-        Expr::Method(r, _, a) => { lift_lambdas_in_expr(r, lifted, counter, changed, scope); for x in a { lift_lambdas_in_expr(x, lifted, counter, changed, scope); } }
+        Expr::Method(r, m, a) => {
+            lift_lambdas_in_expr(r, lifted, counter, changed, scope);
+            // Kotlin map transforms (`mapValues { it.value ... }`, `mapKeys { it.key ... }`,
+            // `filterKeys { it ... }`, `filterValues { it ... }`): rewrite the entry-field reads
+            // on the lambda's own parameter into positional reads of the `[key, value]` pair.
+            if matches!(m.as_str(), "mapValues" | "mapKeys") {
+                for arg in a.iter_mut() {
+                    if let Expr::Lambda(ps, body) = arg {
+                        if let Some(p) = ps.first().cloned() {
+                            for st in body.iter_mut() {
+                                rewrite_entry_field_reads_stmt(st, &p);
+                            }
+                        }
+                    }
+                }
+            }
+            for x in a { lift_lambdas_in_expr(x, lifted, counter, changed, scope); }
+        }
         Expr::Index(a, b) => { lift_lambdas_in_expr(a, lifted, counter, changed, scope); lift_lambdas_in_expr(b, lifted, counter, changed, scope); }
         Expr::Record(fs) => for (_, v) in fs { lift_lambdas_in_expr(v, lifted, counter, changed, scope); },
         Expr::Dict(kv) => for (k, v) in kv { lift_lambdas_in_expr(k, lifted, counter, changed, scope); lift_lambdas_in_expr(v, lifted, counter, changed, scope); },
@@ -11134,6 +11193,79 @@ fn emit_builtin_method(
                         Ok(val)
                     }).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(r));
+                }
+                "mapValues" | "mapKeys" | "filterKeys" | "filterValues" if av.len() == 1 && em.kotlin => {
+                    // Kotlin Map transforms returning a new map:
+                    //  - mapValues { v -> nv } (lambda gets the value; `it` is the value)
+                    //  - mapKeys { k -> nk } (lambda gets the key)
+                    //  - filterKeys { k -> bool }, filterValues { v -> bool }.
+                    let f = av[0];
+                    // Kotlin mapValues/mapKeys lambdas receive a Map.Entry pair (`it.key`/`it.value`);
+                    // mark the lifted lambda's parameter(s) as pair lists so `.key`/`.value` resolve.
+                    if let Some(Expr::ClosureRef(fname, _)) = margs.first() {
+                        if let Some(lf) = em.funcs.iter().find(|ff| &ff.name == fname) {
+                            for (pn, _) in lf.params.iter() {
+                                if pn != "it" || true { em.var_kinds.borrow_mut().insert(pn.clone(), RecvKind::List); }
+                            }
+                        }
+                    }
+                    let ks = b.builtin(B::Keys, &[recv], Ty::Unit);
+                    let n = b.coll_op(CollOp::Len, &[ks]);
+                    let out = b.coll_op(CollOp::NewDict, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let kn = alloc::format!("__mv_k_{}", b.block_count());
+                    let mn = alloc::format!("__mv_m_{}", b.block_count());
+                    let on = alloc::format!("__mv_o_{}", b.block_count());
+                    let bc = b.block_count();
+                    b.define(&kn, ks);
+                    b.define(&mn, recv);
+                    b.define(&on, out);
+                    b.define("__mv_i", zero);
+                    let knc = kn.clone(); let mnc = mn.clone(); let onc = on.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__mv_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__mv_i").map_err(|e| alloc::format!("{}", e))?;
+                            let kv = bb.load(&knc).map_err(|e| alloc::format!("{}", e))?;
+                            let k = bb.coll_op(CollOp::ListGet, &[kv, i]);
+                            let mv = bb.load(&mnc).map_err(|e| alloc::format!("{}", e))?;
+                            let v = bb.coll_op(CollOp::DictGet, &[mv, k]);
+                            let cur = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                            // Kotlin mapValues/mapKeys lambdas receive a Map.Entry (`it.key` /
+                            // `it.value`); represent it as the `[k, v]` pair list.
+                            let pair = bb.coll_op(CollOp::NewList, &[k, v]);
+                            let entry = pair;
+                            let nx = match name {
+                                "mapValues" => {
+                                    let nv = bb.call_ind(f, entry);
+                                    bb.coll_op(CollOp::DictSet, &[cur, k, nv])
+                                }
+                                "mapKeys" => {
+                                    let nk = bb.call_ind(f, entry);
+                                    bb.coll_op(CollOp::DictSet, &[cur, nk, v])
+                                }
+                                "filterKeys" => {
+                                    let ok = bb.call_ind(f, k);
+                                    let z = bb.const_i64(0);
+                                    let keep = bb.bin(BO::Ne, ok, z);
+                                    bb.if_else_value(keep, |b2| Ok(b2.coll_op(CollOp::DictSet, &[cur, k, v])), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?
+                                }
+                                _ => {
+                                    let ok = bb.call_ind(f, v);
+                                    let z = bb.const_i64(0);
+                                    let keep = bb.bin(BO::Ne, ok, z);
+                                    bb.if_else_value(keep, |b2| Ok(b2.coll_op(CollOp::DictSet, &[cur, k, v])), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?
+                                }
+                            };
+                            let _ = bc;
+                            bb.define(&onc, nx);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__mv_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
                 }
                 "getOrDefault" if av.len() == 2 && em.kotlin => {
                     let ks = b.builtin(B::Keys, &[recv], Ty::Unit);
