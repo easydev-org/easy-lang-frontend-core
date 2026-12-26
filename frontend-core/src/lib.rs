@@ -14620,11 +14620,25 @@ fn emit_dart_call(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Expr]) ->
         return Ok(Some(b.builtin(easy_lang_ir::B::IoBigIntFrom, &[v], Ty::I64)));
     }
     // ---- Dart `int.parse` / `double.parse` ----
-    if name == "int.parse" && args.len() == 1 {
+    if (name == "int.parse" || name == "int.tryParse") && !args.is_empty() && args.len() <= 2 {
         let v = emit_expr(em, b, &args[0])?;
+        // Optional named `radix: r` -> BigInt parse then to int (handles non-decimal bases).
+        let mut radix: Option<u32> = None;
+        for a in args.iter().skip(1) {
+            if let Expr::Call(n2, a2) = a {
+                if n2 == "__named" && a2.len() == 2 {
+                    if let Expr::Str(k) = &a2[0] { if k == "radix" { radix = Some(emit_expr(em, b, &a2[1])?); } }
+                }
+            }
+        }
+        if let Some(r) = radix {
+            let bi = b.builtin(B::IoBigIntFrom, &[v, r], Ty::I64);
+            let c = b.const_i64(2);
+            return Ok(Some(b.builtin(B::IoBigIntUnary, &[bi, c], Ty::I64)));
+        }
         return Ok(Some(b.builtin(B::StrToInt, &[v], Ty::I64)));
     }
-    if name == "double.parse" && args.len() == 1 {
+    if (name == "double.parse" || name == "double.tryParse") && args.len() == 1 {
         let v = emit_expr(em, b, &args[0])?;
         return Ok(Some(b.builtin(B::ToDouble, &[v], Ty::F64)));
     }
@@ -15321,6 +15335,50 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
         let radix = emit_expr(em, b, &margs[0])?;
         let bi = b.builtin(easy_lang_ir::B::IoBigIntFrom, &[v], Ty::I64);
         return Ok(Some(b.builtin(easy_lang_ir::B::IoBigIntToStr, &[bi, radix], Ty::I64)));
+    }
+    if em.dart && mname == "map" && margs.len() == 1 && matches!(recv_kind_of(em, recv), RecvKind::Dict) && matches!(margs.first(), Some(Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_))) {
+        // Dart `Map.map((k, v) => MapEntry(nk, nv))` -> new map from each entry's MapEntry.
+        let mv = emit_expr(em, b, recv)?;
+        let f = emit_expr(em, b, &margs[0])?;
+        let ks = b.builtin(B::Keys, &[mv], Ty::Unit);
+        let n = b.coll_op(CollOp::Len, &[ks]);
+        let out = b.coll_op(CollOp::NewDict, &[]);
+        let z = b.const_i64(0);
+        let one = b.const_i64(1);
+        let kn = alloc::format!("__dmm_k_{}", b.block_count());
+        let mn = alloc::format!("__dmm_m_{}", b.block_count());
+        let on = alloc::format!("__dmm_o_{}", b.block_count());
+        b.define(&kn, ks);
+        b.define(&mn, mv);
+        b.define(&on, out);
+        b.define("__dmm_i", z);
+        let knc = kn.clone(); let mnc = mn.clone(); let onc = on.clone();
+        b.while_loop(
+            |bb| { let i = bb.load("__dmm_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+            |bb| {
+                let i = bb.load("__dmm_i").map_err(|e| alloc::format!("{}", e))?;
+                let kv = bb.load(&knc).map_err(|e| alloc::format!("{}", e))?;
+                let k = bb.coll_op(CollOp::ListGet, &[kv, i]);
+                let mvv = bb.load(&mnc).map_err(|e| alloc::format!("{}", e))?;
+                let v = bb.coll_op(CollOp::DictGet, &[mvv, k]);
+                let entry = match &margs[0] {
+                    Expr::Call(n2, _) if n2 == "MapEntry" => {
+                        // `(k, v) => MapEntry(k, v)` — call the lambda with k, v producing [nk, nv].
+                        bb.call_ind2(f, k, v)
+                    }
+                    _ => bb.call_ind2(f, k, v),
+                };
+                let nk = bb.coll_op(CollOp::ListGet, &[entry, z]);
+                let nv = bb.coll_op(CollOp::ListGet, &[entry, one]);
+                let cur = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                let nx = bb.coll_op(CollOp::DictSet, &[cur, nk, nv]);
+                bb.define(&onc, nx);
+                let i2 = bb.bin(BO::Add, i, one);
+                bb.define("__dmm_i", i2);
+                Ok(())
+            },
+        ).map_err(|e| alloc::format!("{}", e))?;
+        return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
     }
     if em.dart && mname == "containsValue" && margs.len() == 1 {
         let mv = emit_expr(em, b, recv)?;
@@ -19785,6 +19843,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     }
                 }
                 return emit_type_test(em, b, x, &tyname);
+            }
+            // Dart `MapEntry(k, v)` -> two-element list `[k, v]` (same shape as map entries).
+            if name == "MapEntry" && args.len() == 2 {
+                let k = emit_expr(em, b, &args[0])?;
+                let v = emit_expr(em, b, &args[1])?;
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[k, v]));
             }
             if name == "__do" && args.len() == 1 {
                 let fv = emit_expr(em, b, &args[0])?;
