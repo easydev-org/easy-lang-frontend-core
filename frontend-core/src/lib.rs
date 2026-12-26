@@ -9713,7 +9713,7 @@ fn emit_builtin_method(
                     if let Expr::Var(v) = recv_expr { b.define(v, rest); }
                     return Ok(Some(elem));
                 }
-                "add" | "push" | "append" | "Add" | "push_back" | "pushBack" | "AddLast" | "addLast" => {
+                "add" | "push" | "append" | "Add" | "push_back" | "pushBack" | "AddLast" | "addLast" | "push_front" | "pushFront" | "addFirst" => {
                     if av.len() == 2 && em.kotlin && name == "add" {
                         // Kotlin MutableList.add(index, element): insert and update the receiver var.
                         let n = b.coll_op(CollOp::Len, &[recv]);
@@ -9728,6 +9728,13 @@ fn emit_builtin_method(
                         return Ok(Some(b.const_i64(0)));
                     }
                     if av.len() != 1 { return Ok(None); }
+                    if matches!(name, "push_front" | "pushFront" | "addFirst") {
+                        // C++ deque push_front / Kotlin addFirst: prepend and rebind the receiver var.
+                        let one = b.coll_op(CollOp::NewList, &[av[0]]);
+                        let out = b.coll_op(CollOp::Concat, &[one, recv]);
+                        if let Expr::Var(v) = recv_expr { b.define(v, out); }
+                        return Ok(Some(out));
+                    }
                     return Ok(Some(b.builtin(B::Append, &[recv, av[0]], Ty::Unit)));
                 }
                 // Dart Queue: removeFirst / removeLast (return element and mutate the list var).
@@ -27726,7 +27733,8 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 && !av.is_empty() && args.len() >= 1 {
                 let recv = av[0];
                 if (target == "add" || target == "push" || target == "append" || target == "Add"
-                    || target == "push_back" || target == "pushBack" || target == "AddLast" || target == "addLast") && av.len() == 2 {
+                    || target == "push_back" || target == "pushBack" || target == "AddLast" || target == "addLast"
+                    || target == "push_front" || target == "pushFront" || target == "addFirst") && av.len() == 2 {
                     // `sb.append(x)` where `sb` is a string variable: strings are immutable, so
                     // update the variable with a concatenation.
                     if target == "append" {
@@ -27736,6 +27744,13 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                             b.define(v, joined);
                             return Ok(joined);
                         }
+                    }
+                    if matches!(target.as_str(), "push_front" | "pushFront" | "addFirst") {
+                        // C++ deque push_front / Kotlin addFirst: prepend to the receiver list.
+                        let one = b.coll_op(easy_lang_ir::CollOp::NewList, &[av[1]]);
+                        let out = b.coll_op(easy_lang_ir::CollOp::Concat, &[one, recv]);
+                        if let Expr::Var(v) = &args[0] { b.define(v, out); }
+                        return Ok(out);
                     }
                     return Ok(b.builtin(easy_lang_ir::B::Append, &[recv, av[1]], Ty::Unit));
                 }
