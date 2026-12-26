@@ -944,8 +944,8 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     }
     // Only emit the iolist flattening helper for programs that call `iolist_to_binary`
     // (eramo); it uses `__type_of`, which not every backend lowers.
-    if ast.funcs.iter().any(|f| body_has_call(&f.body, "iolist_to_binary") || body_has_call(&f.body, "erlang:iolist_to_binary") || body_has_call(&f.body, "list_to_binary") || body_has_call(&f.body, "erlang:list_to_binary") || body_has_call(&f.body, "crypto:hash"))
-        || ast.structs.iter().any(|sd| sd.methods.iter().any(|m| body_has_call(&m.body, "iolist_to_binary") || body_has_call(&m.body, "erlang:iolist_to_binary") || body_has_call(&m.body, "list_to_binary") || body_has_call(&m.body, "erlang:list_to_binary") || body_has_call(&m.body, "crypto:hash")))
+    if ast.funcs.iter().any(|f| body_has_call(&f.body, "iolist_to_binary") || body_has_call(&f.body, "erlang:iolist_to_binary") || body_has_call(&f.body, "list_to_binary") || body_has_call(&f.body, "erlang:list_to_binary") || body_has_call(&f.body, "crypto:hash") || body_has_call(&f.body, "file:write_file"))
+        || ast.structs.iter().any(|sd| sd.methods.iter().any(|m| body_has_call(&m.body, "iolist_to_binary") || body_has_call(&m.body, "erlang:iolist_to_binary") || body_has_call(&m.body, "list_to_binary") || body_has_call(&m.body, "erlang:list_to_binary") || body_has_call(&m.body, "crypto:hash") || body_has_call(&m.body, "file:write_file")))
     {
         // `__erl_iolist_bytes(x)` — flatten an iolist (nested lists of ints / `[packed, bits]`
         // binaries / 8-bit ints) into a byte list. Used by `iolist_to_binary` and binary building.
@@ -17867,6 +17867,37 @@ fn emit_erl_list_to_bin(_em: &Emitter, b: &mut FnBuilder, bytes: u32) -> Result<
     b.load("__l2b_acc").map_err(|e| alloc::format!("{}", e))
 }
 
+
+/// Emit conversion of an Erlang string to its UTF-8 byte list.
+fn emit_erl_str_to_bytes(_em: &Emitter, b: &mut FnBuilder, sv: u32) -> Result<u32, String> {
+    let bytes = b.call_extern("ext/jvm/str-bytes(J)J", &[sv], Ty::I64);
+    let zero = b.const_i64(0);
+    let blen = b.call_extern("ext/jvm/bytes-len(JJ)J", &[bytes, zero], Ty::I64);
+    let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+    let on = alloc::format!("__sb_o_{}", b.block_count());
+    b.define(&on, out);
+    b.define("__sb_i", zero);
+    b.while_loop(
+        |bb| { let i = bb.load("__sb_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, blen)) },
+        |bb| {
+            let i = bb.load("__sb_i").map_err(|e| alloc::format!("{}", e))?;
+            let bv = bb.call_extern("ext/jvm/str-bytes(J)J", &[sv], Ty::I64);
+            let z = bb.const_i64(0);
+            let byte = bb.call_extern("ext/jvm/byte-get(JJ)J", &[bv, i], Ty::I64);
+            let cur = bb.load(&on).map_err(|e| alloc::format!("{}", e))?;
+            let nx = bb.builtin(easy_lang_ir::B::Append, &[cur, byte], Ty::Unit);
+            bb.define(&on, nx);
+            let i_now = bb.load("__sb_i").map_err(|e| alloc::format!("{}", e))?;
+            let o = bb.const_i64(1);
+            let i2 = bb.bin(BinOp::Add, i_now, o);
+            bb.define("__sb_i", i2);
+            let _ = z;
+            Ok(())
+        },
+    ).map_err(|e| alloc::format!("{}", e))?;
+    b.load(&on).map_err(|e| alloc::format!("{}", e))
+}
+
 fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
     Ok(match e {
         Expr::Int(n) => b.const_i64(*n),
@@ -18037,8 +18068,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
             let res = b.bin(*op, lv, rv);
             // 32-bit `int` arithmetic: keep the result typed I32 (the backends narrow the op), so
-            // overflow wraps at 32 bits without an extra TruncI32 instruction.
-            if !op.is_compare() && !matches!(op, BinOp::And | BinOp::Or) && is_int_expr(em, l) && is_int_expr(em, r) {
+            // overflow wraps at 32 bits without an extra TruncI32 instruction. Only for languages
+            // whose integer model is 32-bit by default; Erlang/demo big integers are 64-bit.
+            let int32_lang = em.host_jvm || em.host_clr || em.kotlin || em.dart || em.host_js;
+            if int32_lang && !op.is_compare() && !matches!(op, BinOp::And | BinOp::Or) && is_int_expr(em, l) && is_int_expr(em, r) {
                 b.as_i32(res)
             } else {
                 res
@@ -23231,6 +23264,335 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let bv = b.load(&alloc::format!("__crypto_b_{}", b.block_count())).unwrap_or(bytes);
                 let _ = (zero, bv);
                 return Ok(b.builtin(easy_lang_ir::B::CryptoHash, &[a, bytes], Ty::Unit));
+            }
+            // ---- Erlang STDLIB expansion 14 (file:*, os:*, timer:*, ets:*) ----
+            if name == "file:write_file" && args.len() == 2 {
+                // `file:write_file(Path, Data)` / `file:read_file(Path)` use the shared host file
+                // helpers; return `ok` / `{error, enoent}` shapes and byte lists for content
+                // (the demo binary model is an iolist byte list). For a binary argument use
+                // `__bin_iter` to unwrap the bytes past the 8-byte packed-integer limit.
+                let path = emit_expr(em, b, &args[0])?;
+                let data = emit_expr(em, b, &Expr::Call(String::from("__bin_iter"), alloc::vec![args[1].clone()]))?;
+                // Convert byte list to a string (each byte a char) for the host file helper.
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[data]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let empty = b.const_str("");
+                let outn = alloc::format!("__fw_o_{}", b.block_count());
+                let dn = alloc::format!("__fw_d_{}", b.block_count());
+                b.define(&outn, empty);
+                b.define(&dn, data);
+                b.define("__fw_i", zero);
+                b.while_loop(
+                    |bb| { let i = bb.load("__fw_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__fw_i").map_err(|e| alloc::format!("{}", e))?;
+                        let dv = bb.load(&dn).map_err(|e| alloc::format!("{}", e))?;
+                        let byte = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[dv, i]);
+                        let ch = bb.call_extern("ext/jvm/char-str(J)J", &[byte], Ty::Str);
+                        let cur = bb.load(&outn).map_err(|e| alloc::format!("{}", e))?;
+                        let nx = bb.bin(BinOp::Add, cur, ch);
+                        bb.define(&outn, nx);
+                        let i_now = bb.load("__fw_i").map_err(|e| alloc::format!("{}", e))?;
+                        let o = bb.const_i64(1);
+                        let i2 = bb.bin(BinOp::Add, i_now, o);
+                        bb.define("__fw_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                let txt = b.load(&outn).map_err(|e| alloc::format!("{}", e))?;
+                let a0 = b.const_i64(0);
+                let ok = b.builtin(easy_lang_ir::B::IoFileWrite, &[path, txt, a0], Ty::Bool);
+                let tag_ok = b.const_str("ok");
+                let tag_err = b.const_str("error");
+                return b.if_else_value(ok, |_| Ok(tag_ok), |_| Ok(tag_err)).map_err(|e| alloc::format!("{}", e));
+            }
+            if name == "file:read_file" && args.len() == 1 {
+                let path = emit_expr(em, b, &args[0])?;
+                let exists = b.builtin(easy_lang_ir::B::IoFileExists, &[path], Ty::Bool);
+                let txt = b.builtin(easy_lang_ir::B::IoFileRead, &[path], Ty::Str);
+                let bytes = emit_expr(em, b, &Expr::Call(String::from("__bin_iter"), alloc::vec![args[0].clone()]))?;
+                let _ = bytes;
+                // Convert file text to byte list.
+                let bl = emit_erl_str_to_bytes(em, b, txt)?;
+                let tag_ok = b.const_str("ok");
+                let okv = b.coll_op(easy_lang_ir::CollOp::NewList, &[tag_ok, bl]);
+                let tag_err = b.const_str("error");
+                let enoent = b.const_str("enoent");
+                let errv = b.coll_op(easy_lang_ir::CollOp::NewList, &[tag_err, enoent]);
+                return b.if_else_value(exists, |_| Ok(okv), |_| Ok(errv)).map_err(|e| alloc::format!("{}", e));
+            }
+            if name == "file:delete" && args.len() == 1 {
+                let path = emit_expr(em, b, &args[0])?;
+                let exists = b.builtin(easy_lang_ir::B::IoFileExists, &[path], Ty::Bool);
+                let ok = b.builtin(easy_lang_ir::B::IoFileDelete, &[path], Ty::Bool);
+                let tag_ok = b.const_str("ok");
+                let tag_err = b.const_str("error");
+                let enoent = b.const_str("enoent");
+                let errv = b.coll_op(easy_lang_ir::CollOp::NewList, &[tag_err, enoent]);
+                let res = b.if_else_value(ok, |_| Ok(tag_ok), |_| Ok(errv)).map_err(|e| alloc::format!("{}", e))?;
+                return b.if_else_value(exists, |_| Ok(res), |_| Ok(errv)).map_err(|e| alloc::format!("{}", e));
+            }
+            if name == "file:rename" && args.len() == 2 {
+                // `file:rename(Src, Dst)`: copy then delete (no dedicated rename in the host ABI).
+                let src = emit_expr(em, b, &args[0])?;
+                let dst = emit_expr(em, b, &args[1])?;
+                let ok = b.builtin(easy_lang_ir::B::IoFileCopy, &[src, dst], Ty::Bool);
+                let _ = b.builtin(easy_lang_ir::B::IoFileDelete, &[src], Ty::Bool);
+                let tag_ok = b.const_str("ok");
+                let tag_err = b.const_str("error");
+                return b.if_else_value(ok, |_| Ok(tag_ok), |_| Ok(tag_err)).map_err(|e| alloc::format!("{}", e));
+            }
+            if name == "file:read_file_info" && args.len() == 1 {
+                // `file:read_file_info(Path)` -> `{ok, [#file_info{...}]}` represented as a
+                // proplist `[{size, N}, {type, regular}]`; missing -> `{error, enoent}`.
+                let path = emit_expr(em, b, &args[0])?;
+                let exists = b.builtin(easy_lang_ir::B::IoFileExists, &[path], Ty::Bool);
+                let len = b.builtin(easy_lang_ir::B::IoFileLength, &[path], Ty::I64);
+                let size_k = b.const_str("size");
+                let size_p = b.coll_op(easy_lang_ir::CollOp::NewList, &[size_k, len]);
+                let type_k = b.const_str("type");
+                let type_v = b.const_str("regular");
+                let type_p = b.coll_op(easy_lang_ir::CollOp::NewList, &[type_k, type_v]);
+                let info = b.coll_op(easy_lang_ir::CollOp::NewList, &[size_p, type_p]);
+                let tag_ok = b.const_str("ok");
+                let okv = b.coll_op(easy_lang_ir::CollOp::NewList, &[tag_ok, info]);
+                let tag_err = b.const_str("error");
+                let enoent = b.const_str("enoent");
+                let errv = b.coll_op(easy_lang_ir::CollOp::NewList, &[tag_err, enoent]);
+                return b.if_else_value(exists, |_| Ok(okv), |_| Ok(errv)).map_err(|e| alloc::format!("{}", e));
+            }
+            if (name == "file:make_dir" || name == "file:make_dir_all") && args.len() == 1 {
+                let path = emit_expr(em, b, &args[0])?;
+                let rec = if name.ends_with("_all") { b.const_i64(1) } else { b.const_i64(0) };
+                let ok = b.builtin(easy_lang_ir::B::IoDirCreate, &[path, rec], Ty::Bool);
+                let tag_ok = b.const_str("ok");
+                let tag_err = b.const_str("error");
+                return b.if_else_value(ok, |_| Ok(tag_ok), |_| Ok(tag_err)).map_err(|e| alloc::format!("{}", e));
+            }
+            if name == "file:del_dir" && args.len() == 1 {
+                let path = emit_expr(em, b, &args[0])?;
+                let z = b.const_i64(0);
+                let ok = b.builtin(easy_lang_ir::B::IoDirDelete, &[path, z], Ty::Bool);
+                let tag_ok = b.const_str("ok");
+                let tag_err = b.const_str("error");
+                return b.if_else_value(ok, |_| Ok(tag_ok), |_| Ok(tag_err)).map_err(|e| alloc::format!("{}", e));
+            }
+            if name == "file:list_dir" && args.len() == 1 {
+                let path = emit_expr(em, b, &args[0])?;
+                let exists = b.builtin(easy_lang_ir::B::IoDirExists, &[path], Ty::Bool);
+                let z = b.const_i64(0);
+                let items = b.builtin(easy_lang_ir::B::IoDirList, &[path, z], Ty::Unit);
+                let tag_ok = b.const_str("ok");
+                let okv = b.coll_op(easy_lang_ir::CollOp::NewList, &[tag_ok, items]);
+                let tag_err = b.const_str("error");
+                let enoent = b.const_str("enoent");
+                let errv = b.coll_op(easy_lang_ir::CollOp::NewList, &[tag_err, enoent]);
+                return b.if_else_value(exists, |_| Ok(okv), |_| Ok(errv)).map_err(|e| alloc::format!("{}", e));
+            }
+            if name == "file:get_cwd" && args.is_empty() {
+                let tmp = b.builtin(easy_lang_ir::B::IoSystemTemp, &[], Ty::Str);
+                let _ = tmp;
+                let cwd = b.call_extern("ext/jvm/get-cwd()J", &[], Ty::Str);
+                let tag_ok = b.const_str("ok");
+                let okv = b.coll_op(easy_lang_ir::CollOp::NewList, &[tag_ok, cwd]);
+                return Ok(okv);
+            }
+            if name == "os:getenv" && args.len() == 1 {
+                let nm = emit_expr(em, b, &args[0])?;
+                let v = b.builtin(easy_lang_ir::B::IoPlatformEnv, &[nm], Ty::Str);
+                let vlen = b.coll_op(easy_lang_ir::CollOp::Len, &[v]);
+                let zz = b.const_i64(0);
+                let has = b.bin(BinOp::Gt, vlen, zz);
+                let f = b.const_bool(false);
+                return b.if_else_value(has, |_| Ok(v), |_| Ok(f)).map_err(|e| alloc::format!("{}", e));
+            }
+            if name == "os:type" && args.is_empty() {
+                let osn = b.builtin(easy_lang_ir::B::IoPlatformOs, &[], Ty::Str);
+                let t = b.const_str("unix");
+                let win = b.const_str("win32");
+                let win_s = b.const_str("windows");
+                let is_win = b.bin(BinOp::Eq, osn, win_s);
+                let fam = b.if_else_value(is_win, |_| Ok(win), |_| Ok(t)).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[fam, osn]));
+            }
+            if name == "os:cmd" && args.len() == 1 {
+                let cmd = emit_expr(em, b, &args[0])?;
+                let exe = b.const_str("/bin/sh");
+                let dash_c = b.const_str("-c");
+                let args_l = b.coll_op(easy_lang_ir::CollOp::NewList, &[dash_c, cmd]);
+                let res = b.builtin(easy_lang_ir::B::IoProcessRunSync, &[exe, args_l], Ty::Unit);
+                let rn = alloc::format!("__oscmd_r_{}", b.block_count());
+                b.define(&rn, res);
+                let out = (|| -> Result<u32, String> {
+                    let one = b.const_i64(1);
+                    let rv = b.load(&rn).map_err(|e| alloc::format!("{}", e))?;
+                    let sval = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, one]);
+                    emit_erl_str_to_bytes(em, b, sval)
+                })()?;
+                return Ok(out);
+            }
+            if name == "timer:tc" && args.len() == 1 {
+                // `timer:tc(Fun)`: `{Microseconds, Result}`.
+                let f = emit_expr(em, b, &args[0])?;
+                let t0 = b.call_extern("ext/jvm/mono-clock()J", &[], Ty::I64);
+                let r = b.apply(f, &[]);
+                let t1 = b.call_extern("ext/jvm/mono-clock()J", &[], Ty::I64);
+                let dta = b.bin(BinOp::Sub, t1, t0);
+                let thousand = b.const_i64(1000);
+                let us = b.bin(BinOp::Mul, dta, thousand);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[us, r]));
+            }
+            if name == "timer:tc" && args.len() == 2 {
+                // `timer:tc(Mod, Fun)` / `timer:tc(Fun, Args)` accepted: measure call of `Fun`.
+                let f = emit_expr(em, b, &args[1])?;
+                let t0 = b.call_extern("ext/jvm/mono-clock()J", &[], Ty::I64);
+                let r = b.apply(f, &[]);
+                let t1 = b.call_extern("ext/jvm/mono-clock()J", &[], Ty::I64);
+                let dta = b.bin(BinOp::Sub, t1, t0);
+                let thousand = b.const_i64(1000);
+                let us = b.bin(BinOp::Mul, dta, thousand);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[us, r]));
+            }
+            if name == "timer:now_diff" && args.len() == 2 {
+                // `timer:now_diff(T2, T1)`: (T2 - T1) in microseconds where T is `{Mega, Sec, Micro}`.
+                let t2 = emit_expr(em, b, &args[0])?;
+                let t1 = emit_expr(em, b, &args[1])?;
+                let meg = b.const_i64(1000000);
+                let z = b.const_i64(0);
+                let o = b.const_i64(1);
+                let two = b.const_i64(2);
+                let g2m = b.coll_op(easy_lang_ir::CollOp::ListGet, &[t2, z]);
+                let g2s = b.coll_op(easy_lang_ir::CollOp::ListGet, &[t2, o]);
+                let g2u = b.coll_op(easy_lang_ir::CollOp::ListGet, &[t2, two]);
+                let g1m = b.coll_op(easy_lang_ir::CollOp::ListGet, &[t1, z]);
+                let g1s = b.coll_op(easy_lang_ir::CollOp::ListGet, &[t1, o]);
+                let g1u = b.coll_op(easy_lang_ir::CollOp::ListGet, &[t1, two]);
+                let th = b.const_i64(1000);
+                let mega2 = b.const_i64(1000000000000);
+                let m2a = b.bin(BinOp::Mul, g2m, mega2);
+                let s2a = b.bin(BinOp::Mul, g2s, meg);
+                let _ = th;
+                let s2b = b.bin(BinOp::Add, s2a, g2u);
+                let f2 = b.bin(BinOp::Add, m2a, s2b);
+                let m1a = b.bin(BinOp::Mul, g1m, mega2);
+                let s1a = b.bin(BinOp::Mul, g1s, meg);
+                let s1b = b.bin(BinOp::Add, s1a, g1u);
+                let f1 = b.bin(BinOp::Add, m1a, s1b);
+                return Ok(b.bin(BinOp::Sub, f2, f1));
+            }
+            if name == "ets:new" && args.len() == 2 {
+                // `ets:new(Name, Opts)` -> a process-local dictionary table handle (we model one
+                // unnamed table per call using a list `[name, entries]`).
+                let nm = emit_expr(em, b, &args[0])?;
+                let entries = b.coll_op(easy_lang_ir::CollOp::NewDict, &[]);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[nm, entries]));
+            }
+            if name == "ets:insert" && args.len() == 2 {
+                // `ets:insert(Tab, Objects)`: each object `{Key, ...}` stored under Key.
+                let tab = emit_expr(em, b, &args[0])?;
+                let objs = emit_expr(em, b, &args[1])?;
+                let z = b.const_i64(0);
+                let o = b.const_i64(1);
+                // objects list: if first element's TypeOf is list -> list of tuples; else single tuple.
+                let first = b.coll_op(easy_lang_ir::CollOp::ListGet, &[objs, z]);
+                let ft = b.builtin(easy_lang_ir::B::TypeOf, &[first], Ty::Str);
+                let lk = b.const_str("list");
+                let is_list_of = b.bin(BinOp::Eq, ft, lk);
+                let objsn = alloc::format!("__ets_ob_{}", b.block_count());
+                let tabn = alloc::format!("__ets_tb_{}", b.block_count());
+                b.define(&objsn, objs);
+                b.define(&tabn, tab);
+                let single = b.coll_op(easy_lang_ir::CollOp::NewList, &[objs]);
+                let norm = b.if_else_value(is_list_of, |_| Ok(objs), |_| Ok(single)).map_err(|e| alloc::format!("{}", e))?;
+                let normn = alloc::format!("__ets_n_{}", b.block_count());
+                b.define(&normn, norm);
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[norm]);
+                b.define("__ets_i", z);
+                b.while_loop(
+                    |bb| { let i = bb.load("__ets_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__ets_i").map_err(|e| alloc::format!("{}", e))?;
+                        let ov = bb.load(&normn).map_err(|e| alloc::format!("{}", e))?;
+                        let obj = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[ov, i]);
+                        let z0 = bb.const_i64(0);
+                        let k = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[obj, z0]);
+                        let tv = bb.load(&tabn).map_err(|e| alloc::format!("{}", e))?;
+                        let one = bb.const_i64(1);
+                        let ent = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[tv, one]);
+                        let dent = bb.coll_op(easy_lang_ir::CollOp::DictSet, &[ent, k, obj]);
+                        let tv2 = bb.load(&tabn).map_err(|e| alloc::format!("{}", e))?;
+                        let nmv = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[tv2, z0]);
+                        let ntab = bb.coll_op(easy_lang_ir::CollOp::NewList, &[nmv, dent]);
+                        bb.define(&tabn, ntab);
+                        let i_now = bb.load("__ets_i").map_err(|e| alloc::format!("{}", e))?;
+                        let o = bb.const_i64(1);
+                        let i2 = bb.bin(BinOp::Add, i_now, o);
+                        bb.define("__ets_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                let _ = o;
+                return b.load(&tabn).map_err(|e| alloc::format!("{}", e));
+            }
+            if name == "ets:lookup" && args.len() == 2 {
+                let tab = emit_expr(em, b, &args[0])?;
+                let k = emit_expr(em, b, &args[1])?;
+                let one = b.const_i64(1);
+                let ent = b.coll_op(easy_lang_ir::CollOp::ListGet, &[tab, one]);
+                let ks = b.builtin(easy_lang_ir::B::Keys, &[ent], Ty::Unit);
+                let has = b.builtin(easy_lang_ir::B::Contains, &[ks, k], Ty::Bool);
+                let v = b.coll_op(easy_lang_ir::CollOp::DictGet, &[ent, k]);
+                let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[v]);
+                let empty = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                return b.if_else_value(has, |_| Ok(out), |_| Ok(empty)).map_err(|e| alloc::format!("{}", e));
+            }
+            if name == "ets:lookup_element" && args.len() == 3 {
+                let tab = emit_expr(em, b, &args[0])?;
+                let k = emit_expr(em, b, &args[1])?;
+                let pos = emit_expr(em, b, &args[2])?;
+                let one = b.const_i64(1);
+                let ent = b.coll_op(easy_lang_ir::CollOp::ListGet, &[tab, one]);
+                let obj = b.coll_op(easy_lang_ir::CollOp::DictGet, &[ent, k]);
+                let o = b.const_i64(1);
+                let idx = b.bin(BinOp::Sub, pos, o);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[obj, idx]));
+            }
+            if name == "ets:delete" && args.len() == 2 {
+                // `ets:delete(Tab, Key)` returns `true`; the table must be updated in place
+                // (dict cells are mutated by DictRemove, so the caller's handle sees the change).
+                let tab = emit_expr(em, b, &args[0])?;
+                let k = emit_expr(em, b, &args[1])?;
+                let one = b.const_i64(1);
+                let ent = b.coll_op(easy_lang_ir::CollOp::ListGet, &[tab, one]);
+                let _ = b.coll_op(easy_lang_ir::CollOp::DictRemove, &[ent, k]);
+                return Ok(b.const_bool(true));
+            }
+            if name == "ets:tab2list" && args.len() == 1 {
+                let tab = emit_expr(em, b, &args[0])?;
+                let one = b.const_i64(1);
+                let ent = b.coll_op(easy_lang_ir::CollOp::ListGet, &[tab, one]);
+                return emit_expr(em, b, &Expr::Call(String::from("maps:values"), alloc::vec![])).or_else(|_| Ok(b.builtin(easy_lang_ir::B::Values, &[ent], Ty::Unit)));
+            }
+            if name == "ets:info" && args.len() == 2 {
+                let tab = emit_expr(em, b, &args[0])?;
+                let one = b.const_i64(1);
+                let ent = b.coll_op(easy_lang_ir::CollOp::ListGet, &[tab, one]);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[ent]));
+            }
+            if name == "ets:delete_all_objects" && args.len() == 1 {
+                // Clear the table's entry dict in place (DictSet overwrite is not enough; rebuild
+                // the table entry as an empty dict and write it back into the caller's variable
+                // when the handle is a simple variable).
+                let tab = emit_expr(em, b, &args[0])?;
+                let z = b.const_i64(0);
+                let one = b.const_i64(1);
+                let nm = b.coll_op(easy_lang_ir::CollOp::ListGet, &[tab, z]);
+                let empty = b.coll_op(easy_lang_ir::CollOp::NewDict, &[]);
+                let ntab = b.coll_op(easy_lang_ir::CollOp::NewList, &[nm, empty]);
+                if let Expr::Var(v) = &args[0] { b.define(v, ntab); }
+                let _ = one;
+                return Ok(b.const_bool(true));
             }
             if (name == "is_process_alive" || name == "erlang:is_process_alive") && args.len() == 1 {
                 let p = emit_expr(em, b, &args[0])?;
