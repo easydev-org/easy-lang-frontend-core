@@ -6060,7 +6060,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             | "asFlow" | "onEach" | "onStart" | "onCompletion" | "distinctUntilChanged" | "single" | "singleOrNull"
             | "firstOrNull" | "lastOrNull" | "flatMapConcat" | "flatMapMerge" | "zip" | "chunked" | "scan" | "runningFold" | "sortedByDescending" | "maxOrNull" | "minOrNull" | "windowed"
             | "collectIndexed" | "collect" | "emptyFlow" | "reduce" | "catch" | "flowOn" | "conflate"
-            | "firstOrNull" | "toMutableList" | "toTypedArray" | "deferred" | "expand" | "dropLast" | "zipWithNext" | "runningReduce" | "indexOfFirst" | "indexOfLast" | "foldIndexed" | "reduceIndexed" | "partition" | "takeLastWhile" | "dropLastWhile" | "getOrNull" | "getOrElse" => RecvKind::List,
+            | "firstOrNull" | "toMutableList" | "toTypedArray" | "deferred" | "expand" | "dropLast" | "zipWithNext" | "runningReduce" | "indexOfFirst" | "indexOfLast" | "foldIndexed" | "reduceIndexed" | "partition" | "takeLastWhile" | "dropLastWhile" | "getOrNull" | "getOrElse" | "toMutableList" | "toTypedArray" | "elementAtOrNull" => RecvKind::List,
             _ => RecvKind::Unknown,
         },
         _ => RecvKind::Unknown,
@@ -9570,6 +9570,19 @@ fn emit_builtin_method(
                     return Ok(Some(elem));
                 }
                 "add" | "push" | "append" | "Add" | "push_back" | "pushBack" | "AddLast" | "addLast" => {
+                    if av.len() == 2 && em.kotlin && name == "add" {
+                        // Kotlin MutableList.add(index, element): insert and update the receiver var.
+                        let n = b.coll_op(CollOp::Len, &[recv]);
+                        let zero = b.const_i64(0);
+                        let idx = av[0];
+                        let pre = b.coll_op(CollOp::Slice, &[recv, zero, idx]);
+                        let suf = b.coll_op(CollOp::Slice, &[recv, idx, n]);
+                        let mid = b.coll_op(CollOp::NewList, &[av[1]]);
+                        let t = b.coll_op(CollOp::Concat, &[pre, mid]);
+                        let out = b.coll_op(CollOp::Concat, &[t, suf]);
+                        if let Expr::Var(v) = recv_expr { b.define(v, out); }
+                        return Ok(Some(b.const_i64(0)));
+                    }
                     if av.len() != 1 { return Ok(None); }
                     return Ok(Some(b.builtin(B::Append, &[recv, av[0]], Ty::Unit)));
                 }
@@ -10381,6 +10394,54 @@ fn emit_builtin_method(
                     let v = b.coll_op(CollOp::ListGet, &[recv, idx]);
                     let fv = b.call_ind(av[1], idx);
                     return b.if_else_value(ok, |_| Ok(v), |_| Ok(fv)).map_err(|e| alloc::format!("{}", e)).map(Some);
+                }
+                "toMutableList" if av.is_empty() && em.kotlin => {
+                    // Kotlin `xs.toMutableList()`: fresh list copy (mutable semantics are in-place).
+                    let empty = b.coll_op(CollOp::NewList, &[]);
+                    return Ok(Some(b.coll_op(CollOp::Concat, &[empty, recv])));
+                }
+                "toTypedArray" if av.is_empty() && em.kotlin => {
+                    let empty = b.coll_op(CollOp::NewList, &[]);
+                    return Ok(Some(b.coll_op(CollOp::Concat, &[empty, recv])));
+                }
+                "elementAtOrNull" if av.len() == 1 && em.kotlin => {
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let idx = av[0];
+                    let in_range = b.bin(BO::Lt, idx, n);
+                    let nonneg = b.bin(BO::Ge, idx, z);
+                    let ok = b.bin(BinOp::And, in_range, nonneg);
+                    let gv = b.coll_op(CollOp::ListGet, &[recv, idx]);
+                    return b.if_else_value(ok, |_| Ok(gv), |_| Ok(z)).map_err(|e| alloc::format!("{}", e)).map(Some);
+                }
+                "add" if av.len() == 2 && em.kotlin => {
+                    // Kotlin MutableList.add(index, element): insert and update the receiver var.
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let zero = b.const_i64(0);
+                    let idx = av[0];
+                    let pre = b.coll_op(CollOp::Slice, &[recv, zero, idx]);
+                    let suf = b.coll_op(CollOp::Slice, &[recv, idx, n]);
+                    let mid = b.coll_op(CollOp::NewList, &[av[1]]);
+                    let t = b.coll_op(CollOp::Concat, &[pre, mid]);
+                    let out = b.coll_op(CollOp::Concat, &[t, suf]);
+                    if let Expr::Var(v) = recv_expr { b.define(v, out); }
+                    return Ok(Some(b.const_i64(0)));
+                }
+                "set" if av.len() == 2 && em.kotlin => {
+                    // Kotlin MutableList.set(index, element): replace in place, return old value.
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let idx = av[0];
+                    let old = b.coll_op(CollOp::ListGet, &[recv, idx]);
+                    let pre = b.coll_op(CollOp::Slice, &[recv, zero, idx]);
+                    let after = b.bin(BO::Add, idx, one);
+                    let suf = b.coll_op(CollOp::Slice, &[recv, after, n]);
+                    let mid = b.coll_op(CollOp::NewList, &[av[1]]);
+                    let t = b.coll_op(CollOp::Concat, &[pre, mid]);
+                    let out = b.coll_op(CollOp::Concat, &[t, suf]);
+                    if let Expr::Var(v) = recv_expr { b.define(v, out); }
+                    return Ok(Some(old));
                 }
                 "takeLastWhile" | "dropLastWhile" if av.len() == 1 && em.kotlin => {
                     // takeLastWhile: trailing elements satisfying the predicate; dropLastWhile drops them.
