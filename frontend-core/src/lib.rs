@@ -13334,8 +13334,18 @@ fn promise_box_of(inner: &Expr) -> Expr {
             Expr::Call(String::from("__promise_make"), alloc::vec![Expr::Int(1), ca.first().cloned().unwrap_or(Expr::Int(0))]),
         Expr::Method(r, m, ca) if matches!(&**r, Expr::Var(v) if v == "Future") && m == "value" =>
             Expr::Call(String::from("__promise_make"), alloc::vec![Expr::Int(1), ca.first().cloned().unwrap_or(Expr::Int(0))]),
-        Expr::Method(r, m, ca) if matches!(&**r, Expr::Var(v) if v == "Future") && m == "delayed" =>
-            Expr::Call(String::from("__dart_delayed_box"), alloc::vec![ca.get(1).cloned().unwrap_or(Expr::Int(0))]),
+        Expr::Method(r, m, ca) if matches!(&**r, Expr::Var(v) if v == "Future") && m == "delayed" => {
+            // In `await` position: compute the callback result now and wrap it in a settled box,
+            // so the continuation is scheduled directly as the next microtask (preserving the
+            // microtask ordering of concurrent async functions under `Future.wait`).
+            match ca.get(1) {
+                Some(cb) => Expr::Call(String::from("__promise_make"), alloc::vec![
+                    Expr::Int(1),
+                    Expr::Call(String::from("__apply"), alloc::vec![cb.clone(), Expr::List(Vec::new())]),
+                ]),
+                None => Expr::Call(String::from("__promise_make"), alloc::vec![Expr::Int(1), Expr::Int(0)]),
+            }
+        }
         Expr::Method(r, m, ca) if matches!(&**r, Expr::Var(v) if v == "Future") && m == "wait" =>
             Expr::Call(String::from("__future_wait"), ca.clone()),
         Expr::Call(cn, ca) if cn == "Future.wait" =>
