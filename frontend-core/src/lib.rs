@@ -24241,6 +24241,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         let sched = b.load("__sched").unwrap_or_else(|_| b.const_i64(0));
                         return Ok(b.call(helper_index(em, "__kt_sharedflow_emit"), &[sched, rv, v], Ty::I64));
                     }
+                    "tryEmit" if margs.len() == 1 => {
+                        // SharedFlow.tryEmit(v): emit when the buffer has room; returns true.
+                        let rv = emit_expr(em, b, recv)?;
+                        let v = emit_expr(em, b, &margs[0])?;
+                        let sched = b.load("__sched").unwrap_or_else(|_| b.const_i64(0));
+                        let _ = b.call(helper_index(em, "__kt_sharedflow_emit"), &[sched, rv, v], Ty::I64);
+                        return Ok(b.const_bool(true));
+                    }
                     "asFlow" if margs.is_empty() => {
                         // List.asFlow(): a cold flow is the list itself.
                         return emit_expr(em, b, recv);
