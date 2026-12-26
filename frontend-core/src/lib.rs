@@ -6046,6 +6046,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             "StringBuilder" | "StringBuffer" | "__new_StringBuilder" | "__new_StringBuffer" => RecvKind::StrBuilder,
             "__zeros" | "__mdzeros" | "listOf" | "mutableListOf" | "arrayListOf" => RecvKind::List,
             "flowOf" | "__flow_of" | "__flow_build" | "emptyFlow" | "__new_emptyFlow" => RecvKind::List,
+            "Pair" | "Triple" | "to" => RecvKind::List,
             "mapOf" | "mutableMapOf" | "hashMapOf" | "linkedMapOf" | "__new_Map" | "__typed_map" => RecvKind::Dict,
             "__typed_set" | "__typed_list" | "__range" | "__range_step" | "__down_to" | "__until" => RecvKind::List,
             "__mirror_members" | "__mirror_instance_members" | "keys" | "Keys" => RecvKind::Dict,
@@ -26180,13 +26181,32 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 }
                 return Ok(rv);
             }
-            // Kotlin destructuring `__dtor(obj)` -> call obj.__dtor().
+            // Kotlin destructuring `__dtor(obj)` -> call obj.__dtor(); a `Pair`/`Triple` record
+            // or a plain list value (e.g. `partition` result) decomposes into its components.
             if name == "__dtor" && args.len() == 1 {
+                // Compile-time known Pair/Triple constructor: yield [first, second(, third)].
+                if let Expr::Call(cn, ca) = &args[0] {
+                    if cn == "Pair" && ca.len() == 2 {
+                        let a = emit_expr(em, b, &ca[0])?;
+                        let c = emit_expr(em, b, &ca[1])?;
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[a, c]));
+                    }
+                    if cn == "Triple" && ca.len() == 3 {
+                        let a = emit_expr(em, b, &ca[0])?;
+                        let c = emit_expr(em, b, &ca[1])?;
+                        let d = emit_expr(em, b, &ca[2])?;
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[a, c, d]));
+                    }
+                }
                 if let Some(cls) = receiver_class_of(em, &args[0]) {
                     if let Some(owner) = resolve_method_owner(em, &cls, "__dtor") {
                         let rv = emit_expr(em, b, &args[0])?;
                         if let Some(r) = emit_user_method(em, b, &owner, "__dtor", rv, &[], &[])? { return Ok(r); }
                     }
+                }
+                // Value whose receiver kind is a list (Pair/Triple/partition/windowed results).
+                if matches!(recv_kind_of(em, &args[0]), RecvKind::List) {
+                    return emit_expr(em, b, &args[0]);
                 }
                 return Ok(b.const_i64(0));
             }
@@ -27881,6 +27901,16 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // C++ `to_string(x)` / `std::to_string(x)` -> string.
             if (target == "to_string" || target == "to_string") && args.len() == 1 {
                 return Ok(b.builtin(easy_lang_ir::B::Str, &[av[0]], Ty::Str));
+            }
+            if target == "Triple" && args.len() == 3 {
+                let a = emit_expr(em, b, &args[0])?;
+                let c = emit_expr(em, b, &args[1])?;
+                let d = emit_expr(em, b, &args[2])?;
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[a, c, d]));
+            }
+            // Kotlin `a to b` infix pair constructor.
+            if target == "to" && args.len() == 2 {
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[av[0], av[1]]));
             }
             // Kotlin `Pair(a, b)` / `Triple(a, b, c)` -> 2/3-element record.
             if target == "Pair" && args.len() == 2 {
