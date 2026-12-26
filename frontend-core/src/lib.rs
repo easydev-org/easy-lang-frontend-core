@@ -10779,6 +10779,59 @@ fn emit_builtin_method(
                     if av.len() != 1 { return Ok(None); }
                     return Ok(Some(b.coll_op(CollOp::DictRemove, &[recv, av[0]])));
                 }
+                "getOrPut" if av.len() == 2 && em.kotlin => {
+                    // Kotlin MutableMap.getOrPut(key) { default }: return the existing value or
+                    // insert (and return) the lambda result when the key is absent.
+                    let ks = b.builtin(B::Keys, &[recv], Ty::Unit);
+                    let has = b.builtin(B::Contains, &[ks, av[0]], Ty::Bool);
+                    let cur = b.coll_op(CollOp::DictGet, &[recv, av[0]]);
+                    let k = av[0];
+                    let r = b.if_else_value(has, |_| Ok(cur), |bb2| {
+                        let val = bb2.apply(av[1], &[]);
+                        let _ = bb2.coll_op(CollOp::DictSet, &[recv, k, val]);
+                        Ok(val)
+                    }).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(r));
+                }
+                "getOrDefault" if av.len() == 2 && em.kotlin => {
+                    let ks = b.builtin(B::Keys, &[recv], Ty::Unit);
+                    let has = b.builtin(B::Contains, &[ks, av[0]], Ty::Bool);
+                    let cur = b.coll_op(CollOp::DictGet, &[recv, av[0]]);
+                    return b.if_else_value(has, |_| Ok(cur), |_| Ok(av[1])).map_err(|e| alloc::format!("{}", e)).map(Some);
+                }
+                "putAll" if av.len() == 1 && em.kotlin => {
+                    // Kotlin MutableMap.putAll(other): copy every key/value of `other` into recv.
+                    let other = av[0];
+                    let ks = b.builtin(B::Keys, &[other], Ty::Unit);
+                    let n = b.coll_op(CollOp::Len, &[ks]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let rn = alloc::format!("__pa_r_{}", b.block_count());
+                    let kn = alloc::format!("__pa_k_{}", b.block_count());
+                    let on = alloc::format!("__pa_o_{}", b.block_count());
+                    b.define(&rn, recv);
+                    b.define(&kn, ks);
+                    b.define(&on, other);
+                    b.define("__pa_i", zero);
+                    let rnc = rn.clone(); let knc = kn.clone(); let onc = on.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__pa_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__pa_i").map_err(|e| alloc::format!("{}", e))?;
+                            let kv = bb.load(&knc).map_err(|e| alloc::format!("{}", e))?;
+                            let k = bb.coll_op(CollOp::ListGet, &[kv, i]);
+                            let ov = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                            let v = bb.coll_op(CollOp::DictGet, &[ov, k]);
+                            let cur = bb.load(&rnc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.coll_op(CollOp::DictSet, &[cur, k, v]);
+                            bb.define(&rnc, nx);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__pa_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&rn).map_err(|e| alloc::format!("{}", e))?));
+                }
                 "toString" | "ToString" => return Ok(Some(b.builtin(B::Str, &[recv], Ty::Str))),
                 _ => return Ok(None),
             }
