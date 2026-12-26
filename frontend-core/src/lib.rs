@@ -895,6 +895,8 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     let mut ordered: Vec<Func> = Vec::new();
     if ast.dart {
         // `__entry_key(p)` / `__entry_value(p)` — read the key/value of a `[key, value]` entry pair.
+    if ast.funcs.iter().any(|f| body_has_call(&f.body, "mapValues") || body_has_call(&f.body, "mapKeys"))
+        || ast.structs.iter().any(|sd| sd.methods.iter().any(|m| body_has_call(&m.body, "mapValues") || body_has_call(&m.body, "mapKeys"))) {
     ordered.push(Func {
         name: String::from("__entry_key"), tparams: Vec::new(),
         params: alloc::vec![(String::from("p"), Ty::I64)], ret: Ty::I64,
@@ -907,6 +909,9 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         is_static: false, is_export: false, defaults: Vec::new(),
         body: alloc::vec![Stmt::Return(Expr::Index(Box::new(Expr::Var(String::from("p"))), Box::new(Expr::Int(1))))],
     });
+    }
+    if ast.funcs.iter().any(|f| body_has_call(&f.body, "Future.delayed"))
+        || ast.structs.iter().any(|sd| sd.methods.iter().any(|m| body_has_call(&m.body, "Future.delayed"))) {
     // `__dart_delayed_cb(box, cb)` — microtask body for `Future.delayed(d, () => v)`:
         // evaluate `cb()` (when present) and settle `box` with the result.
         ordered.push(Func {
@@ -935,6 +940,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 Stmt::Return(Expr::Var(String::from("__dbx"))),
             ],
         });
+    }
     }
     // Only emit the iolist flattening helper for programs that call `iolist_to_binary`
     // (eramo); it uses `__type_of`, which not every backend lowers.
