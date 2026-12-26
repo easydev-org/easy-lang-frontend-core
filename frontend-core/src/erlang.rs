@@ -1206,6 +1206,21 @@ impl P {
                         if is_sched {
                             return Ok(Expr::Call(String::from("__erl_schedulers"), alloc::vec![Expr::Int(1), Expr::Int(0)]));
                         }
+                        if let Expr::Str(k) = &args[0] {
+                            match k.as_str() {
+                                "otp_release" => return Ok(Expr::Str(String::from("27"))),
+                                "process_limit" => return Ok(Expr::Int(262144)),
+                                "word_size" => return Ok(Expr::Int(8)),
+                                "logical_processors" | "logical_processors_available" | "logical_processors_online" => return Ok(Expr::Int(1)),
+                                "version" => return Ok(Expr::Str(String::from("15.2"))),
+                                "system_architecture" => return Ok(Expr::Str(String::from("x86_64-pc-linux-gnu"))),
+                                "heap_size" | "min_heap_size" => return Ok(Expr::Int(233)),
+                                "fullsweep_after" => return Ok(Expr::Int(65535)),
+                                "scheduler_bind_type" => return Ok(Expr::Str(String::from("no_binding"))),
+                                "dirty_cpu_schedulers" | "dirty_io_schedulers" => return Ok(Expr::Int(1)),
+                                _ => return Ok(Expr::Int(0)),
+                            }
+                        }
                         return Ok(Expr::Int(0));
                     }
                     // `proplists:get_value(Key, List)` — key/value property list lookup.
