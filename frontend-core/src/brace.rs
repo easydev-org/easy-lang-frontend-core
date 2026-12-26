@@ -4584,6 +4584,33 @@ impl P {
                     }
                 }
             }
+            // Kotlin generic call / constructor: `flowOf<Int>()`, `mutableListOf<Int>()`,
+            // `emptyList<Int>()`, `listOf<Int>(1)` — skip `<...>` type arguments when an
+            // argument list or trailing brace block follows.
+            if self.syn.kotlin && self.at_op("<") {
+                if let Expr::Var(nm) = &e {
+                    let nmc = nm.clone();
+                    let save_t = self.i;
+                    if self.scan_type_args_text().is_some() {
+                        if self.at_op("(") {
+                            self.i += 1;
+                            let mut args = self.parse_call_args()?;
+                            if self.at_op("{") && self.is_brace_lambda() {
+                                let lam = self.primary()?;
+                                args.push(lam);
+                            }
+                            e = Expr::Call(nmc, args);
+                            continue;
+                        }
+                        if self.at_op("{") && self.is_brace_lambda() {
+                            let lam = self.primary()?;
+                            e = Expr::Call(nmc, alloc::vec![lam]);
+                            continue;
+                        }
+                    }
+                    self.i = save_t;
+                }
+            }
             // Kotlin `select<T> { branch; ... }`: generic type argument before the brace block.
             if self.syn.kotlin && self.at_op("<") {
                 if let Expr::Var(nm) = &e {
@@ -5524,6 +5551,14 @@ impl P {
                             self.eat_op("(")?; self.eat_op(")")?;
                             return Ok(Expr::Call(alloc::format!("__dart_{}", w), alloc::vec![Expr::Str(targ)]));
                         }
+                        // Kotlin lowercase generic function call `listOf<Int>()`, `flowOf<Int>()`,
+                        // `emptyList<Int>()`: rewind so the postfix branch erases the type args and
+                        // produces a plain call.
+                        let is_lower_fn = self.syn.kotlin
+                            && w.chars().next().map(|c| c.is_lowercase()).unwrap_or(false)
+                            && !matches!(w.as_str(), "int" | "long" | "double" | "float" | "bool" | "string" | "char")
+                            && !self.pending_structs.iter().any(|sd| sd.name == w);
+                        if is_lower_fn { self.i = save; return Ok(Expr::Var(w)); }
                         self.i += 1; // '('
                         self.i += 1; // ')'
                         // `Ty<...>()` — empty generic construction
@@ -5537,7 +5572,14 @@ impl P {
                     }
                     // Kotlin generic construction with arguments: `Channel<Int>(2)`,
                     // `MutableSharedFlow<Int>(replay = 1)` (named arguments supported).
+                    // Lowercase generic callees (`listOf<Int>()`, `flowOf<Int>()`,
+                    // `emptyList<Int>()`, `mutableListOf<Int>()`) are function calls, not
+                    // constructors: rewind so the postfix generic-call branch drops the type args.
                     if self.syn.kotlin && self.at_op("(") {
+                        let is_lower_fn = w.chars().next().map(|c| c.is_lowercase()).unwrap_or(false)
+                            && !matches!(w.as_str(), "int" | "long" | "double" | "float" | "bool" | "string" | "char")
+                            && !self.pending_structs.iter().any(|sd| sd.name == w);
+                        if is_lower_fn { self.i = save; return Ok(Expr::Var(w)); }
                         self.i += 1; // consume '(' — parse_call_args expects it consumed
                         let args = self.parse_call_args()?;
                         return Ok(Expr::Call(alloc::format!("__new_{}", w), args));
