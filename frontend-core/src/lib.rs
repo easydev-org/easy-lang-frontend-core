@@ -6074,7 +6074,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             "toString" | "toUpperCase" | "toLowerCase" | "trim" | "substring" | "replace"
             | "charAt" | "upper" | "lower" | "strip" | "uppercase" | "lowercase" | "replaceAll"
             | "uppercaseChar" | "lowercaseChar" => RecvKind::Str,
-            "keys" | "Keys" | "instanceMembers" | "associateWith" | "associateBy" | "groupBy" | "mapValues" | "mapKeys" => RecvKind::Dict,
+            "keys" | "Keys" | "instanceMembers" | "associateWith" | "associateBy" | "associate" | "groupBy" | "mapValues" | "mapKeys" => RecvKind::Dict,
             "keySet" | "values" | "entrySet" | "toArray" | "asList" | "subList" => RecvKind::List,
             "stream" | "filter" | "map" | "mapToInt" | "mapToLong" | "mapToDouble" | "sorted"
             | "reversed" | "toList" | "toSet" | "where" | "every" | "any" | "count" | "fold" | "joinToString"
@@ -6088,7 +6088,8 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             | "mapIndexed" | "filterIndexed" | "asFlow" | "onEach" | "onStart" | "onCompletion" | "onEmpty" | "retry" | "buffer" | "distinctUntilChanged" | "single" | "singleOrNull"
             | "firstOrNull" | "lastOrNull" | "flatMapConcat" | "flatMapMerge" | "zip" | "chunked" | "scan" | "runningFold" | "sortedByDescending" | "maxOrNull" | "minOrNull" | "windowed"
             | "collectIndexed" | "collect" | "emptyFlow" | "reduce" | "catch" | "flowOn" | "conflate"
-            | "firstOrNull" | "toMutableList" | "toTypedArray" | "deferred" | "expand" | "dropLast" | "zipWithNext" | "runningReduce" | "indexOfFirst" | "indexOfLast" | "foldIndexed" | "reduceIndexed" | "partition" | "takeLastWhile" | "dropLastWhile" | "getOrNull" | "getOrElse" | "toMutableList" | "toTypedArray" | "elementAtOrNull" | "filterNotNull" | "mapNotNull" => RecvKind::List,
+            | "firstOrNull" | "toMutableList" | "toTypedArray" | "deferred" | "expand" | "dropLast" | "zipWithNext" | "runningReduce" | "indexOfFirst" | "indexOfLast" | "foldIndexed" | "reduceIndexed" | "partition" | "takeLastWhile" | "dropLastWhile" | "getOrNull" | "getOrElse" | "toMutableList" | "toTypedArray" | "elementAtOrNull" | "filterNotNull" | "mapNotNull"
+            | "flatten" | "asSequence" | "sequenceOf" => RecvKind::List,
             _ => RecvKind::Unknown,
         },
         _ => RecvKind::Unknown,
@@ -10545,6 +10546,161 @@ fn emit_builtin_method(
                             bb.define(&onc, nx);
                             let i2 = bb.bin(BO::Add, i, one);
                             bb.define("__amap_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "associate" if em.kotlin && (av.len() == 1 || av.len() == 2) => {
+                    // Kotlin `xs.associate { k -> v }` (the lambda returns a Pair from `k to v`) or
+                    // `associate(keySel, valueSel)` -> map.
+                    let xs = recv;
+                    let kf = av[0];
+                    let vf = if av.len() == 2 { Some(av[1]) } else { None };
+                    let n = b.coll_op(CollOp::Len, &[xs]);
+                    let out = b.coll_op(CollOp::NewDict, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let rn = alloc::format!("__asoc_r_{}", b.block_count());
+                    let on = alloc::format!("__asoc_o_{}", b.block_count());
+                    b.define(&rn, xs);
+                    b.define(&on, out);
+                    b.define("__asoc_i", zero);
+                    let rnc = rn.clone(); let onc = on.clone();
+                    match vf {
+                        Some(f2) => {
+                            b.while_loop(
+                                |bb| { let i = bb.load("__asoc_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                                |bb| {
+                                    let i = bb.load("__asoc_i").map_err(|e| alloc::format!("{}", e))?;
+                                    let src = bb.load(&rnc).map_err(|e| alloc::format!("{}", e))?;
+                                    let x = bb.coll_op(CollOp::ListGet, &[src, i]);
+                                    let k = bb.call_ind(kf, x);
+                                    let v = bb.call_ind(f2, x);
+                                    let cur = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                                    let _ = bb.coll_op(CollOp::DictSet, &[cur, k, v]);
+                                    let i2 = bb.bin(BO::Add, i, one);
+                                    bb.define("__asoc_i", i2);
+                                    Ok(())
+                                },
+                            ).map_err(|e| alloc::format!("{}", e))?;
+                        }
+                        None => {
+                            b.while_loop(
+                                |bb| { let i = bb.load("__asoc_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                                |bb| {
+                                    let i = bb.load("__asoc_i").map_err(|e| alloc::format!("{}", e))?;
+                                    let src = bb.load(&rnc).map_err(|e| alloc::format!("{}", e))?;
+                                    let x = bb.coll_op(CollOp::ListGet, &[src, i]);
+                                    let pair = bb.call_ind(kf, x);
+                                    // `Pair(a, b)` is a record `{first, second}` on reference-object
+                                    // targets; a plain `[k, v]` list is handled by kind dispatch.
+                                    let kind = bb.builtin(easy_lang_ir::B::TypeOf, &[pair], Ty::Str);
+                                    let list_k = bb.const_str("list");
+                                    let is_list = bb.bin(BO::Eq, kind, list_k);
+                                    let zero_i = bb.const_i64(0);
+                                    let one_i = bb.const_i64(1);
+                                    let lk = bb.coll_op(CollOp::ListGet, &[pair, zero_i]);
+                                    let lv = bb.coll_op(CollOp::ListGet, &[pair, one_i]);
+                                    let fk = bb.obj_get(pair, "first");
+                                    let fv = bb.obj_get(pair, "second");
+                                    let kv = bb.if_else_value(is_list, |_| Ok(lk), |_| Ok(fk)).map_err(|e| alloc::format!("{}", e))?;
+                                    let vv = bb.if_else_value(is_list, |_| Ok(lv), |_| Ok(fv)).map_err(|e| alloc::format!("{}", e))?;
+                                    let cur = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                                    let _ = bb.coll_op(CollOp::DictSet, &[cur, kv, vv]);
+                                    let i2 = bb.bin(BO::Add, i, one);
+                                    bb.define("__asoc_i", i2);
+                                    Ok(())
+                                },
+                            ).map_err(|e| alloc::format!("{}", e))?;
+                        }
+                    }
+                    return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "firstOrNull" if em.kotlin && av.len() <= 1 => {
+                    // Kotlin `firstOrNull()` / `firstOrNull { pred }`: first element (or first
+                    // matching), else null(0).
+                    let xs = recv;
+                    let n = b.coll_op(CollOp::Len, &[xs]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let resn = alloc::format!("__fon_r_{}", b.block_count());
+                    let foundn = alloc::format!("__fon_f_{}", b.block_count());
+                    b.define(&resn, zero);
+                    b.define(&foundn, zero);
+                    let xn = alloc::format!("__fon_x_{}", b.block_count());
+                    b.define(&xn, xs);
+                    b.define("__fon_i", zero);
+                    let rc = resn.clone(); let fc = foundn.clone(); let xc = xn.clone();
+                    let pred = if av.len() == 1 { Some(av[0]) } else { None };
+                    b.while_loop(
+                        |bb| {
+                            let i = bb.load("__fon_i").map_err(|e| alloc::format!("{}", e))?;
+                            let f = bb.load(&fc).map_err(|e| alloc::format!("{}", e))?;
+                            let go = bb.bin(BO::Eq, f, zero);
+                            let lt = bb.bin(BO::Lt, i, n);
+                            Ok(bb.bin(BO::And, lt, go))
+                        },
+                        |bb| {
+                            let i = bb.load("__fon_i").map_err(|e| alloc::format!("{}", e))?;
+                            let src = bb.load(&xc).map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[src, i]);
+                            let ok = match pred {
+                                Some(p) => {
+                                    let r = bb.call_ind(p, x);
+                                    let z = bb.const_i64(0);
+                                    bb.bin(BO::Ne, r, z)
+                                }
+                                None => bb.const_bool(true),
+                            };
+                            let r = bb.load(&rc).map_err(|e| alloc::format!("{}", e))?;
+                            let nr = bb.if_else_value(ok, |_| Ok(x), |_| Ok(r)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&rc, nr);
+                            let f = bb.load(&fc).map_err(|e| alloc::format!("{}", e))?;
+                            let o1 = bb.const_i64(1);
+                            let nf = bb.if_else_value(ok, |_| Ok(o1), |_| Ok(f)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&fc, nf);
+                            let i_now = bb.load("__fon_i").map_err(|e| alloc::format!("{}", e))?;
+                            let i2 = bb.bin(BO::Add, i_now, one);
+                            bb.define("__fon_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&resn).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "none" if em.kotlin && av.len() == 1 => {
+                    // Kotlin `xs.none { pred }`: true when no element matches.
+                    let xs = recv;
+                    let f = av[0];
+                    let kept = emit_array_method(em, b, "filter", xs, f)?;
+                    let n = b.coll_op(CollOp::Len, &[kept]);
+                    let zero = b.const_i64(0);
+                    return Ok(Some(b.bin(BO::Eq, n, zero)));
+                }
+                "flatten" if em.kotlin && av.is_empty() => {
+                    // Kotlin `listOf(listOf(1,2), listOf(3)).flatten()`: concatenate nested lists
+                    // (use CollOp::Concat; JS-style `+` is not a list concat on every target).
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let rn = alloc::format!("__kflat_r_{}", b.block_count());
+                    let on = alloc::format!("__kflat_o_{}", b.block_count());
+                    b.define(&rn, recv);
+                    b.define(&on, out);
+                    b.define("__kflat_i", zero);
+                    let rc = rn.clone(); let oc = on.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__kflat_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__kflat_i").map_err(|e| alloc::format!("{}", e))?;
+                            let src = bb.load(&rc).map_err(|e| alloc::format!("{}", e))?;
+                            let sub = bb.coll_op(CollOp::ListGet, &[src, i]);
+                            let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                            let joined = bb.coll_op(CollOp::Concat, &[cur, sub]);
+                            bb.define(&oc, joined);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__kflat_i", i2);
                             Ok(())
                         },
                     ).map_err(|e| alloc::format!("{}", e))?;
@@ -28127,6 +28283,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if target == "to" && args.len() == 2 {
                 return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[av[0], av[1]]));
             }
+            // Kotlin `sequenceOf(a, b, ...)` -> list value (eager sequence model).
+            if target == "sequenceOf" {
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &av));
+            }
             // Kotlin `Pair(a, b)` / `Triple(a, b, c)` -> 2/3-element record.
             if target == "Pair" && args.len() == 2 {
                 let a = emit_expr(em, b, &args[0])?;
@@ -30126,6 +30286,9 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         return b.if_else_value(is_channel,
                             |bb| Ok(bb.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, one])),
                             |_| Ok(rv)).map_err(|e| alloc::format!("{}", e));
+                    }
+                    "asSequence" if margs.is_empty() => {
+                        return emit_expr(em, b, recv);
                     }
                     "mapIndexed" if margs.len() == 1 => {
                         // Flow.mapIndexed { i, v -> ... }
