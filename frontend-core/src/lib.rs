@@ -893,6 +893,34 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     // Seed: non-template functions keep their names; template declarations are recorded for later.
     let mut templates: BTreeMap<String, Func> = BTreeMap::new();
     let mut ordered: Vec<Func> = Vec::new();
+    // `__dart_delayed_cb(box, cb)` — microtask body for `Future.delayed(d, () => v)`:
+    // evaluate `cb()` (when present) and settle `box` with the result.
+    ordered.push(Func {
+        name: String::from("__dart_delayed_cb"), tparams: Vec::new(),
+        params: alloc::vec![(String::from("box"), Ty::I64), (String::from("cb"), Ty::I64)], ret: Ty::I64,
+        is_static: false, is_export: false, defaults: Vec::new(),
+        body: alloc::vec![
+            Stmt::Let(String::from("__dv"), None, Expr::Int(0)),
+            Stmt::If(
+                Expr::Bin(BinOp::Ne, Box::new(Expr::Var(String::from("cb"))), Box::new(Expr::Int(0))),
+                alloc::vec![Stmt::Assign(String::from("__dv"), Expr::Call(String::from("__apply"), alloc::vec![Expr::Var(String::from("cb")), Expr::List(Vec::new())]))],
+                alloc::vec![],
+            ),
+            Stmt::ExprStmt(Expr::Call(String::from("__promise_settle"), alloc::vec![Expr::Var(String::from("box")), Expr::Int(1), Expr::Var(String::from("__dv"))])),
+            Stmt::Return(Expr::Int(0)),
+        ],
+    });
+    // `__dart_delayed_box(cb)` -> pending promise box settled from a microtask.
+    ordered.push(Func {
+        name: String::from("__dart_delayed_box"), tparams: Vec::new(),
+        params: alloc::vec![(String::from("cb"), Ty::I64)], ret: Ty::I64,
+        is_static: false, is_export: false, defaults: Vec::new(),
+        body: alloc::vec![
+            Stmt::Let(String::from("__dbx"), None, Expr::List(alloc::vec![Expr::Int(2), Expr::Int(0), Expr::List(Vec::new())])),
+            Stmt::ExprStmt(Expr::Call(String::from("__schedule"), alloc::vec![Expr::ClosureRef(String::from("__dart_delayed_cb"), alloc::vec![String::from("__dbx"), String::from("cb")])])),
+            Stmt::Return(Expr::Var(String::from("__dbx"))),
+        ],
+    });
     // `__erl_iolist_bytes(x)` — flatten an iolist (nested lists of ints / `[packed, bits]`
     // binaries / 8-bit ints) into a byte list. Used by `iolist_to_binary` and binary building.
     ordered.push(Func {
@@ -13298,12 +13326,16 @@ fn promise_box_of(inner: &Expr) -> Expr {
             Expr::Call(String::from("__promise_make"), alloc::vec![Expr::Int(1), ca.first().cloned().unwrap_or(Expr::Int(0))]),
         Expr::Method(r, m, ca) if matches!(&**r, Expr::Var(v) if v == "Future") && m == "value" =>
             Expr::Call(String::from("__promise_make"), alloc::vec![Expr::Int(1), ca.first().cloned().unwrap_or(Expr::Int(0))]),
-        Expr::Method(r, m, _) if matches!(&**r, Expr::Var(v) if v == "Future") && m == "delayed" =>
-            Expr::Call(String::from("__promise_make"), alloc::vec![Expr::Int(1), Expr::Int(0)]),
+        Expr::Method(r, m, ca) if matches!(&**r, Expr::Var(v) if v == "Future") && m == "delayed" =>
+            Expr::Call(String::from("__dart_delayed_box"), alloc::vec![ca.get(1).cloned().unwrap_or(Expr::Int(0))]),
         Expr::Method(r, m, ca) if matches!(&**r, Expr::Var(v) if v == "Future") && m == "wait" =>
             Expr::Call(String::from("__future_wait"), ca.clone()),
         Expr::Call(cn, ca) if cn == "Future.wait" =>
             Expr::Call(String::from("__future_wait"), ca.clone()),
+        Expr::Call(cn, ca) if cn == "Future.error" =>
+            Expr::Call(String::from("__promise_make"), alloc::vec![Expr::Int(0), ca.first().cloned().unwrap_or(Expr::Int(0))]),
+        Expr::Method(r, m, ca) if matches!(&**r, Expr::Var(v) if v == "Future") && m == "error" =>
+            Expr::Call(String::from("__promise_make"), alloc::vec![Expr::Int(0), ca.first().cloned().unwrap_or(Expr::Int(0))]),
         other => Expr::Call(String::from("__promise_coerce"), alloc::vec![other.clone()]),
     }
 }
@@ -14971,7 +15003,7 @@ fn rewrite_promises_expr(e: &mut Expr, found: &mut bool) {
         Expr::Method(r, m, a) => {
             rewrite_promises_expr(r, found);
             for x in a.iter_mut() { rewrite_promises_expr(x, found); }
-            if (m == "then" || m == "catch") && a.len() == 1 {
+            if (m == "then" || m == "catch" || m == "catchError") && a.len() == 1 {
                 let recv = promise_box_expr(r);
                 let cb = a[0].clone();
                 let helper = if m == "then" { "__promise_then" } else { "__promise_catch" };
@@ -16832,6 +16864,13 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
                 let rv = emit_expr(em, b, recv)?;
                 let v = emit_expr(em, b, &margs[0])?;
                 let st = b.const_i64(1);
+                let _ = b.call(helper_index(em, "__promise_settle"), &[rv, st, v], Ty::I64);
+                return Ok(Some(b.const_i64(0)));
+            }
+            if mname == "completeError" && (margs.len() == 1 || margs.len() == 2) {
+                let rv = emit_expr(em, b, recv)?;
+                let v = emit_expr(em, b, &margs[0])?;
+                let st = b.const_i64(0);
                 let _ = b.call(helper_index(em, "__promise_settle"), &[rv, st, v], Ty::I64);
                 return Ok(Some(b.const_i64(0)));
             }
@@ -22373,6 +22412,22 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let rs = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
                 return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[st, v, rs]));
             }
+            if name == "Future.error" && args.len() == 1 {
+                // `Future.error(e)` -> rejected promise box `[0, e, []]`.
+                let v = emit_expr(em, b, &args[0])?;
+                let st = b.const_i64(0);
+                let rs = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[st, v, rs]));
+            }
+            if name == "Future.delayed" && (args.len() == 1 || args.len() == 2) {
+                // `Future.delayed(dur[, () => v])`: pending box settled from a microtask with the
+                // computation's result (0 when omitted).
+                let cbv = match args.get(1) {
+                    Some(cb) => emit_expr(em, b, cb)?,
+                    None => b.const_i64(0),
+                };
+                return Ok(b.call(helper_index(em, "__dart_delayed_box"), &[cbv], Ty::I64));
+            }
             if name == "scheduleMicrotask" && args.len() == 1 {
                 let fv = emit_expr(em, b, &args[0])?;
                 b.schedule(fv);
@@ -25694,18 +25749,19 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 }
                 if mname == "delayed" {
                     // Pending box settled from a scheduled microtask (matching Future.delayed's
-                    // asynchronous completion).
-                    let st = b.const_i64(2);
-                    let z = b.const_i64(0);
+                    // asynchronous completion); an optional computation `() => v` is evaluated
+                    // when the microtask fires.
+                    let cbv = match margs.get(1) {
+                        Some(cb) => emit_expr(em, b, cb)?,
+                        None => b.const_i64(0),
+                    };
+                    return Ok(b.call(helper_index(em, "__dart_delayed_box"), &[cbv], Ty::I64));
+                }
+                if mname == "error" && margs.len() == 1 {
+                    let v = emit_expr(em, b, &margs[0])?;
+                    let st = b.const_i64(0);
                     let rs = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
-                    let bx = b.coll_op(easy_lang_ir::CollOp::NewList, &[st, z, rs]);
-                    b.define("__fd_box", bx);
-                    let settle = Expr::Lambda(Vec::new(), alloc::vec![
-                        Stmt::ExprStmt(Expr::Call(String::from("__promise_settle"), alloc::vec![Expr::Var(String::from("__fd_box")), Expr::Int(1), Expr::Int(0)])),
-                    ]);
-                    let fv = emit_expr(em, b, &settle)?;
-                    b.schedule(fv);
-                    return Ok(bx);
+                    return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[st, v, rs]));
                 }
                 if mname == "wait" && margs.len() == 1 {
                     return Ok(b.const_i64(0));
