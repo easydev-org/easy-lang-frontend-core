@@ -11553,13 +11553,49 @@ fn emit_builtin_method(
                 }
                 "findIndex" => {
                     if av.len() != 1 { return Ok(None); }
-                    let out = emit_array_method(em, b, "filter", recv, av[0])?;
-                    let n = b.coll_op(CollOp::Len, &[out]);
+                    // First index satisfying pred, else -1.
+                    let n = b.coll_op(CollOp::Len, &[recv]);
                     let z = b.const_i64(0);
+                    let one = b.const_i64(1);
                     let neg = b.const_i64(-1);
-                    let gt = b.bin(BO::Gt, n, z);
-                    let r = b.if_else_value(gt, |_| Ok(z), |_| Ok(neg)).map_err(|e| alloc::format!("{}", e))?;
-                    return Ok(Some(r));
+                    let rn = alloc::format!("__fidx_r_{}", b.block_count());
+                    let fnm = alloc::format!("__fidx_f_{}", b.block_count());
+                    let xn = alloc::format!("__fidx_x_{}", b.block_count());
+                    b.define(&rn, neg);
+                    b.define(&fnm, z);
+                    b.define(&xn, recv);
+                    b.define("__fidx_i", z);
+                    let rc = rn.clone(); let fc = fnm.clone(); let xc = xn.clone();
+                    let pred = av[0];
+                    b.while_loop(
+                        |bb| {
+                            let i = bb.load("__fidx_i").map_err(|e| alloc::format!("{}", e))?;
+                            let f = bb.load(&fc).map_err(|e| alloc::format!("{}", e))?;
+                            let go = bb.bin(BO::Eq, f, z);
+                            let lt = bb.bin(BO::Lt, i, n);
+                            Ok(bb.bin(BO::And, lt, go))
+                        },
+                        |bb| {
+                            let i = bb.load("__fidx_i").map_err(|e| alloc::format!("{}", e))?;
+                            let src = bb.load(&xc).map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[src, i]);
+                            let p = bb.call_ind(pred, x);
+                            let zz = bb.const_i64(0);
+                            let hit = bb.bin(BO::Ne, p, zz);
+                            let r = bb.load(&rc).map_err(|e| alloc::format!("{}", e))?;
+                            let nr = bb.if_else_value(hit, |_| Ok(i), |_| Ok(r)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&rc, nr);
+                            let f = bb.load(&fc).map_err(|e| alloc::format!("{}", e))?;
+                            let o1 = bb.const_i64(1);
+                            let nf = bb.if_else_value(hit, |_| Ok(o1), |_| Ok(f)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&fc, nf);
+                            let i_now = bb.load("__fidx_i").map_err(|e| alloc::format!("{}", e))?;
+                            let i2 = bb.bin(BO::Add, i_now, one);
+                            bb.define("__fidx_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&rn).map_err(|e| alloc::format!("{}", e))?));
                 }
                 "includes" => {
                     if av.len() != 1 { return Ok(None); }
@@ -19523,6 +19559,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &vs));
             }
             if (name == "parseInt" || name == "parseFloat") && args.len() >= 1 {
+                // JS `parseInt(str[, radix])`: an explicit radix parses with that base.
+                if name == "parseInt" && args.len() == 2 {
+                    if let Expr::Int(radix) = &args[1] {
+                        if let Some(t) = match &args[0] { Expr::Str(x) => Some(x.clone()), _ => None } {
+                            let v = i64::from_str_radix(t.trim(), *radix as u32).unwrap_or(0);
+                            return Ok(b.const_i64(v));
+                        }
+                    }
+                }
                 let a = emit_expr(em, b, &args[0])?;
                 if name == "parseInt" {
                     return Ok(b.builtin(easy_lang_ir::B::StrParsePrefixNum, &[a], Ty::I64));
@@ -28283,6 +28328,16 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         if let Some(r) = acc { return Ok(r); }
                     }
                 }
+            }
+            // JS `Math.sign(x)`: -1/0/1.
+            if name == "Math.sign" && args.len() == 1 {
+                let z = b.const_i64(0);
+                let one = b.const_i64(1);
+                let neg = b.const_i64(-1);
+                let lt = b.bin(BinOp::Lt, av[0], z);
+                let gt = b.bin(BinOp::Gt, av[0], z);
+                let r1 = b.if_else_value(lt, |_| Ok(neg), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?;
+                return b.if_else_value(gt, |_| Ok(one), |_| Ok(r1)).map_err(|e| alloc::format!("{}", e));
             }
             // C++ `to_string(x)` / `std::to_string(x)` -> string.
             if (target == "to_string" || target == "to_string") && args.len() == 1 {
