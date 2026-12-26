@@ -20,6 +20,7 @@ enum Tok {
     Id(String),
     Atom(String),
     Num(i64),
+    Float(f64),
     Str(String),
     Op(String),
     Dot,
@@ -48,7 +49,34 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
         if c.is_ascii_digit() {
             let mut s = String::new();
             while i < b.len() && b[i].is_ascii_digit() { s.push(b[i]); i += 1; }
+            // Float literal `2.5` / `1.0e3` (a `.` followed by a digit; a bare `.` ends a form).
+            if i + 1 < b.len() && b[i] == '.' && b[i + 1].is_ascii_digit() {
+                s.push('.'); i += 1;
+                while i < b.len() && b[i].is_ascii_digit() { s.push(b[i]); i += 1; }
+                if i < b.len() && (b[i] == 'e' || b[i] == 'E') {
+                    s.push('e'); i += 1;
+                    if i < b.len() && (b[i] == '+' || b[i] == '-') { s.push(b[i]); i += 1; }
+                    while i < b.len() && b[i].is_ascii_digit() { s.push(b[i]); i += 1; }
+                }
+                out.push(Tok::Float(s.parse().map_err(|_| "erl: float")?));
+                continue;
+            }
             out.push(Tok::Num(s.parse().map_err(|_| "erl: int")?));
+            continue;
+        }
+        // Character literal `$0`, `$a`, `$\n`.
+        if c == '$' {
+            i += 1;
+            if i >= b.len() { return Err("erl: bad char literal".into()); }
+            if b[i] == '\\' && i + 1 < b.len() {
+                i += 1;
+                let ch = match b[i] { 'n' => '\n', 't' => '\t', 'r' => '\r', other => other };
+                out.push(Tok::Num(ch as i64));
+                i += 1;
+            } else {
+                out.push(Tok::Num(b[i] as i64));
+                i += 1;
+            }
             continue;
         }
         // `_name` (underscore followed by identifier chars) is an Erlang variable (commonly used
@@ -1017,6 +1045,7 @@ impl P {
         }
         match self.bump() {
             Some(Tok::Num(n)) => Ok(Expr::Int(n)),
+            Some(Tok::Float(f)) => Ok(Expr::Float(f)),
             Some(Tok::Str(s)) => Ok(Expr::Str(s)),
             Some(Tok::Id(v)) => {
                 // A call on a variable holding a fun: `F(A, B)` -> `__apply(F, [A, B])`.
