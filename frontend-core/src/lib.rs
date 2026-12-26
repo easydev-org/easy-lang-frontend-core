@@ -10095,6 +10095,146 @@ fn emit_builtin_method(
                     let r = b.load("__fn_out").map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(r));
                 }
+                "removeIf" | "removeAll" if av.len() == 1 && em.kotlin => {
+                    // Kotlin `MutableList.removeIf { pred }` (and `removeAll(pred)`): drop matches.
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let rn = alloc::format!("__krif_r_{}", b.block_count());
+                    let on = alloc::format!("__krif_o_{}", b.block_count());
+                    b.define(&rn, recv);
+                    b.define(&on, out);
+                    b.define("__krif_i", zero);
+                    let pred = av[0];
+                    let rnc = rn.clone(); let onc = on.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__krif_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__krif_i").map_err(|e| alloc::format!("{}", e))?;
+                            let src = bb.load(&rnc).map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[src, i]);
+                            let drop = bb.call_ind(pred, x);
+                            let keep = bb.bin(BO::Eq, drop, zero);
+                            let cur = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.if_else_value(keep, |b2| Ok(b2.builtin(B::Append, &[cur, x], Ty::Unit)), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&onc, nx);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__krif_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let res = b.load(&on).map_err(|e| alloc::format!("{}", e))?;
+                    if let Expr::Var(v) = recv_expr { b.define(v, res); }
+                    return Ok(Some(b.const_bool(true)));
+                }
+                "getOrNull" if av.len() == 1 && em.kotlin => {
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let one = b.const_i64(1);
+                    let z = b.const_i64(0);
+                    let idx = av[0];
+                    let in_range = b.bin(BO::Lt, idx, n);
+                    let nonneg = b.bin(BO::Ge, idx, z);
+                    let ok = b.bin(BinOp::And, in_range, nonneg);
+                    let gv = b.coll_op(CollOp::ListGet, &[recv, idx]);
+                    return b.if_else_value(ok, |_| Ok(gv), |_| Ok(z)).map_err(|e| alloc::format!("{}", e)).map(Some);
+                }
+                "getOrElse" if av.len() == 2 && em.kotlin => {
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let idx = av[0];
+                    let in_range = b.bin(BO::Lt, idx, n);
+                    let nonneg = b.bin(BO::Ge, idx, z);
+                    let ok = b.bin(BinOp::And, in_range, nonneg);
+                    let v = b.coll_op(CollOp::ListGet, &[recv, idx]);
+                    let fv = b.call_ind(av[1], idx);
+                    return b.if_else_value(ok, |_| Ok(v), |_| Ok(fv)).map_err(|e| alloc::format!("{}", e)).map(Some);
+                }
+                "takeLastWhile" | "dropLastWhile" if av.len() == 1 && em.kotlin => {
+                    // takeLastWhile: trailing elements satisfying the predicate; dropLastWhile drops them.
+                    let xs = recv;
+                    let f = av[0];
+                    let n = b.coll_op(CollOp::Len, &[xs]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let rn = alloc::format!("__tlw_r_{}", b.block_count());
+                    let on = alloc::format!("__tlw_o_{}", b.block_count());
+                    let nn = alloc::format!("__tlw_n_{}", b.block_count());
+                    b.define(&rn, xs);
+                    b.define(&on, out);
+                    b.define(&nn, n);
+                    b.define("__tlw_i", zero);
+                    let onev = b.const_i64(1);
+                    b.define("__tlw_on", onev);
+                    let is_take = name == "takeLastWhile";
+                    let rnc = rn.clone(); let onc = on.clone(); let nnc = nn.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__tlw_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__tlw_i").map_err(|e| alloc::format!("{}", e))?;
+                            let src = bb.load(&rnc).map_err(|e| alloc::format!("{}", e))?;
+                            // Walk from the end.
+                            let nv = bb.load(&nnc).map_err(|e| alloc::format!("{}", e))?;
+                            let n1 = bb.bin(BO::Sub, nv, one);
+                            let idx = bb.bin(BO::Sub, n1, i);
+                            let x = bb.coll_op(CollOp::ListGet, &[src, idx]);
+                            let p = bb.call_ind(f, x);
+                            let pok = bb.bin(BO::Ne, p, zero);
+                            let cur = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                            if is_take {
+                                let onv = bb.load("__tlw_on").map_err(|e| alloc::format!("{}", e))?;
+                                let on_ok = bb.bin(BO::Ne, onv, zero);
+                                let keep = bb.bin(BinOp::And, on_ok, pok);
+                                let nx = bb.if_else_value(keep, |b2| Ok(b2.builtin(B::Append, &[cur, x], Ty::Unit)), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                                bb.define(&onc, nx);
+                                let one2 = bb.const_i64(1);
+                                let nv_on = bb.if_else_value(keep, |_| Ok(one2), |_| Ok(zero)).map_err(|e| alloc::format!("{}", e))?;
+                                bb.define("__tlw_on", nv_on);
+                            } else {
+                                bb.define(&onc, cur);
+                            }
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__tlw_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    if is_take {
+                        let rv = b.load(&on).map_err(|e| alloc::format!("{}", e))?;
+                        let rev = b.builtin(B::Reversed, &[rv], Ty::Unit);
+                        return Ok(Some(rev));
+                    }
+                    // dropLastWhile: keep elements until the first trailing failure (iterate forward,
+                    // stop condition reached from the right). Simpler: find count of trailing pred-true.
+                    let rv = b.load(&rn).map_err(|e| alloc::format!("{}", e))?;
+                    let out2 = b.coll_op(CollOp::NewList, &[]);
+                    let on2 = alloc::format!("__dlw_o_{}", b.block_count());
+                    b.define(&on2, out2);
+                    b.define("__dlw_k", n);
+                    // scan from right to find the prefix length to keep
+                    b.define("__dlw_j", zero);
+                    let rnc2 = rv.clone(); let nn2 = n;
+                    b.while_loop(
+                        |bb| { let j = bb.load("__dlw_j").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, j, nn2)) },
+                        |bb| {
+                            let j = bb.load("__dlw_j").map_err(|e| alloc::format!("{}", e))?;
+                            let k = bb.load("__dlw_k").map_err(|e| alloc::format!("{}", e))?;
+                            let k1 = bb.bin(BO::Sub, k, one);
+                            let active = bb.bin(BO::Gt, k, zero);
+                            let x = bb.coll_op(CollOp::ListGet, &[rnc2, k1]);
+                            let p = bb.call_ind(f, x);
+                            let pok = bb.bin(BO::Ne, p, zero);
+                            let drop = bb.bin(BinOp::And, active, pok);
+                            let nk = bb.if_else_value(drop, |_| Ok(k1), |_| Ok(k)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define("__dlw_k", nk);
+                            let j2 = bb.bin(BO::Add, j, one);
+                            bb.define("__dlw_j", j2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let keep_n = b.load("__dlw_k").map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.coll_op(CollOp::Slice, &[rv, zero, keep_n])));
+                }
                 "dropLast" if av.len() == 1 && em.kotlin => {
                     let n = b.coll_op(CollOp::Len, &[recv]);
                     let end = b.bin(BO::Sub, n, av[0]);
