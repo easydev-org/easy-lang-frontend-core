@@ -5242,7 +5242,8 @@ fn recv_cls_of(em: &Emitter, e: &Expr) -> Option<String> {
             }
             match m.as_str() {
                 // Stream pipeline ops preserve the Stream class.
-                "toList" | "map" | "where" | "take" | "skip" | "distinct" | "expand" | "asyncMap" => recv_cls_of(em, r),
+                "toList" | "map" | "where" | "take" | "skip" | "distinct" | "expand" | "asyncMap"
+                | "takeWhile" | "skipWhile" | "fold" | "reduce" | "any" | "every" | "contains" | "join" | "firstWhere" | "toSet" => recv_cls_of(em, r),
                 "transform" => match recv_cls_of(em, r).as_deref() {
                     Some("HttpClientResponse") | None => Some(String::from("HttpClientResponse")),
                     other => other.map(String::from),
@@ -16554,54 +16555,13 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
         ).map_err(|e| alloc::format!("{}", e))?;
         return Ok(Some(b.load("__iw_out").map_err(|e| alloc::format!("{}", e))?));
     }
-    if em.dart && (mname == "takeWhile" || mname == "skipWhile") && margs.len() == 1 {
+    if em.dart && (mname == "takeWhile" || mname == "skipWhile" || mname == "expand") && margs.len() == 1 && recv_cls_of(em, recv).as_deref() != Some("Stream") {
+        // Dart `xs.takeWhile(pred)` / `xs.skipWhile(pred)` / `xs.expand(f)` on any receiver list
+        // (including Stream element lists handled in the Stream arm below). Delegate to the
+        // list-kind implementations.
         let xs = emit_expr(em, b, recv)?;
-        let f = emit_expr(em, b, &margs[0])?;
-        let n = b.coll_op(easy_lang_ir::CollOp::Len, &[xs]);
-        let z = b.const_i64(0);
-        let one = b.const_i64(1);
-        let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
-        b.define("__tkw_i", z);
-        b.define("__tkw_out", out);
-        b.define("__tkw_on", if mname == "takeWhile" { one } else { z });
-        let xs_n = alloc::format!("__tkw_xs_{}", b.block_count());
-        b.define(&xs_n, xs);
-        let xc = xs_n.clone();
-        b.while_loop(
-            |bb| { let i = bb.load("__tkw_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
-            |bb| {
-                let i = bb.load("__tkw_i").map_err(|e| alloc::format!("{}", e))?;
-                let src = bb.load(&xc).map_err(|e| alloc::format!("{}", e))?;
-                let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[src, i]);
-                let cur = bb.load("__tkw_out").map_err(|e| alloc::format!("{}", e))?;
-                if mname == "takeWhile" {
-                    let on = bb.load("__tkw_on").map_err(|e| alloc::format!("{}", e))?;
-                    let cond = bb.bin(BO::Ne, on, z);
-                    let p = bb.call_ind(f, x);
-                    let pok = bb.bin(BO::Ne, p, z);
-                    let keep = bb.bin(BinOp::And, cond, pok);
-                    let nx = bb.if_else_value(keep, |b2| Ok(b2.builtin(easy_lang_ir::B::Append, &[cur, x], Ty::Unit)), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
-                    bb.define("__tkw_out", nx);
-                    let _ = bb.define("__tkw_on", keep);
-                } else {
-                    let on = bb.load("__tkw_on").map_err(|e| alloc::format!("{}", e))?;
-                    let skipping = bb.bin(BO::Eq, on, z);
-                    let p = bb.call_ind(f, x);
-                    let pok = bb.bin(BO::Ne, p, z);
-                    let still_skip = bb.bin(BinOp::And, skipping, pok);
-                    let keep = bb.bin(BO::Eq, still_skip, z);
-                    let nx = bb.if_else_value(keep, |b2| Ok(b2.builtin(easy_lang_ir::B::Append, &[cur, x], Ty::Unit)), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
-                    bb.define("__tkw_out", nx);
-                    let onev = bb.const_i64(1);
-                    let nv = bb.if_else_value(still_skip, |_| Ok(z), |_| Ok(onev)).map_err(|e| alloc::format!("{}", e))?;
-                    bb.define("__tkw_on", nv);
-                }
-                let i2 = bb.bin(BO::Add, i, one);
-                bb.define("__tkw_i", i2);
-                Ok(())
-            },
-        ).map_err(|e| alloc::format!("{}", e))?;
-        return Ok(Some(b.load("__tkw_out").map_err(|e| alloc::format!("{}", e))?));
+        let av2 = [emit_expr(em, b, &margs[0])?];
+        return emit_builtin_method(em, b, RecvKind::List, mname, xs, recv, &av2, margs);
     }
     if em.dart && mname == "compareTo" && margs.len() == 1 && !dart_bigint_expr(em, recv) {
         let rv = emit_expr(em, b, recv)?;
@@ -17796,6 +17756,118 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
                     },
                 ).map_err(|e| alloc::format!("{}", e))?;
                 return Ok(Some(b.load("__sts_out").map_err(|e| alloc::format!("{}", e))?));
+            }
+            if (mname == "takeWhile" || mname == "skipWhile") && margs.len() == 1 {
+                let rv = emit_expr(em, b, recv)?;
+                let elems = elems_of(b, rv)?;
+                let f = emit_expr(em, b, &margs[0])?;
+                let out = emit_builtin_method(em, b, RecvKind::List, mname, elems, recv, &[f], margs)?
+                    .ok_or_else(|| alloc::format!("demo: stream {}", mname))?;
+                return Ok(Some(mk_stream(b, out)));
+            }
+            if mname == "expand" && margs.len() == 1 {
+                let rv = emit_expr(em, b, recv)?;
+                let elems = elems_of(b, rv)?;
+                let f = emit_expr(em, b, &margs[0])?;
+                let out = emit_builtin_method(em, b, RecvKind::List, "expand", elems, recv, &[f], margs)?
+                    .ok_or_else(|| String::from("demo: stream expand"))?;
+                return Ok(Some(mk_stream(b, out)));
+            }
+            if mname == "distinct" && margs.is_empty() {
+                let rv = emit_expr(em, b, recv)?;
+                let elems = elems_of(b, rv)?;
+                let out = b.builtin(B::SetNew, &[elems], Ty::Unit);
+                return Ok(Some(mk_stream(b, out)));
+            }
+            if (mname == "fold" && margs.len() == 2) || (mname == "reduce" && margs.len() == 1) {
+                let rv = emit_expr(em, b, recv)?;
+                let elems = elems_of(b, rv)?;
+                let is_fold = mname == "fold";
+                let f = emit_expr(em, b, &margs[if is_fold { 1 } else { 0 }])?;
+                let n = b.coll_op(CollOp::Len, &[elems]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let en = alloc::format!("__sfold_e_{}", b.block_count());
+                let an = alloc::format!("__sfold_a_{}", b.block_count());
+                let in_ = alloc::format!("__sfold_i_{}", b.block_count());
+                let init = if is_fold {
+                    emit_expr(em, b, &margs[0])?
+                } else {
+                    b.coll_op(CollOp::ListGet, &[elems, zero])
+                };
+                b.define(&en, elems);
+                b.define(&an, init);
+                b.define(&in_, if is_fold { zero } else { one });
+                let enc = en.clone(); let anc = an.clone(); let inc = in_.clone();
+                let inc2 = in_.clone();
+                b.while_loop(
+                    |bb| { let i = bb.load(&inc).map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load(&inc2).map_err(|e| alloc::format!("{}", e))?;
+                        let src = bb.load(&enc).map_err(|e| alloc::format!("{}", e))?;
+                        let x = bb.coll_op(CollOp::ListGet, &[src, i]);
+                        let acc = bb.load(&anc).map_err(|e| alloc::format!("{}", e))?;
+                        let r = bb.call_ind2(f, acc, x);
+                        bb.define(&anc, r);
+                        let i2 = bb.bin(BO::Add, i, one);
+                        bb.define(&inc2, i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(Some(b.load(&an).map_err(|e| alloc::format!("{}", e))?));
+            }
+            if (mname == "any" || mname == "every") && margs.len() == 1 {
+                let rv = emit_expr(em, b, recv)?;
+                let elems = elems_of(b, rv)?;
+                let f = emit_expr(em, b, &margs[0])?;
+                let kept = emit_array_method(em, b, "filter", elems, f)?;
+                let kn = b.coll_op(CollOp::Len, &[kept]);
+                let zero = b.const_i64(0);
+                if mname == "any" {
+                    return Ok(Some(b.bin(BO::Gt, kn, zero)));
+                }
+                let total = b.coll_op(CollOp::Len, &[elems]);
+                return Ok(Some(b.bin(BO::Eq, kn, total)));
+            }
+            if mname == "contains" && margs.len() == 1 {
+                let rv = emit_expr(em, b, recv)?;
+                let elems = elems_of(b, rv)?;
+                let needle = emit_expr(em, b, &margs[0])?;
+                return Ok(Some(b.builtin(B::Contains, &[elems, needle], Ty::Bool)));
+            }
+            if mname == "join" && margs.len() <= 1 {
+                let rv = emit_expr(em, b, recv)?;
+                let elems = elems_of(b, rv)?;
+                let sep = if margs.len() == 1 { emit_expr(em, b, &margs[0])? } else { b.const_str("") };
+                return Ok(Some(b.builtin(B::Join, &[sep, elems], Ty::Str)));
+            }
+            if mname == "firstWhere" && !margs.is_empty() {
+                let rv = emit_expr(em, b, recv)?;
+                let elems = elems_of(b, rv)?;
+                let f = emit_expr(em, b, &margs[0])?;
+                let kept = emit_array_method(em, b, "filter", elems, f)?;
+                let n = b.coll_op(CollOp::Len, &[kept]);
+                let zero = b.const_i64(0);
+                let found = b.coll_op(CollOp::ListGet, &[kept, zero]);
+                // optional named orElse: `firstWhere(pred, orElse: () => -1)`
+                let mut or_else: Option<Expr> = None;
+                if let Some(second) = margs.get(1) {
+                    if let Expr::Call(nm, na) = second {
+                        if nm == "__named" && na.len() == 2 {
+                            if let Expr::Str(k) = &na[0] { if k == "orElse" { or_else = Some(na[1].clone()); } }
+                        }
+                    } else { or_else = Some(second.clone()); }
+                }
+                let has = b.bin(BO::Gt, n, zero);
+                let res = match or_else {
+                    Some(oe) => {
+                        let oev = emit_expr(em, b, &oe)?;
+                        let dflt = if matches!(oe, Expr::Lambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_)) { b.apply(oev, &[]) } else { oev };
+                        b.if_else_value(has, |_| Ok(found), |_| Ok(dflt)).map_err(|e| alloc::format!("{}", e))?
+                    }
+                    None => b.if_else_value(has, |_| Ok(found), |_| Ok(zero)).map_err(|e| alloc::format!("{}", e))?,
+                };
+                return Ok(Some(res));
             }
             if (mname == "map" || mname == "where") && margs.len() == 1 {
                 let rv = emit_expr(em, b, recv)?;
