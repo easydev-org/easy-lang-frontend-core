@@ -10478,6 +10478,257 @@ fn emit_builtin_method(
                     if let Expr::Var(v) = recv_expr { b.define(v, joined); }
                     return Ok(Some(elem));
                 }
+                "average" if av.is_empty() && em.kotlin => {
+                    // Kotlin `xs.average()`: arithmetic mean as a double.
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let sum = b.builtin(B::Sum, &[recv], Ty::I64);
+                    let nf = b.builtin(B::ToDouble, &[n], Ty::F64);
+                    let sf = b.builtin(B::ToDouble, &[sum], Ty::F64);
+                    return Ok(Some(b.bin(BO::Div, sf, nf)));
+                }
+                "distinctBy" if av.len() == 1 && em.kotlin => {
+                    // Kotlin `xs.distinctBy { key }`: keep the first element for each key.
+                    let f = av[0];
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let keys = b.coll_op(CollOp::NewList, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let rn = alloc::format!("__db_r_{}", b.block_count());
+                    let on = alloc::format!("__db_o_{}", b.block_count());
+                    let kn = alloc::format!("__db_k_{}", b.block_count());
+                    b.define(&rn, recv);
+                    b.define(&on, out);
+                    b.define(&kn, keys);
+                    b.define("__db_i", zero);
+                    let rnc = rn.clone(); let onc = on.clone(); let knc = kn.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__db_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__db_i").map_err(|e| alloc::format!("{}", e))?;
+                            let src = bb.load(&rnc).map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[src, i]);
+                            let k = bb.call_ind(f, x);
+                            let kv = bb.load(&knc).map_err(|e| alloc::format!("{}", e))?;
+                            let seen = bb.builtin(B::Contains, &[kv, k], Ty::Bool);
+                            let cur = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.if_else_value(seen, |_| Ok(cur), |b2| Ok(b2.builtin(B::Append, &[cur, x], Ty::Unit))).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&onc, nx);
+                            let nk = bb.if_else_value(seen, |_| Ok(kv), |b2| Ok(b2.builtin(B::Append, &[kv, k], Ty::Unit))).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&knc, nk);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__db_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "minByOrNull" | "maxByOrNull" | "minOf" | "maxOf" if av.len() == 1 && em.kotlin => {
+                    // Select the element whose key lambda result is smallest/largest.
+                    let f = av[0];
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let first = b.coll_op(CollOp::ListGet, &[recv, zero]);
+                    let first_k = b.call_ind(f, first);
+                    let is_max = name == "maxByOrNull" || name == "maxOf";
+                    let bn = alloc::format!("__mb_best_{}", b.block_count());
+                    let bkn = alloc::format!("__mb_bk_{}", b.block_count());
+                    let rn = alloc::format!("__mb_r_{}", b.block_count());
+                    b.define(&rn, recv);
+                    b.define(&bn, first);
+                    b.define(&bkn, first_k);
+                    b.define("__mb_i", one);
+                    let rnc = rn.clone(); let bnc = bn.clone(); let bknc = bkn.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__mb_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__mb_i").map_err(|e| alloc::format!("{}", e))?;
+                            let src = bb.load(&rnc).map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[src, i]);
+                            let k = bb.call_ind(f, x);
+                            let bk = bb.load(&bknc).map_err(|e| alloc::format!("{}", e))?;
+                            let better = if is_max { bb.bin(BO::Gt, k, bk) } else { bb.bin(BO::Lt, k, bk) };
+                            let old_b = bb.load(&bnc).map_err(|e| alloc::format!("{}", e))?;
+                            let nb = bb.if_else_value(better, |_| Ok(x), |_| Ok(old_b)).map_err(|e| alloc::format!("{}", e))?;
+                            let nk = bb.if_else_value(better, |_| Ok(k), |_| Ok(bk)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&bnc, nb);
+                            bb.define(&bknc, nk);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__mb_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let best = b.load(&bn).map_err(|e| alloc::format!("{}", e))?;
+                    if name == "minByOrNull" || name == "maxByOrNull" {
+                        return Ok(Some(best));
+                    }
+                    let bestv = b.call_ind(f, best);
+                    return Ok(Some(bestv));
+                }
+                "sortedWith" if av.len() == 1 && em.kotlin => {
+                    // Kotlin `xs.sortedWith(comparator)`: default ascending sort for the common
+                    // `compareBy { key }` / `naturalOrder()` forms.
+                    let keyf: Option<u32> = match margs.first() {
+                        Some(Expr::Call(n2, a2)) if n2 == "compareBy" && a2.len() == 1 => Some(emit_expr(em, b, &a2[0])?),
+                        _ => None,
+                    };
+                    if let Some(f) = keyf {
+                        // Reuse selection sort by key lambda.
+                        let n = b.coll_op(CollOp::Len, &[recv]);
+                        let zero = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        let sw_base = b.block_count();
+                        let rn = alloc::format!("__sw_r_{}", sw_base);
+                        let on = alloc::format!("__sw_o_{}", sw_base);
+                        b.define(&rn, recv);
+                        let empty_out = b.coll_op(CollOp::NewList, &[]);
+                        b.define(&on, empty_out);
+                        b.while_loop(
+                            |bb| { let r = bb.load(&rn).map_err(|e| alloc::format!("{}", e))?; let rl = bb.coll_op(CollOp::Len, &[r]); Ok(bb.bin(BO::Gt, rl, zero)) },
+                            |bb| {
+                                let r = bb.load(&rn).map_err(|e| alloc::format!("{}", e))?;
+                                let rl = bb.coll_op(CollOp::Len, &[r]);
+                                let rln = alloc::format!("__sw_rl_{}", sw_base);
+                                let bn = alloc::format!("__sw_best_{}", sw_base);
+                                let bin_ = alloc::format!("__sw_bi_{}", sw_base);
+                                bb.define(&rln, rl);
+                                let k0 = bb.coll_op(CollOp::ListGet, &[r, zero]);
+                                bb.define(&bn, k0);
+                                bb.define(&bin_, zero);
+                                let two = bb.const_i64(1);
+                                bb.define("__sw_j", two);
+                                let rc = r.clone(); let rlnc = rln.clone(); let bnc = bn.clone(); let binc = bin_.clone();
+                                bb.while_loop(
+                                    |bbb| { let j = bbb.load("__sw_j").map_err(|e| alloc::format!("{}", e))?; let nn = bbb.load(&rlnc).map_err(|e| alloc::format!("{}", e))?; Ok(bbb.bin(BO::Lt, j, nn)) },
+                                    |bbb| {
+                                        let j = bbb.load("__sw_j").map_err(|e| alloc::format!("{}", e))?;
+                                        let cur = bbb.coll_op(CollOp::ListGet, &[rc.clone(), j]);
+                                        let ck = bbb.call_ind(f, cur);
+                                        let best = bbb.load(&bnc).map_err(|e| alloc::format!("{}", e))?;
+                                        let bk = bbb.call_ind(f, best);
+                                        let less = bbb.bin(BO::Lt, ck, bk);
+                                        let oldi = bbb.load(&binc).map_err(|e| alloc::format!("{}", e))?;
+                                        let nb = bbb.if_else_value(less, |_| Ok(cur), |_| Ok(best)).map_err(|e| alloc::format!("{}", e))?;
+                                        let nbi = bbb.if_else_value(less, |_| Ok(j), |_| Ok(oldi)).map_err(|e| alloc::format!("{}", e))?;
+                                        bbb.define(&bnc, nb);
+                                        bbb.define(&binc, nbi);
+                                        let j2 = bbb.bin(BO::Add, j, two);
+                                        bbb.define("__sw_j", j2);
+                                        Ok(())
+                                    },
+                                ).map_err(|e| alloc::format!("{}", e))?;
+                                let best = bb.load(&bn).map_err(|e| alloc::format!("{}", e))?;
+                                let o = bb.load(&on).map_err(|e| alloc::format!("{}", e))?;
+                                let no = bb.builtin(B::Append, &[o, best], Ty::Unit);
+                                bb.define(&on, no);
+                                let bi = bb.load(&bin_).map_err(|e| alloc::format!("{}", e))?;
+                                let nn = bb.load(&rln).map_err(|e| alloc::format!("{}", e))?;
+                                let pre = bb.coll_op(CollOp::Slice, &[rc, zero, bi]);
+                                let bi1 = bb.bin(BO::Add, bi, one);
+                                let suf = bb.coll_op(CollOp::Slice, &[rc, bi1, nn]);
+                                let rest = bb.bin(BO::Add, pre, suf);
+                                bb.define(&rn, rest);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                    }
+                    return Ok(Some(b.builtin(B::Sorted, &[recv], Ty::Unit)));
+                }
+                "foldRight" | "reduceRight" if (av.len() == 2 || av.len() == 1) && em.kotlin => {
+                    let (init_opt, f) = if name == "foldRight" { (Some(av[0]), av[1]) } else { (None, av[0]) };
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let an = alloc::format!("__fr_a_{}", b.block_count());
+                    let rn = alloc::format!("__fr_r_{}", b.block_count());
+                    let nn = alloc::format!("__fr_n_{}", b.block_count());
+                    b.define(&rn, recv);
+                    let count = match init_opt {
+                        Some(_) => n,
+                        None => b.bin(BO::Sub, n, one),
+                    };
+                    b.define(&nn, count);
+                    b.define("__fr_i", zero);
+                    match init_opt {
+                        Some(iv) => { b.define(&an, iv); }
+                        None => {
+                            let n1 = b.bin(BO::Sub, n, one);
+                            let last = b.coll_op(CollOp::ListGet, &[recv, n1]);
+                            b.define(&an, last);
+                        }
+                    }
+                    let rnc = rn.clone(); let anc = an.clone(); let nnc = nn.clone();
+                    let two = b.const_i64(2);
+                    let start2 = b.bin(BO::Sub, n, two);
+                    b.while_loop(
+                        |bb| { let i = bb.load("__fr_i").map_err(|e| alloc::format!("{}", e))?; let cnt = bb.load(&nnc).map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, cnt)) },
+                        |bb| {
+                            let i = bb.load("__fr_i").map_err(|e| alloc::format!("{}", e))?;
+                            let nv = bb.load(&nnc).map_err(|e| alloc::format!("{}", e))?;
+                            let n1 = bb.bin(BO::Sub, nv, one);
+                            let idx = match init_opt {
+                                Some(_) => bb.bin(BO::Sub, n1, i),
+                                None => bb.bin(BO::Sub, start2, i),
+                            };
+                            let src = bb.load(&rnc).map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[src, idx]);
+                            let acc = bb.load(&anc).map_err(|e| alloc::format!("{}", e))?;
+                            let r = bb.call_ind2(f, x, acc);
+                            bb.define(&anc, r);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__fr_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&an).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "single" | "singleOrNull" if av.len() == 1 && em.kotlin => {
+                    // Kotlin `xs.single { pred }` / `singleOrNull { pred }`: the unique element
+                    // satisfying the predicate (0 when none / not unique for the OrNull form).
+                    let f = av[0];
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let rn = alloc::format!("__sg_r_{}", b.block_count());
+                    let on = alloc::format!("__sg_o_{}", b.block_count());
+                    let cn = alloc::format!("__sg_c_{}", b.block_count());
+                    b.define(&rn, recv);
+                    b.define(&on, zero);
+                    b.define(&cn, zero);
+                    b.define("__sg_i", zero);
+                    let rnc = rn.clone(); let onc = on.clone(); let cnc = cn.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__sg_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__sg_i").map_err(|e| alloc::format!("{}", e))?;
+                            let src = bb.load(&rnc).map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[src, i]);
+                            let p = bb.call_ind(f, x);
+                            let hit = bb.bin(BO::Ne, p, zero);
+                            let o = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                            let c = bb.load(&cnc).map_err(|e| alloc::format!("{}", e))?;
+                            let no = bb.if_else_value(hit, |_| Ok(x), |_| Ok(o)).map_err(|e| alloc::format!("{}", e))?;
+                            let c1 = bb.bin(BO::Add, c, one);
+                            let nc = bb.if_else_value(hit, |_| Ok(c1), |_| Ok(c)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&onc, no);
+                            bb.define(&cnc, nc);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__sg_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let o = b.load(&on).map_err(|e| alloc::format!("{}", e))?;
+                    if name == "singleOrNull" {
+                        let c = b.load(&cn).map_err(|e| alloc::format!("{}", e))?;
+                        let one_v = b.const_i64(1);
+                        let uniq = b.bin(BO::Eq, c, one_v);
+                        let r = b.if_else_value(uniq, |_| Ok(o), |_| Ok(zero)).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(Some(r));
+                    }
+                    return Ok(Some(o));
+                }
                 "reversed" | "asReversed" => return Ok(Some(b.builtin(B::Reversed, &[recv], Ty::Unit))),
                 "any" => {
                     if av.len() == 1 {
@@ -20514,6 +20765,11 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     }
                 }
                 return emit_type_test(em, b, x, &tyname);
+            }
+            // Kotlin `compareBy { key }` -> the key-selector lambda itself (our sortedWith/sortedBy
+            // implementation consumes the key lambda directly).
+            if em.kotlin && name == "compareBy" && args.len() == 1 {
+                return emit_expr(em, b, &args[0]);
             }
             // Dart `MapEntry(k, v)` -> two-element list `[k, v]` (same shape as map entries).
             if name == "MapEntry" && args.len() == 2 {
