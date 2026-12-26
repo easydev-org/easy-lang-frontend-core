@@ -6079,6 +6079,8 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             | "sortedDescending" | "takeLast" | "lastIndexOf" | "removeAt" | "filterNot" | "takeWhile" | "dropWhile" | "skipWhile" | "indexWhere"
             | "split" | "Split" | "splitlines" | "toSet" | "toList" | "reversed"
             | "Where" | "Select" | "Sum" | "First" | "Last" | "Count" | "Any" | "All" | "Aggregate" | "aggregate" | "Fold" | "fold"
+            | "Reverse" | "SelectMany" | "GroupBy" | "Join" | "TakeWhile" | "SkipWhile" | "ToList" | "OrderBy" | "OrderByDescending" | "DistinctBy" | "Distinct" | "FirstOrDefault" | "LastOrDefault" | "ToArray"
+            | "Skip" | "Take" | "Where" | "Select" | "TakeLast" | "SkipLast" | "OrderBy" | "OrderByDescending"
             | "mapIndexed" | "filterIndexed" | "asFlow" | "onEach" | "onStart" | "onCompletion" | "onEmpty" | "retry" | "buffer" | "distinctUntilChanged" | "single" | "singleOrNull"
             | "firstOrNull" | "lastOrNull" | "flatMapConcat" | "flatMapMerge" | "zip" | "chunked" | "scan" | "runningFold" | "sortedByDescending" | "maxOrNull" | "minOrNull" | "windowed"
             | "collectIndexed" | "collect" | "emptyFlow" | "reduce" | "catch" | "flowOn" | "conflate"
@@ -9775,12 +9777,22 @@ fn emit_builtin_method(
                     if av.len() != 1 { return Ok(None); }
                     return Ok(Some(b.coll_op(CollOp::ListGet, &[recv, av[0]])));
                 }
-                "count" if av.len() == 1 => {
+                "count" | "Count" if av.len() == 1 && matches!(margs.first(), Some(Expr::Lambda(..)) | Some(Expr::ClosureRef(..)) | Some(Expr::FnRef(_))) => {
                     let out = emit_array_method(em, b, "filter", recv, av[0])?;
                     return Ok(Some(b.coll_op(CollOp::Len, &[out])));
                 }
                 "size" | "Size" | "count" | "Count" | "len" | "length" | "Length" => {
-                    return Ok(Some(b.coll_op(CollOp::Len, &[recv])));
+                    let l1 = b.coll_op(CollOp::Len, &[recv]);
+                    if em.host_clr {
+                        // C# LINQ GroupBy group objects `{Key, __items}` count their item list.
+                        let kind = b.builtin(B::TypeOf, &[recv], Ty::Str);
+                        let lk = b.const_str("list");
+                        let is_list = b.bin(BO::Eq, kind, lk);
+                        let items = b.obj_get(recv, "__items");
+                        let l2 = b.coll_op(CollOp::Len, &[items]);
+                        return Ok(Some(b.if_else_value(is_list, |_| Ok(l1), |_| Ok(l2)).map_err(|e| alloc::format!("{}", e))?));
+                    }
+                    return Ok(Some(l1));
                 }
                 "toList" | "ToList" => {
                     let (base_e, layers) = flow_unwrap_layers(recv_expr);
@@ -9868,19 +9880,22 @@ fn emit_builtin_method(
                         "every" => "all", "any" | "some" => "any",
                         "mapToInt" | "mapToLong" | "mapToDouble" => "map", other => other };
                     if which == "forEach" {
-                        // Run the lambda for each element; returns unit.
+                        // Run the lambda for each element; returns unit. Unique counter name so a
+                        // nested foreach inside the lambda does not clobber this loop index.
                         let n = b.coll_op(CollOp::Len, &[recv]);
                         let z = b.const_i64(0);
                         let one = b.const_i64(1);
-                        b.define("__fe_i", z);
+                        let ci = alloc::format!("__fe2_i_{}", b.block_count());
+                        b.define(&ci, z);
+                        let cic = ci.clone();
                         b.while_loop(
-                            |bb| { let i = bb.load("__fe_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                            |bb| { let i = bb.load(&cic).map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
                             |bb| {
-                                let i = bb.load("__fe_i").map_err(|e| alloc::format!("{}", e))?;
+                                let i = bb.load(&cic).map_err(|e| alloc::format!("{}", e))?;
                                 let x = bb.coll_op(CollOp::ListGet, &[recv, i]);
                                 let _ = bb.call_ind(av[0], x);
                                 let i2 = bb.bin(BinOp::Add, i, one);
-                                bb.define("__fe_i", i2);
+                                bb.define(&cic, i2);
                                 Ok(())
                             },
                         ).map_err(|e| alloc::format!("{}", e))?;
@@ -10102,15 +10117,109 @@ fn emit_builtin_method(
                     let z = b.const_i64(0);
                     return Ok(Some(b.bin(BO::Ne, n, z)));
                 }
-                "first" | "First" => {
+                "first" | "First" | "Last" | "last" | "Single" | "single" => {
+                    let source = if av.len() == 1 { emit_array_method(em, b, "filter", recv, av[0])? } else { recv };
+                    let n = b.coll_op(CollOp::Len, &[source]);
                     let z = b.const_i64(0);
-                    return Ok(Some(b.coll_op(CollOp::ListGet, &[recv, z])));
-                }
-                "last" | "Last" => {
-                    let n = b.coll_op(CollOp::Len, &[recv]);
                     let one = b.const_i64(1);
-                    let idx = b.bin(BO::Sub, n, one);
-                    return Ok(Some(b.coll_op(CollOp::ListGet, &[recv, idx])));
+                    let is_first = matches!(name, "first" | "First" | "Single" | "single");
+                    let idx = if is_first { z } else { b.bin(BO::Sub, n, one) };
+                    let empty = b.bin(BO::Eq, n, z);
+                    let val = b.coll_op(CollOp::ListGet, &[source, idx]);
+                    let res = b.if_else_value(empty, |_| Ok(z), |_| Ok(val)).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(res));
+                }
+                "Min" | "Max" | "min" | "max" => {
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let rn = alloc::format!("__mm_r_{}", b.block_count());
+                    let first_v = b.coll_op(CollOp::ListGet, &[recv, z]);
+                    b.define(&rn, first_v);
+                    b.define("__mm_i", one);
+                    let rnc = rn.clone();
+                    let is_min = matches!(name, "Min" | "min");
+                    b.while_loop(
+                        |bb| { let i = bb.load("__mm_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__mm_i").map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[recv, i]);
+                            let cur = bb.load(&rnc).map_err(|e| alloc::format!("{}", e))?;
+                            let better = bb.bin(if is_min { BO::Lt } else { BO::Gt }, x, cur);
+                            let nr = bb.if_else_value(better, |_| Ok(x), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&rnc, nr);
+                            let i_now = bb.load("__mm_i").map_err(|e| alloc::format!("{}", e))?;
+                            let o = bb.const_i64(1);
+                            let i2 = bb.bin(BO::Add, i_now, o);
+                            bb.define("__mm_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&rn).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "TakeWhile" | "SkipWhile" | "takeWhile" | "skipWhile" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let f = av[0];
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let on = alloc::format!("__tw_o_{}", b.block_count());
+                    let done = alloc::format!("__tw_d_{}", b.block_count());
+                    b.define(&on, out);
+                    b.define(&done, zero);
+                    b.define("__tw_i", zero);
+                    let onc = on.clone(); let donec = done.clone();
+                    let take = matches!(name, "TakeWhile" | "takeWhile");
+                    b.while_loop(
+                        |bb| { let i = bb.load("__tw_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__tw_i").map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[recv, i]);
+                            let ok = bb.call_ind(f, x);
+                            let z = bb.const_i64(0);
+                            let yes = bb.bin(BO::Ne, ok, z);
+                            if take {
+                                let d = bb.load(&donec).map_err(|e| alloc::format!("{}", e))?;
+                                let was_done = bb.bin(BO::Ne, d, z);
+                                let nwd = bb.not(was_done);
+                                let keep = bb.bin(BO::And, yes, nwd);
+                                let cur = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                                let nx = bb.if_else_value(keep, |b2| Ok(b2.builtin(B::Append, &[cur, x], Ty::Unit)), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                                bb.define(&onc, nx);
+                                let nd = bb.if_else_value(yes, |_| Ok(d), |_| Ok(one)).map_err(|e| alloc::format!("{}", e))?;
+                                bb.define(&donec, nd);
+                            } else {
+                                let d = bb.load(&donec).map_err(|e| alloc::format!("{}", e))?;
+                                let was_skip = bb.bin(BO::Ne, d, z);
+                                let nd = bb.if_else_value(was_skip, |_| Ok(one), |b2| Ok(b2.if_else_value(yes, |_| Ok(z), |_| Ok(one)).map_err(|e| alloc::format!("{}", e))?)).map_err(|e| alloc::format!("{}", e))?;
+                                bb.define(&donec, nd);
+                                let still_skip = bb.bin(BO::Eq, nd, z);
+                                let cur = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                                let nx = bb.if_else_value(still_skip, |_| Ok(cur), |b2| Ok(b2.builtin(B::Append, &[cur, x], Ty::Unit))).map_err(|e| alloc::format!("{}", e))?;
+                                bb.define(&onc, nx);
+                            }
+                            let i_now = bb.load("__tw_i").map_err(|e| alloc::format!("{}", e))?;
+                            let i2 = bb.bin(BO::Add, i_now, one);
+                            bb.define("__tw_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "ToList" | "toList" if av.is_empty() => {
+                    let empty = b.coll_op(CollOp::NewList, &[]);
+                    return Ok(Some(b.coll_op(CollOp::Concat, &[empty, recv])));
+                }
+                "ElementAtOrDefault" if av.len() == 1 => {
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let inr = b.bin(BO::Ge, av[0], z);
+                    let lt = b.bin(BO::Lt, av[0], n);
+                    let ok = b.bin(BO::And, inr, lt);
+                    let v = b.coll_op(CollOp::ListGet, &[recv, av[0]]);
+                    let res = b.if_else_value(ok, |_| Ok(v), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(res));
                 }
                 "take" => {
                     if av.len() != 1 { return Ok(None); }
@@ -12950,6 +13059,15 @@ fn emit_foreach(em: &Emitter, b: &mut FnBuilder, var: &str, coll: &Expr, body: &
         let e = b.obj_get(list, "__elems");
         list = b.if_else_value(is_list, |_| Ok(list), |_| Ok(e)).map_err(|er| alloc::format!("{}", er))?;
     }
+    // C# LINQ `GroupBy`: iterating a group object `{Key, __items}` iterates its item list
+    // (plain lists/arrays are already element lists).
+    if em.host_clr {
+        let kind = b.builtin(easy_lang_ir::B::TypeOf, &[list], Ty::Str);
+        let list_k = b.const_str("list");
+        let is_list = b.bin(BinOp::Eq, kind, list_k);
+        let e = b.obj_get(list, "__items");
+        list = b.if_else_value(is_list, |_| Ok(list), |_| Ok(e)).map_err(|er| alloc::format!("{}", er))?;
+    }
     // jamo: iterating a hosted JDK Set/Deque (host collection handle) marshals it into an
     // internal list first so element iteration works on both interpreter and JVM target.
     if em.host_jvm && !em.kotlin {
@@ -13005,24 +13123,28 @@ fn emit_foreach(em: &Emitter, b: &mut FnBuilder, var: &str, coll: &Expr, body: &
             em.var_kinds.borrow_mut().insert(var.to_string(), RecvKind::List);
         }
     }
-    // Seed loop variables so while_loop threads them as block params.
-    b.define("__fe_i", zero);
+    // Seed loop variables so while_loop threads them as block params. Use a unique counter
+    // name per foreach so nested foreach loops do not share (and clobber) the same index.
+    let idxn = alloc::format!("__fe_i_{}", b.block_count());
+    b.define(&idxn, zero);
     b.define(var, zero);
     let var_s = var.to_string();
     let body_c = clone_stmts(body);
+    let idxc = idxn.clone();
+    let idxc2 = idxn.clone();
     b.while_loop(
         |bb| {
-            let iv = bb.load("__fe_i").map_err(|e| alloc::format!("{}", e))?;
+            let iv = bb.load(&idxc).map_err(|e| alloc::format!("{}", e))?;
             Ok(bb.bin(BinOp::Lt, iv, n))
         },
         |bb| {
-            let iv = bb.load("__fe_i").map_err(|e| alloc::format!("{}", e))?;
+            let iv = bb.load(&idxc2).map_err(|e| alloc::format!("{}", e))?;
             let elem = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[list, iv]);
             bb.define(&var_s, elem);
             emit_block(em, bb, &body_c)?;
-            let i2 = bb.load("__fe_i").map_err(|e| alloc::format!("{}", e))?;
+            let i2 = bb.load(&idxc2).map_err(|e| alloc::format!("{}", e))?;
             let nxt = bb.bin(BinOp::Add, i2, one);
-            bb.define("__fe_i", nxt);
+            bb.define(&idxc2, nxt);
             Ok(())
         },
     ).map_err(|e| alloc::format!("{}", e))
@@ -27079,7 +27201,17 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     return Ok(r);
                 }
                 if (target == "size" || target == "Size" || target == "count" || target == "Count" || target == "len") && av.len() == 1 {
-                    return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[recv]));
+                    let l1 = b.coll_op(easy_lang_ir::CollOp::Len, &[recv]);
+                    if em.host_clr {
+                        // C# LINQ GroupBy group objects `{Key, __items}` count their item list.
+                        let kind = b.builtin(easy_lang_ir::B::TypeOf, &[recv], Ty::Str);
+                        let lk = b.const_str("list");
+                        let is_list = b.bin(BinOp::Eq, kind, lk);
+                        let items = b.obj_get(recv, "__items");
+                        let l2 = b.coll_op(easy_lang_ir::CollOp::Len, &[items]);
+                        return b.if_else_value(is_list, |_| Ok(l1), |_| Ok(l2)).map_err(|e| alloc::format!("{}", e));
+                    }
+                    return Ok(l1);
                 }
             }
             // Kotlin `mapOf(k1 to v1, ...)` / `mutableMapOf<K,V>()` / `hashMapOf` / `HashMap()`:
@@ -27556,6 +27688,323 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 || target == "mapToInt" || target == "mapToLong" || target == "mapToDouble") && av.len() == 2 {
                 let which = match target.as_str() { "Select" => "map", "Where" => "filter", "mapToInt" | "mapToLong" | "mapToDouble" => "map", other => other };
                 return emit_array_method(em, b, which, av[0], av[1]);
+            }
+            // C# LINQ surface (chamo): query operators over an internal list.
+            if target == "Skip" && av.len() == 2 {
+                let xs = av[0]; let n = av[1];
+                let ln = b.coll_op(easy_lang_ir::CollOp::Len, &[xs]);
+                let z = b.const_i64(0);
+                let gt = b.bin(BinOp::Gt, n, z);
+                let st = b.if_else_value(gt, |_| Ok(n), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(b.coll_op(easy_lang_ir::CollOp::Slice, &[xs, st, ln]));
+            }
+            if target == "Take" && av.len() == 2 {
+                let xs = av[0]; let cnt = av[1];
+                let z = b.const_i64(0);
+                let gt = b.bin(BinOp::Gt, cnt, z);
+                let end = b.if_else_value(gt, |_| Ok(cnt), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(b.coll_op(easy_lang_ir::CollOp::Slice, &[xs, z, end]));
+            }
+            if (target == "Distinct" || target == "DistinctBy") && (av.len() == 1 || av.len() == 2) {
+                // Distinct() / DistinctBy(keySelector): first occurrence per key, in order.
+                let xs = av[0];
+                let keyf: Option<u32> = if av.len() == 2 { Some(av[1]) } else { None };
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[xs]);
+                let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                let keys_seen = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let on = alloc::format!("__ld_o_{}", b.block_count());
+                let kn = alloc::format!("__ld_k_{}", b.block_count());
+                let xsn = alloc::format!("__ld_x_{}", b.block_count());
+                b.define(&on, out);
+                b.define(&kn, keys_seen);
+                b.define(&xsn, xs);
+                b.define("__ld_i", zero);
+                let onc = on.clone(); let knc = kn.clone(); let xsnc = xsn.clone();
+                b.while_loop(
+                    |bb| { let i = bb.load("__ld_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__ld_i").map_err(|e| alloc::format!("{}", e))?;
+                        let src = bb.load(&xsnc).map_err(|e| alloc::format!("{}", e))?;
+                        let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[src, i]);
+                        let key = match keyf { Some(f) => bb.call_ind(f, x), None => x };
+                        let seen = bb.load(&knc).map_err(|e| alloc::format!("{}", e))?;
+                        let has = bb.builtin(easy_lang_ir::B::Contains, &[seen, key], Ty::Bool);
+                        let not_yet = bb.bin(BinOp::Eq, has, zero);
+                        let cur = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                        let nx = bb.if_else_value(not_yet, |b2| Ok(b2.builtin(easy_lang_ir::B::Append, &[cur, x], Ty::Unit)), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                        bb.define(&onc, nx);
+                        let nk = bb.if_else_value(not_yet, |b2| Ok(b2.builtin(easy_lang_ir::B::Append, &[seen, key], Ty::Unit)), |_| Ok(seen)).map_err(|e| alloc::format!("{}", e))?;
+                        bb.define(&knc, nk);
+                        let i_now = bb.load("__ld_i").map_err(|e| alloc::format!("{}", e))?;
+                        let o = bb.const_i64(1);
+                        let i2 = bb.bin(BinOp::Add, i_now, o);
+                        bb.define("__ld_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return b.load(&on).map_err(|e| alloc::format!("{}", e));
+            }
+            if target == "SelectMany" && av.len() == 2 {
+                // map each element to a list and concatenate.
+                let xs = av[0];
+                let f = av[1];
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[xs]);
+                let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let on = alloc::format!("__sm_o_{}", b.block_count());
+                let xsn = alloc::format!("__sm_x_{}", b.block_count());
+                b.define(&on, out);
+                b.define(&xsn, xs);
+                b.define("__sm_i", zero);
+                let onc = on.clone(); let xsnc = xsn.clone();
+                b.while_loop(
+                    |bb| { let i = bb.load("__sm_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__sm_i").map_err(|e| alloc::format!("{}", e))?;
+                        let src = bb.load(&xsnc).map_err(|e| alloc::format!("{}", e))?;
+                        let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[src, i]);
+                        let sub = bb.call_ind(f, x);
+                        let sn = bb.coll_op(easy_lang_ir::CollOp::Len, &[sub]);
+                        bb.define("__sm_j", zero);
+                        bb.while_loop(
+                            |b3| { let j = b3.load("__sm_j").map_err(|e| alloc::format!("{}", e))?; Ok(b3.bin(BinOp::Lt, j, sn)) },
+                            |b3| {
+                                let j = b3.load("__sm_j").map_err(|e| alloc::format!("{}", e))?;
+                                let y = b3.coll_op(easy_lang_ir::CollOp::ListGet, &[sub, j]);
+                                let cur = b3.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                                let nx = b3.builtin(easy_lang_ir::B::Append, &[cur, y], Ty::Unit);
+                                b3.define(&onc, nx);
+                                let j_now = b3.load("__sm_j").map_err(|e| alloc::format!("{}", e))?;
+                                let o = b3.const_i64(1);
+                                let j2 = b3.bin(BinOp::Add, j_now, o);
+                                b3.define("__sm_j", j2);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        let i_now = bb.load("__sm_i").map_err(|e| alloc::format!("{}", e))?;
+                        let o = bb.const_i64(1);
+                        let i2 = bb.bin(BinOp::Add, i_now, o);
+                        bb.define("__sm_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return b.load(&on).map_err(|e| alloc::format!("{}", e));
+            }
+            if target == "GroupBy" && av.len() == 2 {
+                // GroupBy(keySelector) -> list of group objects `{Key, __items}` in first-seen order.
+                let xs = av[0];
+                let keyf = av[1];
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[xs]);
+                let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                let keys = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let on = alloc::format!("__gb_o_{}", b.block_count());
+                let kn = alloc::format!("__gb_k_{}", b.block_count());
+                let xsn = alloc::format!("__gb_x_{}", b.block_count());
+                b.define(&on, out);
+                b.define(&kn, keys);
+                b.define(&xsn, xs);
+                b.define("__gb_i", zero);
+                let onc = on.clone(); let knc = kn.clone(); let xsnc = xsn.clone();
+                b.while_loop(
+                    |bb| { let i = bb.load("__gb_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__gb_i").map_err(|e| alloc::format!("{}", e))?;
+                        let src = bb.load(&xsnc).map_err(|e| alloc::format!("{}", e))?;
+                        let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[src, i]);
+                        let key = bb.call_ind(keyf, x);
+                        let ks = bb.load(&knc).map_err(|e| alloc::format!("{}", e))?;
+                        let idx = bb.builtin(easy_lang_ir::B::IndexOf, &[ks, key], Ty::I64);
+                        let found = bb.bin(BinOp::Ge, idx, zero);
+                        let onc2 = onc.clone(); let knc2 = knc.clone();
+                        let grp = bb.if_else_value(found,
+                            |b2| {
+                                let cur = b2.load(&onc2).map_err(|e| alloc::format!("{}", e))?;
+                                Ok(b2.coll_op(easy_lang_ir::CollOp::ListGet, &[cur, idx]))
+                            },
+                            |b2| {
+                                let g = b2.new_obj(&["Key", "__items"]);
+                                let items = b2.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                                b2.obj_set(g, "Key", key);
+                                b2.obj_set(g, "__items", items);
+                                let ks2 = b2.load(&knc2).map_err(|e| alloc::format!("{}", e))?;
+                                let cur2 = b2.load(&onc2).map_err(|e| alloc::format!("{}", e))?;
+                                let nk = b2.builtin(easy_lang_ir::B::Append, &[ks2, key], Ty::Unit);
+                                b2.define(&knc2, nk);
+                                let nc = b2.builtin(easy_lang_ir::B::Append, &[cur2, g], Ty::Unit);
+                                b2.define(&onc2, nc);
+                                Ok(g)
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        let items = bb.obj_get(grp, "__items");
+                        let ni = bb.builtin(easy_lang_ir::B::Append, &[items, x], Ty::Unit);
+                        bb.obj_set(grp, "__items", ni);
+                        let i_now = bb.load("__gb_i").map_err(|e| alloc::format!("{}", e))?;
+                        let o = bb.const_i64(1);
+                        let i2 = bb.bin(BinOp::Add, i_now, o);
+                        bb.define("__gb_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return b.load(&on).map_err(|e| alloc::format!("{}", e));
+            }
+            if target == "Join" && av.len() == 5 {
+                // Join(inner, outerKey, innerKey, resultSelector): inner join over two lists.
+                let a = av[0]; let c = av[1]; let k1 = av[2]; let k2 = av[3]; let f = av[4];
+                let na = b.coll_op(easy_lang_ir::CollOp::Len, &[a]);
+                let nc = b.coll_op(easy_lang_ir::CollOp::Len, &[c]);
+                let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let on = alloc::format!("__jn_o_{}", b.block_count());
+                let an = alloc::format!("__jn_a_{}", b.block_count());
+                let cn = alloc::format!("__jn_c_{}", b.block_count());
+                b.define(&on, out);
+                b.define(&an, a);
+                b.define(&cn, c);
+                b.define("__jn_i", zero);
+                let onc = on.clone(); let anc = an.clone(); let cnc = cn.clone();
+                b.while_loop(
+                    |bb| { let i = bb.load("__jn_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, na)) },
+                    |bb| {
+                        let i = bb.load("__jn_i").map_err(|e| alloc::format!("{}", e))?;
+                        let avl = bb.load(&anc).map_err(|e| alloc::format!("{}", e))?;
+                        let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[avl, i]);
+                        let kx = bb.call_ind(k1, x);
+                        bb.define("__jn_j", zero);
+                        bb.while_loop(
+                            |b3| { let j = b3.load("__jn_j").map_err(|e| alloc::format!("{}", e))?; Ok(b3.bin(BinOp::Lt, j, nc)) },
+                            |b3| {
+                                let j = b3.load("__jn_j").map_err(|e| alloc::format!("{}", e))?;
+                                let bv = b3.load(&cnc).map_err(|e| alloc::format!("{}", e))?;
+                                let y = b3.coll_op(easy_lang_ir::CollOp::ListGet, &[bv, j]);
+                                let ky = b3.call_ind(k2, y);
+                                let eq = b3.bin(BinOp::Eq, kx, ky);
+                                let r = b3.if_else_value(eq, |b4| Ok(b4.call_ind2(f, x, y)), |b4| Ok(b4.const_i64(0))).map_err(|e| alloc::format!("{}", e))?;
+                                let cur = b3.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                                let nx = b3.if_else_value(eq, |b4| Ok(b4.builtin(easy_lang_ir::B::Append, &[cur, r], Ty::Unit)), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                                b3.define(&onc, nx);
+                                let j_now = b3.load("__jn_j").map_err(|e| alloc::format!("{}", e))?;
+                                let o = b3.const_i64(1);
+                                let j2 = b3.bin(BinOp::Add, j_now, o);
+                                b3.define("__jn_j", j2);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        let i_now = bb.load("__jn_i").map_err(|e| alloc::format!("{}", e))?;
+                        let o = bb.const_i64(1);
+                        let i2 = bb.bin(BinOp::Add, i_now, o);
+                        bb.define("__jn_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                let _ = one;
+                return b.load(&on).map_err(|e| alloc::format!("{}", e));
+            }
+            if (target == "FirstOrDefault" || target == "LastOrDefault") && (av.len() == 1 || av.len() == 2) {
+                let xs = av[0];
+                let pred: Option<u32> = if av.len() == 2 { Some(av[1]) } else { None };
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[xs]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let res = alloc::format!("__fod_r_{}", b.block_count());
+                let found = alloc::format!("__fod_f_{}", b.block_count());
+                b.define(&res, zero);
+                b.define(&found, zero);
+                let xsn = alloc::format!("__fod_x_{}", b.block_count());
+                b.define(&xsn, xs);
+                if target == "FirstOrDefault" {
+                    b.define("__fod_i", zero);
+                    b.while_loop(
+                        |bb| { let i = bb.load("__fod_i").map_err(|e| alloc::format!("{}", e))?; let f = bb.load(&found).map_err(|e| alloc::format!("{}", e))?; let go = bb.bin(BinOp::Eq, f, zero); let lt = bb.bin(BinOp::Lt, i, n); Ok(bb.bin(BinOp::And, lt, go)) },
+                        |bb| {
+                            let i = bb.load("__fod_i").map_err(|e| alloc::format!("{}", e))?;
+                            let sv = bb.load(&xsn).map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[sv, i]);
+                            let ok = match pred { Some(p) => bb.call_ind(p, x), None => bb.const_bool(true) };
+                            let z = bb.const_i64(0);
+                            let t = bb.bin(BinOp::Ne, ok, z);
+                            let nr = bb.if_else_value(t, |_| Ok(x), |bb2| Ok(bb2.load(&res).map_err(|e| alloc::format!("{}", e))?)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&res, nr);
+                            let onev = bb.const_i64(1);
+                            let nf = bb.if_else_value(t, |_| Ok(onev), |bb2| Ok(bb2.load(&found).map_err(|e| alloc::format!("{}", e))?)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&found, nf);
+                            let i_now = bb.load("__fod_i").map_err(|e| alloc::format!("{}", e))?;
+                            let o = bb.const_i64(1);
+                            let i2 = bb.bin(BinOp::Add, i_now, o);
+                            bb.define("__fod_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                } else {
+                    let rn = alloc::format!("__lod_r_{}", b.block_count());
+                    let fnd = alloc::format!("__lod_f_{}", b.block_count());
+                    b.define(&rn, zero);
+                    b.define(&fnd, zero);
+                    b.define("__lod_i", zero);
+                    b.while_loop(
+                        |bb| { let i = bb.load("__lod_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__lod_i").map_err(|e| alloc::format!("{}", e))?;
+                            let sv = bb.load(&xsn).map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[sv, i]);
+                            let ok = match pred { Some(p) => bb.call_ind(p, x), None => bb.const_bool(true) };
+                            let z = bb.const_i64(0);
+                            let t = bb.bin(BinOp::Ne, ok, z);
+                            let nr = bb.if_else_value(t, |_| Ok(x), |bb2| Ok(bb2.load(&rn).map_err(|e| alloc::format!("{}", e))?)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&rn, nr);
+                            let onev = bb.const_i64(1);
+                            let nf = bb.if_else_value(t, |_| Ok(onev), |bb2| Ok(bb2.load(&fnd).map_err(|e| alloc::format!("{}", e))?)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&fnd, nf);
+                            let i_now = bb.load("__lod_i").map_err(|e| alloc::format!("{}", e))?;
+                            let o = bb.const_i64(1);
+                            let i2 = bb.bin(BinOp::Add, i_now, o);
+                            bb.define("__lod_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let fv = b.load(&fnd).map_err(|e| alloc::format!("{}", e))?;
+                    let has = b.bin(BinOp::Gt, fv, zero);
+                    let rv = b.load(&rn).map_err(|e| alloc::format!("{}", e))?;
+                    return b.if_else_value(has, |_| Ok(rv), |_| Ok(zero)).map_err(|e| alloc::format!("{}", e));
+                }
+                return b.load(&res).map_err(|e| alloc::format!("{}", e));
+            }
+            if target == "ElementAt" && av.len() == 2 {
+                return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[av[0], av[1]]));
+            }
+            if target == "ToArray" && av.len() == 1 {
+                // C# array is the internal list; return a fresh copy.
+                let empty = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::Concat, &[empty, av[0]]));
+            }
+            if (target == "Any" || target == "All") && av.len() == 2 {
+                // `Any(pred)` / `All(pred)`: filter by the predicate, then compare counts.
+                let kept = emit_array_method(em, b, "filter", av[0], av[1])?;
+                if target == "Any" {
+                    let n = b.coll_op(easy_lang_ir::CollOp::Len, &[kept]);
+                    let z = b.const_i64(0);
+                    return Ok(b.bin(BinOp::Gt, n, z));
+                }
+                let kn = b.coll_op(easy_lang_ir::CollOp::Len, &[kept]);
+                let tn = b.coll_op(easy_lang_ir::CollOp::Len, &[av[0]]);
+                return Ok(b.bin(BinOp::Eq, kn, tn));
+            }
+            if (target == "Any" || target == "All") && av.len() == 1 {
+                let ln = b.coll_op(easy_lang_ir::CollOp::Len, &[av[0]]);
+                let z = b.const_i64(0);
+                return Ok(if target == "Any" { b.bin(BinOp::Gt, ln, z) } else { b.bin(BinOp::Eq, ln, z) });
+            }
+            if target == "Contains" && av.len() == 2 {
+                return Ok(b.builtin(easy_lang_ir::B::Contains, &[av[0], av[1]], Ty::Bool));
+            }
+            if target == "Reverse" && av.len() == 1 {
+                // LINQ Reverse returns a new reversed sequence (unlike List.Reverse in-place).
+                return Ok(b.builtin(easy_lang_ir::B::Reversed, &[av[0]], Ty::Unit));
             }
             if target == "stream" && av.len() == 1 {
                 if em.host_jvm && !em.kotlin {
@@ -29817,6 +30266,13 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 c.extend(margs.iter().cloned());
                 return emit_expr(em, b, &Expr::Call(mname.clone(), c));
             }
+            // C# LINQ query operators: route through the Call-target dispatch (same lowering as
+            // `Enumerable.Skip(xs, n)`), so chamo method syntax `xs.Skip(1).Take(2)` works.
+            if em.host_clr && matches!(mname.as_str(), "Skip" | "Take" | "Distinct" | "DistinctBy" | "SelectMany" | "GroupBy" | "Join" | "FirstOrDefault" | "LastOrDefault" | "ElementAt" | "ToArray" | "Any" | "All" | "Contains" | "Reverse") {
+                let mut c = alloc::vec![(**recv).clone()];
+                c.extend(margs.iter().cloned());
+                return emit_expr(em, b, &Expr::Call(mname.clone(), c));
+            }
             // Kotlin/Dart scope + HOF methods with lambda arguments that need the receiver as an
             // argument (sumOf/forEachIndexed/let/run/apply/also): route through the Call handler.
             if (em.kotlin || em.dart) && matches!(mname.as_str(), "sumOf" | "forEachIndexed" | "let" | "run" | "apply" | "also") {
@@ -30591,9 +31047,21 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[base, one]));
             }
             // KeyValuePair from `foreach (var kv in dict)`: kv.Key / kv.Value (and .key/.value).
+            // (see emit_foreach: a dict iterates as [key, value] pair lists). Chamo LINQ `GroupBy`
+            // yields ordinary objects `{Key, __items}` whose loop variable is also tracked as a
+            // List by emit_foreach, so dispatch on the runtime value kind: list -> pair index,
+            // object -> field read.
             if matches!(fname.as_str(), "Key" | "key" | "Value" | "value") && matches!(recv_kind_of(em, a), RecvKind::List) {
-                // (see emit_foreach: a dict iterates as [key, value] pair lists)
                 let base = emit_expr(em, b, a)?;
+                if em.host_clr {
+                    let kind = b.builtin(easy_lang_ir::B::TypeOf, &[base], Ty::Str);
+                    let lk = b.const_str("list");
+                    let is_list = b.bin(BinOp::Eq, kind, lk);
+                    let idx = b.const_i64(if matches!(fname.as_str(), "Key" | "key") { 0 } else { 1 });
+                    let li = b.coll_op(easy_lang_ir::CollOp::ListGet, &[base, idx]);
+                    let fname_s = fname.clone();
+                    return b.if_else_value(is_list, |_| Ok(li), |bb| Ok(bb.obj_get(base, &fname_s))).map_err(|e| alloc::format!("{}", e));
+                }
                 let idx = b.const_i64(if matches!(fname.as_str(), "Key" | "key") { 0 } else { 1 });
                 return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[base, idx]));
             }
