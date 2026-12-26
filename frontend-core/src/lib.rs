@@ -9067,6 +9067,23 @@ fn emit_host_jvm_method(
                     let sym = jvm_sym_obj(owner, "charAt", "(I)C");
                     return Ok(Some(b.call_extern(&sym, &[recv, av[0]], Ty::I64)));
                 }
+                "insert" => {
+                    // Java `StringBuilder.insert(int, String|int)`: runtime overload (interpreter
+                    // implements both host-obj String and raw int/str values).
+                    if av.len() != 2 { return Ok(None); }
+                    let sym = jvm_sym_obj(owner, "insert", "(ILjava/lang/String;)Ljava/lang/StringBuilder;");
+                    return Ok(Some(b.call_extern(&sym, &[recv, av[0], av[1]], Ty::I64)));
+                }
+                "deleteCharAt" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let sym = jvm_sym_obj(owner, "deleteCharAt", "(I)Ljava/lang/StringBuilder;");
+                    return Ok(Some(b.call_extern(&sym, &[recv, av[0]], Ty::I64)));
+                }
+                "delete" => {
+                    if av.len() != 2 { return Ok(None); }
+                    let sym = jvm_sym_obj(owner, "delete", "(II)Ljava/lang/StringBuilder;");
+                    return Ok(Some(b.call_extern(&sym, &[recv, av[0], av[1]], Ty::I64)));
+                }
                 _ => Ok(None),
             }
         }
@@ -9429,6 +9446,71 @@ fn emit_builtin_method(
                     let idx = b.if_else_value(neg, |_| Ok(plus), |_| Ok(av[0])).map_err(|e| alloc::format!("{}", e))?;
                     let end = b.bin(BO::Add, idx, one);
                     return Ok(Some(b.coll_op(CollOp::Slice, &[recv, idx, end])));
+                }
+                "isBlank" => {
+                    // Java 11 `String.isBlank`: empty or only whitespace.
+                    let t = b.builtin(B::Strip, &[recv], Ty::Str);
+                    let n = b.coll_op(CollOp::Len, &[t]);
+                    let z = b.const_i64(0);
+                    return Ok(Some(b.bin(BO::Eq, n, z)));
+                }
+                "stripLeading" => {
+                    // Remove leading ASCII whitespace: advance while the current char is a space.
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let sp = b.const_str(" ");
+                    let iname = alloc::format!("__slf_i_{}", b.block_count());
+                    b.define(&iname, z);
+                    let ic = iname.clone();
+                    let ic2 = iname.clone();
+                    b.while_loop(
+                        |bb| {
+                            let i = bb.load(&ic).map_err(|e| alloc::format!("{}", e))?;
+                            let i1 = bb.bin(BinOp::Add, i, one);
+                            let ch = bb.coll_op(CollOp::Slice, &[recv, i, i1]);
+                            let is_sp = bb.bin(BinOp::Eq, ch, sp);
+                            let lt = bb.bin(BinOp::Lt, i, n);
+                            Ok(bb.bin(BinOp::And, lt, is_sp))
+                        },
+                        |bb| {
+                            let i = bb.load(&ic2).map_err(|e| alloc::format!("{}", e))?;
+                            let i1 = bb.bin(BinOp::Add, i, one);
+                            bb.define(&ic2, i1);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let st = b.load(&iname).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.coll_op(CollOp::Slice, &[recv, st, n])));
+                }
+                "stripTrailing" => {
+                    // Remove trailing ASCII whitespace: move end back while the previous char is a space.
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let sp = b.const_str(" ");
+                    let iend = alloc::format!("__str_i_{}", b.block_count());
+                    b.define(&iend, n);
+                    let en = iend.clone();
+                    let en2 = iend.clone();
+                    b.while_loop(
+                        |bb| {
+                            let i = bb.load(&en).map_err(|e| alloc::format!("{}", e))?;
+                            let i1 = bb.bin(BinOp::Sub, i, one);
+                            let ch = bb.coll_op(CollOp::Slice, &[recv, i1, i]);
+                            let is_sp = bb.bin(BinOp::Eq, ch, sp);
+                            let gt = bb.bin(BinOp::Gt, i, z);
+                            Ok(bb.bin(BinOp::And, gt, is_sp))
+                        },
+                        |bb| {
+                            let i = bb.load(&en2).map_err(|e| alloc::format!("{}", e))?;
+                            let i1 = bb.bin(BinOp::Sub, i, one);
+                            bb.define(&en2, i1);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let en_v = b.load(&iend).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.coll_op(CollOp::Slice, &[recv, z, en_v])));
                 }
                 "replace" | "replaceAll" => {
                     if av.len() != 2 { return Ok(None); }
@@ -13206,6 +13288,20 @@ fn emit_foreach(em: &Emitter, b: &mut FnBuilder, var: &str, coll: &Expr, body: &
             // infer the loop variable's class from the iterated collection's element type.
             if m == "selectedKeys" && jamo_time_class_of(em, r).as_deref() == Some("Selector") {
                 em.var_types.borrow_mut().insert(var.to_string(), String::from("SelectionKey"));
+            }
+        }
+        if let Some(t) = em.var_type_names.get(var).cloned() {
+            if em.enums.iter().any(|(n, _)| *n == t) {
+                em.var_types.borrow_mut().insert(var.to_string(), t);
+            }
+        }
+        if let Expr::Method(r, m, _) = coll {
+            if m == "values" {
+                if let Expr::Var(en) = &**r {
+                    if em.enums.iter().any(|(n, _)| n == en) {
+                        em.var_types.borrow_mut().insert(var.to_string(), en.clone());
+                    }
+                }
             }
         }
         if em.var_types.borrow().get(var).map(|c| c == "SelectionKey").unwrap_or(false) {
@@ -27695,6 +27791,93 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &vals));
                 }
             }
+            // Java `Collections.max/min/frequency/swap/reverse` over an internal list.
+            if target == "Collections.max" || target == "Collections.min" {
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[av[0]]);
+                let z = b.const_i64(0);
+                let one = b.const_i64(1);
+                let first = b.coll_op(easy_lang_ir::CollOp::ListGet, &[av[0], z]);
+                let bestn = alloc::format!("__cm_b_{}", b.block_count());
+                b.define(&bestn, first);
+                b.define("__cm_i", one);
+                let bc = bestn.clone();
+                let is_max = target.ends_with("max");
+                b.while_loop(
+                    |bb| { let i = bb.load("__cm_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__cm_i").map_err(|e| alloc::format!("{}", e))?;
+                        let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[av[0], i]);
+                        let best = bb.load(&bc).map_err(|e| alloc::format!("{}", e))?;
+                        let better = bb.bin(if is_max { BinOp::Gt } else { BinOp::Lt }, x, best);
+                        let nb = bb.if_else_value(better, |_| Ok(x), |_| Ok(best)).map_err(|e| alloc::format!("{}", e))?;
+                        bb.define(&bc, nb);
+                        let i2 = bb.bin(BinOp::Add, i, one);
+                        bb.define("__cm_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(b.load(&bestn).map_err(|e| alloc::format!("{}", e))?);
+            }
+            if target == "Collections.frequency" && av.len() == 2 {
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[av[0]]);
+                let z = b.const_i64(0);
+                let one = b.const_i64(1);
+                b.define("__cf_i", z);
+                b.define("__cf_acc", z);
+                b.while_loop(
+                    |bb| { let i = bb.load("__cf_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__cf_i").map_err(|e| alloc::format!("{}", e))?;
+                        let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[av[0], i]);
+                        let eq = bb.bin(BinOp::Eq, x, av[1]);
+                        let acc = bb.load("__cf_acc").map_err(|e| alloc::format!("{}", e))?;
+                        let acc2 = bb.if_else_value(eq, |b2| Ok(b2.bin(BinOp::Add, acc, one)), |_| Ok(acc)).map_err(|e| alloc::format!("{}", e))?;
+                        bb.define("__cf_acc", acc2);
+                        let i2 = bb.bin(BinOp::Add, i, one);
+                        bb.define("__cf_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(b.load("__cf_acc").map_err(|e| alloc::format!("{}", e))?);
+            }
+            if target == "Collections.swap" && av.len() == 3 {
+                let a = b.coll_op(easy_lang_ir::CollOp::ListGet, &[av[0], av[1]]);
+                let c = b.coll_op(easy_lang_ir::CollOp::ListGet, &[av[0], av[2]]);
+                b.coll_op(easy_lang_ir::CollOp::ListSet, &[av[0], av[1], c]);
+                b.coll_op(easy_lang_ir::CollOp::ListSet, &[av[0], av[2], a]);
+                return Ok(av[0]);
+            }
+            if target == "Collections.reverse" && av.len() == 1 {
+                let r = b.builtin(easy_lang_ir::B::Reversed, &[av[0]], Ty::Unit);
+                if let Expr::Var(v) = &args[0] { b.define(v, r); }
+                return Ok(r);
+            }
+            // Java 21 `Math.clamp(value, min, max)`.
+            if target == "Math.clamp" && av.len() == 3 {
+                let lo = b.bin(BinOp::Lt, av[0], av[1]);
+                let r1 = b.if_else_value(lo, |_| Ok(av[1]), |_| Ok(av[0])).map_err(|e| alloc::format!("{}", e))?;
+                let hi = b.bin(BinOp::Gt, r1, av[2]);
+                return b.if_else_value(hi, |_| Ok(av[2]), |_| Ok(r1)).map_err(|e| alloc::format!("{}", e));
+            }
+            // Java enum `Color.valueOf("GREEN")` -> enum instance with that ordinal.
+            if let Some(ename) = target.strip_suffix(".valueOf") {
+                if let Some((_, consts)) = em.enums.iter().find(|(n, _)| n == ename) {
+                    if args.len() == 1 {
+                        let mut acc: Option<u32> = None;
+                        for (k, c) in consts.iter().enumerate().rev() {
+                            let inst = emit_expr(em, b, &Expr::Call(alloc::format!("__new_{}", ename), alloc::vec![Expr::Int(k as i64)]))?;
+                            let lit = b.const_str(c);
+                            let eq = b.bin(BinOp::Eq, av[0], lit);
+                            let zero_v = b.const_i64(0);
+                            acc = Some(match acc {
+                                None => b.if_else_value(eq, |_| Ok(inst), |_| Ok(zero_v)).map_err(|e| alloc::format!("{}", e))?,
+                                Some(prev) => b.if_else_value(eq, |_| Ok(inst), |_| Ok(prev)).map_err(|e| alloc::format!("{}", e))?,
+                            });
+                        }
+                        if let Some(r) = acc { return Ok(r); }
+                    }
+                }
+            }
             // C++ `to_string(x)` / `std::to_string(x)` -> string.
             if (target == "to_string" || target == "to_string") && args.len() == 1 {
                 return Ok(b.builtin(easy_lang_ir::B::Str, &[av[0]], Ty::Str));
@@ -30586,6 +30769,20 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // Completer/Future, List/Map/Set helpers, Queue, HashSet, Iterable HOFs).
             if em.dart {
                 if let Some(v) = emit_dart_method(em, b, recv, mname, margs)? { return Ok(v); }
+            }
+            // Java 15+ `String.formatted(args...)`: String.format(receiver, args...).
+            if em.host_jvm && !em.kotlin && mname == "formatted" {
+                let mut cargs = alloc::vec![(**recv).clone()];
+                cargs.extend(margs.iter().cloned());
+                return emit_expr(em, b, &Expr::Call(String::from("String.format"), cargs));
+            }
+            // Java enum `Color.valueOf("GREEN")` written as a method on the enum type name.
+            if em.host_jvm && !em.kotlin && mname == "valueOf" && margs.len() == 1 {
+                if let Expr::Var(ename) = &**recv {
+                    if em.enums.iter().any(|(n, _)| n == ename) {
+                        return emit_expr(em, b, &Expr::Call(alloc::format!("{}.valueOf", ename), margs.to_vec()));
+                    }
+                }
             }
             // Java `xs.stream()` (jamo): wrap an internal list as a JDK List and call real
             // `java.util.Collection.stream()`; an existing Stream is passed through.
