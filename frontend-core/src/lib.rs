@@ -16807,6 +16807,185 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
         let vals = b.builtin(easy_lang_ir::B::Values, &[mv], Ty::Unit);
         return Ok(Some(b.builtin(easy_lang_ir::B::Contains, &[vals, needle], Ty::Bool)));
     }
+    // Dart `Map.update(key, updateFn[, ifAbsent: () => v])`: if the key exists, replace its value
+    // with `updateFn(old)`; otherwise insert `ifAbsent()` (or leave unchanged when absent).
+    if em.dart && mname == "update" && matches!(recv_kind_of(em, recv), RecvKind::Dict) && (margs.len() == 2 || margs.len() == 3) {
+        let mv = emit_expr(em, b, recv)?;
+        let key = emit_expr(em, b, &margs[0])?;
+        let updf = emit_expr(em, b, &margs[1])?;
+        let keys = b.builtin(easy_lang_ir::B::Keys, &[mv], Ty::Unit);
+        let has = b.builtin(easy_lang_ir::B::Contains, &[keys, key], Ty::Bool);
+        // optional `ifAbsent:` named argument
+        let mut if_absent: Option<Expr> = None;
+        for a in margs.iter().skip(2) {
+            if let Expr::Call(nm, na) = a {
+                if nm == "__named" && na.len() == 2 {
+                    if let Expr::Str(k) = &na[0] { if k == "ifAbsent" { if_absent = Some(na[1].clone()); } }
+                }
+            } else {
+                if_absent = Some(a.clone());
+            }
+        }
+        let _ = b.if_else(has, |bb| {
+            let cur = bb.coll_op(CollOp::DictGet, &[mv, key]);
+            let updated = bb.call_ind(updf, cur);
+            let _ = bb.coll_op(CollOp::DictSet, &[mv, key, updated]);
+            Ok(())
+        }, |bb| {
+            match &if_absent {
+                Some(ia) => {
+                    let iav = emit_expr(em, bb, ia)?;
+                    let val = if matches!(ia, Expr::Lambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_)) { bb.apply(iav, &[]) } else { iav };
+                    let _ = bb.coll_op(CollOp::DictSet, &[mv, key, val]);
+                }
+                None => {}
+            }
+            Ok(())
+        }).map_err(|e| alloc::format!("{}", e))?;
+        return Ok(Some(b.const_i64(0)));
+    }
+    // Dart `Map.updateAll((k, v) => newV)`: transform every value in place.
+    if em.dart && mname == "updateAll" && matches!(recv_kind_of(em, recv), RecvKind::Dict) && margs.len() == 1 {
+        let mv = emit_expr(em, b, recv)?;
+        let f = emit_expr(em, b, &margs[0])?;
+        let keys = b.builtin(easy_lang_ir::B::Keys, &[mv], Ty::Unit);
+        let n = b.coll_op(CollOp::Len, &[keys]);
+        let zero = b.const_i64(0);
+        let one = b.const_i64(1);
+        b.define("__mua_i", zero);
+        b.while_loop(
+            |bb| { let i = bb.load("__mua_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+            |bb| {
+                let i = bb.load("__mua_i").map_err(|e| alloc::format!("{}", e))?;
+                let k = bb.coll_op(CollOp::ListGet, &[keys, i]);
+                let v = bb.coll_op(CollOp::DictGet, &[mv, k]);
+                let nv = bb.call_ind2(f, k, v);
+                let _ = bb.coll_op(CollOp::DictSet, &[mv, k, nv]);
+                let i2 = bb.bin(BO::Add, i, one);
+                bb.define("__mua_i", i2);
+                Ok(())
+            },
+        ).map_err(|e| alloc::format!("{}", e))?;
+        return Ok(Some(b.const_i64(0)));
+    }
+    // Dart `Map.addAll(other)`: merge entries of another map into this one.
+    if em.dart && mname == "addAll" && matches!(recv_kind_of(em, recv), RecvKind::Dict) && margs.len() == 1 {
+        let mv = emit_expr(em, b, recv)?;
+        let ov = emit_expr(em, b, &margs[0])?;
+        let keys = b.builtin(easy_lang_ir::B::Keys, &[ov], Ty::Unit);
+        let n = b.coll_op(CollOp::Len, &[keys]);
+        let zero = b.const_i64(0);
+        let one = b.const_i64(1);
+        b.define("__maa_i", zero);
+        b.while_loop(
+            |bb| { let i = bb.load("__maa_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+            |bb| {
+                let i = bb.load("__maa_i").map_err(|e| alloc::format!("{}", e))?;
+                let k = bb.coll_op(CollOp::ListGet, &[keys, i]);
+                let v = bb.coll_op(CollOp::DictGet, &[ov, k]);
+                let _ = bb.coll_op(CollOp::DictSet, &[mv, k, v]);
+                let i2 = bb.bin(BO::Add, i, one);
+                bb.define("__maa_i", i2);
+                Ok(())
+            },
+        ).map_err(|e| alloc::format!("{}", e))?;
+        return Ok(Some(b.const_i64(0)));
+    }
+    // Dart Set operations over list-backed sets (Dart `Set` is deduplicated list): union,
+    // intersection, difference; `removeAll`/`retainAll` mutate in place.
+    if em.dart && matches!(mname, "union" | "intersection" | "difference") && margs.len() == 1 && matches!(recv_kind_of(em, recv), RecvKind::List) {
+        let a = emit_expr(em, b, recv)?;
+        let c = emit_expr(em, b, &margs[0])?;
+        let res = match mname {
+            "union" => {
+                let all = b.coll_op(CollOp::Concat, &[a, c]);
+                b.builtin(easy_lang_ir::B::SetNew, &[all], Ty::Unit)
+            }
+            "intersection" => {
+                let n = b.coll_op(CollOp::Len, &[a]);
+                let out = b.coll_op(CollOp::NewList, &[]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                b.define("__si_i", zero);
+                b.define("__si_out", out);
+                b.while_loop(
+                    |bb| { let i = bb.load("__si_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__si_i").map_err(|e| alloc::format!("{}", e))?;
+                        let x = bb.coll_op(CollOp::ListGet, &[a, i]);
+                        let has = bb.builtin(easy_lang_ir::B::Contains, &[c, x], Ty::Bool);
+                        let cur = bb.load("__si_out").map_err(|e| alloc::format!("{}", e))?;
+                        let nx = bb.if_else_value(has, |b2| Ok(b2.builtin(easy_lang_ir::B::Append, &[cur, x], Ty::Unit)), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                        bb.define("__si_out", nx);
+                        let i2 = bb.bin(BO::Add, i, one);
+                        bb.define("__si_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                b.load("__si_out").map_err(|e| alloc::format!("{}", e))?
+            }
+            _ => {
+                // difference: elements of a not contained in c
+                let n = b.coll_op(CollOp::Len, &[a]);
+                let out = b.coll_op(CollOp::NewList, &[]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                b.define("__sd_i", zero);
+                b.define("__sd_out", out);
+                b.while_loop(
+                    |bb| { let i = bb.load("__sd_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__sd_i").map_err(|e| alloc::format!("{}", e))?;
+                        let x = bb.coll_op(CollOp::ListGet, &[a, i]);
+                        let has = bb.builtin(easy_lang_ir::B::Contains, &[c, x], Ty::Bool);
+                        let keep = bb.not(has);
+                        let cur = bb.load("__sd_out").map_err(|e| alloc::format!("{}", e))?;
+                        let nx = bb.if_else_value(keep, |b2| Ok(b2.builtin(easy_lang_ir::B::Append, &[cur, x], Ty::Unit)), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                        bb.define("__sd_out", nx);
+                        let i2 = bb.bin(BO::Add, i, one);
+                        bb.define("__sd_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                b.load("__sd_out").map_err(|e| alloc::format!("{}", e))?
+            }
+        };
+        return Ok(Some(res));
+    }
+    if em.dart && matches!(mname, "removeAll" | "retainAll") && margs.len() == 1 && matches!(recv_kind_of(em, recv), RecvKind::List) {
+        let a = emit_expr(em, b, recv)?;
+        let c = emit_expr(em, b, &margs[0])?;
+        let n = b.coll_op(CollOp::Len, &[a]);
+        let out = b.coll_op(CollOp::NewList, &[]);
+        let zero = b.const_i64(0);
+        let one = b.const_i64(1);
+        let rn = alloc::format!("__sra_r_{}", b.block_count());
+        let on = alloc::format!("__sra_o_{}", b.block_count());
+        b.define(&rn, a);
+        b.define(&on, out);
+        b.define("__sra_i", zero);
+        let keep_out = mname == "removeAll";
+        let rc = rn.clone(); let oc = on.clone();
+        b.while_loop(
+            |bb| { let i = bb.load("__sra_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+            |bb| {
+                let i = bb.load("__sra_i").map_err(|e| alloc::format!("{}", e))?;
+                let src = bb.load(&rc).map_err(|e| alloc::format!("{}", e))?;
+                let x = bb.coll_op(CollOp::ListGet, &[src, i]);
+                let has = bb.builtin(easy_lang_ir::B::Contains, &[c, x], Ty::Bool);
+                let keep = if keep_out { bb.not(has) } else { has };
+                let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                let nx = bb.if_else_value(keep, |b2| Ok(b2.builtin(easy_lang_ir::B::Append, &[cur, x], Ty::Unit)), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                bb.define(&oc, nx);
+                let i2 = bb.bin(BO::Add, i, one);
+                bb.define("__sra_i", i2);
+                Ok(())
+            },
+        ).map_err(|e| alloc::format!("{}", e))?;
+        let res = b.load(&on).map_err(|e| alloc::format!("{}", e))?;
+        if let Expr::Var(v) = recv { b.define(v, res); }
+        return Ok(Some(res));
+    }
     if em.dart && mname == "indexWhere" && margs.len() == 1 {
         let xs = emit_expr(em, b, recv)?;
         let f = emit_expr(em, b, &margs[0])?;
