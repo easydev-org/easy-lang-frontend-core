@@ -6061,8 +6061,8 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
         },
         Expr::Method(r, m, _) if matches!(m.as_str(), "reverse" | "append" | "insert" | "delete" | "setLength") => recv_kind_of(em, r),
         Expr::Method(_, m, _) if matches!(m.as_str(), "onReceive" | "onAwait") => RecvKind::Unknown,
-        // `concat`/`slice`/`reverse` exist on both strings and lists: follow the receiver kind.
-        Expr::Method(r, m, _) if matches!(m.as_str(), "concat" | "slice") => match recv_kind_of(em, r) {
+        // `concat`/`slice`/`at` exist on both strings and lists: follow the receiver kind.
+        Expr::Method(r, m, _) if matches!(m.as_str(), "concat" | "slice" | "at") => match recv_kind_of(em, r) {
             RecvKind::List => RecvKind::List,
             RecvKind::Str => RecvKind::Str,
             _ => if m == "concat" { RecvKind::Str } else { RecvKind::List },
@@ -6082,6 +6082,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             | "Where" | "Select" | "Sum" | "First" | "Last" | "Count" | "Any" | "All" | "Aggregate" | "aggregate" | "Fold" | "fold"
             | "Reverse" | "SelectMany" | "GroupBy" | "Join" | "TakeWhile" | "SkipWhile" | "ToList" | "OrderBy" | "OrderByDescending" | "DistinctBy" | "Distinct" | "FirstOrDefault" | "LastOrDefault" | "ToArray"
             | "Skip" | "Take" | "Where" | "Select" | "TakeLast" | "SkipLast" | "OrderBy" | "OrderByDescending"
+            | "flat" | "flatMap" | "fill" | "reduceRight"
             | "mapIndexed" | "filterIndexed" | "asFlow" | "onEach" | "onStart" | "onCompletion" | "onEmpty" | "retry" | "buffer" | "distinctUntilChanged" | "single" | "singleOrNull"
             | "firstOrNull" | "lastOrNull" | "flatMapConcat" | "flatMapMerge" | "zip" | "chunked" | "scan" | "runningFold" | "sortedByDescending" | "maxOrNull" | "minOrNull" | "windowed"
             | "collectIndexed" | "collect" | "emptyFlow" | "reduce" | "catch" | "flowOn" | "conflate"
@@ -9408,6 +9409,27 @@ fn emit_builtin_method(
                     };
                     return Ok(Some(b.builtin(op, &[recv, av[0]], Ty::Bool)));
                 }
+                "charCodeAt" => {
+                    if av.len() != 1 { return Ok(None); }
+                    // JS `s.charCodeAt(i)`: code point of the character at i.
+                    if em.host_js {
+                        return Ok(Some(b.builtin(easy_lang_ir::B::StrCharCodeAt, &[recv, av[0]], Ty::I64)));
+                    }
+                    let bytes = b.call_extern("ext/jvm/str-bytes(J)J", &[recv], Ty::I64);
+                    return Ok(Some(b.call_extern("ext/jvm/byte-get(JJ)J", &[bytes, av[0]], Ty::I64)));
+                }
+                "at" => {
+                    if av.len() != 1 { return Ok(None); }
+                    // JS `s.at(i)` supports negative indices.
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let neg = b.bin(BO::Lt, av[0], z);
+                    let plus = b.bin(BO::Add, n, av[0]);
+                    let idx = b.if_else_value(neg, |_| Ok(plus), |_| Ok(av[0])).map_err(|e| alloc::format!("{}", e))?;
+                    let end = b.bin(BO::Add, idx, one);
+                    return Ok(Some(b.coll_op(CollOp::Slice, &[recv, idx, end])));
+                }
                 "replace" | "replaceAll" => {
                     if av.len() != 2 { return Ok(None); }
                     return Ok(Some(b.builtin(B::Replace, &[recv, av[0], av[1]], Ty::Str)));
@@ -11279,6 +11301,156 @@ fn emit_builtin_method(
                     let gt = b.bin(BO::Gt, n, z);
                     let r = b.if_else_value(gt, |_| Ok(z), |_| Ok(neg)).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(r));
+                }
+                "includes" => {
+                    if av.len() != 1 { return Ok(None); }
+                    return Ok(Some(b.builtin(B::Contains, &[recv, av[0]], Ty::Bool)));
+                }
+                "findLast" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let out = emit_array_method(em, b, "filter", recv, av[0])?;
+                    let n = b.coll_op(CollOp::Len, &[out]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let idx = b.bin(BO::Sub, n, one);
+                    let v = b.coll_op(CollOp::ListGet, &[out, idx]);
+                    let nz = b.bin(BO::Gt, n, z);
+                    let res = b.if_else_value(nz, |_| Ok(v), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(res));
+                }
+                "findLastIndex" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let neg = b.const_i64(-1);
+                    b.define("__fli_i", n);
+                    b.define("__fli_res", neg);
+                    b.while_loop(
+                        |bb| { let i = bb.load("__fli_i").map_err(|e| alloc::format!("{}", e))?; let r = bb.load("__fli_res").map_err(|e| alloc::format!("{}", e))?; let unf = bb.bin(BO::Eq, r, neg); let gt = bb.bin(BO::Gt, i, z); Ok(bb.bin(BinOp::And, unf, gt)) },
+                        |bb| {
+                            let i = bb.load("__fli_i").map_err(|e| alloc::format!("{}", e))?;
+                            let i1 = bb.bin(BO::Sub, i, one);
+                            let x = bb.coll_op(CollOp::ListGet, &[recv, i1]);
+                            let cond = bb.call_ind(av[0], x);
+                            let hit = bb.bin(BO::Ne, cond, z);
+                            let r = bb.load("__fli_res").map_err(|e| alloc::format!("{}", e))?;
+                            let nr = bb.if_else_value(hit, |_| Ok(i1), |_| Ok(r)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define("__fli_res", nr);
+                            bb.define("__fli_i", i1);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load("__fli_res").map_err(|e| alloc::format!("{}", e))?));
+                }
+                "at" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let neg = b.bin(BO::Lt, av[0], z);
+                    let plus = b.bin(BO::Add, n, av[0]);
+                    let idx = b.if_else_value(neg, |_| Ok(plus), |_| Ok(av[0])).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.coll_op(CollOp::ListGet, &[recv, idx])));
+                }
+                "flat" => {
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    b.define("__flt_i", zero);
+                    b.define("__flt_out", out);
+                    b.while_loop(
+                        |bb| { let i = bb.load("__flt_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__flt_i").map_err(|e| alloc::format!("{}", e))?;
+                            let sub = bb.coll_op(CollOp::ListGet, &[recv, i]);
+                            let sn = bb.coll_op(CollOp::Len, &[sub]);
+                            let cur = bb.load("__flt_out").map_err(|e| alloc::format!("{}", e))?;
+                            let joined = bb.coll_op(CollOp::Concat, &[cur, sub]);
+                            bb.define("__flt_out", joined);
+                            let _ = sn;
+                            let i2 = bb.bin(BinOp::Add, i, one);
+                            bb.define("__flt_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load("__flt_out").map_err(|e| alloc::format!("{}", e))?));
+                }
+                "flatMap" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    b.define("__fm_i", zero);
+                    b.define("__fm_out", out);
+                    b.while_loop(
+                        |bb| { let i = bb.load("__fm_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__fm_i").map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[recv, i]);
+                            let sub = bb.call_ind(av[0], x);
+                            let cur = bb.load("__fm_out").map_err(|e| alloc::format!("{}", e))?;
+                            let joined = bb.coll_op(CollOp::Concat, &[cur, sub]);
+                            bb.define("__fm_out", joined);
+                            let i2 = bb.bin(BinOp::Add, i, one);
+                            bb.define("__fm_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load("__fm_out").map_err(|e| alloc::format!("{}", e))?));
+                }
+                "fill" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    b.define("__fill_i", zero);
+                    b.define("__fill_out", out);
+                    b.while_loop(
+                        |bb| { let i = bb.load("__fill_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__fill_i").map_err(|e| alloc::format!("{}", e))?;
+                            let cur = bb.load("__fill_out").map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.builtin(B::Append, &[cur, av[0]], Ty::Unit);
+                            bb.define("__fill_out", nx);
+                            let i2 = bb.bin(BinOp::Add, i, one);
+                            bb.define("__fill_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let res = b.load("__fill_out").map_err(|e| alloc::format!("{}", e))?;
+                    if let Expr::Var(v) = recv_expr { b.define(v, res); }
+                    return Ok(Some(res));
+                }
+                "reduceRight" => {
+                    if av.len() == 1 || av.len() == 2 {
+                        let f = av[0];
+                        let n = b.coll_op(CollOp::Len, &[recv]);
+                        let zero = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        let has_init = av.len() == 2;
+                        let acc0 = if has_init { av[1] } else { let idx = b.bin(BO::Sub, n, one); b.coll_op(CollOp::ListGet, &[recv, idx]) };
+                        let start = if has_init { n } else { b.bin(BO::Sub, n, one) };
+                        b.define("__fr_i", start);
+                        b.define("__fr_acc", acc0);
+                        b.while_loop(
+                            |bb| { let i = bb.load("__fr_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Gt, i, zero)) },
+                            |bb| {
+                                let i = bb.load("__fr_i").map_err(|e| alloc::format!("{}", e))?;
+                                let i1 = bb.bin(BO::Sub, i, one);
+                                let x = bb.coll_op(CollOp::ListGet, &[recv, i1]);
+                                let acc = bb.load("__fr_acc").map_err(|e| alloc::format!("{}", e))?;
+                                let r = bb.call_ind2(f, acc, x);
+                                bb.define("__fr_acc", r);
+                                bb.define("__fr_i", i1);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(Some(b.load("__fr_acc").map_err(|e| alloc::format!("{}", e))?));
+                    }
+                    return Ok(None);
                 }
                 "count" => {
                     if av.len() == 1 && matches!(margs.first(), Some(Expr::Lambda(..)) | Some(Expr::ClosureRef(..)) | Some(Expr::FnRef(_))) {
@@ -18179,6 +18351,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         } else if em.kotlin && n == "this" {
                             // Inside a coroutine builder lambda, `this` is the enclosing scope.
                             if let Ok(sc) = b.load("__scope") { sc } else { b.const_i64(0) }
+                        } else if em.host_js && n == "NaN" {
+                            // JS `NaN` is not representable in the int value model: encode as a
+                            // non-numeric sentinel string so `isNaN(NaN)` and string coercion work.
+                            b.const_str("NaN")
                         } else {
                             return Err(alloc::format!("demo: undefined var `{}`", n))
                         }
@@ -18799,6 +18975,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                             for (_, val) in &fs { vs.push(emit_expr(em, b, val)?); }
                             return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &vs));
                         }
+                        if name == "Object.entries" {
+                            let mut ps = Vec::new();
+                            for (k, val) in &fs {
+                                let kv = b.const_str(k);
+                                let vv = emit_expr(em, b, val)?;
+                                ps.push(b.coll_op(easy_lang_ir::CollOp::NewList, &[kv, vv]));
+                            }
+                            return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &ps));
+                        }
                     }
                 }
                 let o = emit_expr(em, b, &args[0])?;
@@ -18884,6 +19069,56 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let mut vs = Vec::new();
                 for a in args { vs.push(emit_expr(em, b, a)?); }
                 return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &vs));
+            }
+            if (name == "parseInt" || name == "parseFloat") && args.len() >= 1 {
+                let a = emit_expr(em, b, &args[0])?;
+                if name == "parseInt" {
+                    return Ok(b.builtin(easy_lang_ir::B::StrParsePrefixNum, &[a], Ty::I64));
+                }
+                return Ok(b.builtin(easy_lang_ir::B::StrParsePrefixDouble, &[a], Ty::F64));
+            }
+            if name == "isNaN" && args.len() == 1 {
+                let a = emit_expr(em, b, &args[0])?;
+                // NaN is not representable in the int value model: only non-numeric strings/NaN
+                // identifiers are NaN; Int/Float literals and numeric vars are numbers.
+                let is_nan = match &args[0] {
+                    Expr::Int(_) | Expr::Float(_) => false,
+                    Expr::Str(s) => s.trim().parse::<f64>().is_err(),
+                    Expr::Var(v) if v == "NaN" => true,
+                    _ => {
+                        // Runtime check: NaN is encoded as the sentinel string "NaN".
+                        let na = b.const_str("NaN");
+                        return Ok(b.bin(easy_lang_ir::BinOp::Eq, a, na));
+                    }
+                };
+                return Ok(b.const_bool(is_nan));
+            }
+            if name == "Object.assign" && args.len() >= 1 {
+                // Object.assign(target, ...sources): merge object-literal field maps into a new
+                // record (later sources override earlier keys).
+                let mut fields: alloc::vec::Vec<(alloc::string::String, Expr)> = Vec::new();
+                for a in args {
+                    let rec = match a {
+                        Expr::Record(fs) => Some(fs.clone()),
+                        Expr::Var(v) => match em.obj_literal_aliases.borrow().get(v) {
+                            Some(Expr::Record(fs)) => Some(fs.clone()),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(fs) = rec {
+                        for (k, val) in fs {
+                            if let Some(slot) = fields.iter_mut().find(|(kk, _)| *kk == k) { slot.1 = val.clone(); }
+                            else { fields.push((k, val)); }
+                        }
+                    }
+                }
+                if !fields.is_empty() {
+                    let fs: alloc::vec::Vec<(alloc::string::String, Expr)> = fields;
+                    return emit_expr(em, b, &Expr::Record(fs));
+                }
+                let first = emit_expr(em, b, &args[0])?;
+                return Ok(first);
             }
             if name == "Number" && args.len() == 1 {
                 let a = emit_expr(em, b, &args[0])?;
@@ -24963,6 +25198,9 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // Dart `String.fromCharCode(code)` -> one-character string.
             if name == "String.fromCharCode" && args.len() == 1 {
                 let v = emit_expr(em, b, &args[0])?;
+                if em.host_js {
+                    return Ok(b.builtin(easy_lang_ir::B::StrFromCharCode, &[v], Ty::Str));
+                }
                 return Ok(b.call_extern("ext/jvm/char-str(J)J", &[v], Ty::Str));
             }
             if name == "String.fromCharCodes" && args.len() == 1 {
