@@ -893,89 +893,97 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     // Seed: non-template functions keep their names; template declarations are recorded for later.
     let mut templates: BTreeMap<String, Func> = BTreeMap::new();
     let mut ordered: Vec<Func> = Vec::new();
-    // `__dart_delayed_cb(box, cb)` — microtask body for `Future.delayed(d, () => v)`:
-    // evaluate `cb()` (when present) and settle `box` with the result.
-    ordered.push(Func {
-        name: String::from("__dart_delayed_cb"), tparams: Vec::new(),
-        params: alloc::vec![(String::from("box"), Ty::I64), (String::from("cb"), Ty::I64)], ret: Ty::I64,
-        is_static: false, is_export: false, defaults: Vec::new(),
-        body: alloc::vec![
-            Stmt::Let(String::from("__dv"), None, Expr::Int(0)),
-            Stmt::If(
-                Expr::Bin(BinOp::Ne, Box::new(Expr::Var(String::from("cb"))), Box::new(Expr::Int(0))),
-                alloc::vec![Stmt::Assign(String::from("__dv"), Expr::Call(String::from("__apply"), alloc::vec![Expr::Var(String::from("cb")), Expr::List(Vec::new())]))],
-                alloc::vec![],
-            ),
-            Stmt::ExprStmt(Expr::Call(String::from("__promise_settle"), alloc::vec![Expr::Var(String::from("box")), Expr::Int(1), Expr::Var(String::from("__dv"))])),
-            Stmt::Return(Expr::Int(0)),
-        ],
-    });
-    // `__dart_delayed_box(cb)` -> pending promise box settled from a microtask.
-    ordered.push(Func {
-        name: String::from("__dart_delayed_box"), tparams: Vec::new(),
-        params: alloc::vec![(String::from("cb"), Ty::I64)], ret: Ty::I64,
-        is_static: false, is_export: false, defaults: Vec::new(),
-        body: alloc::vec![
-            Stmt::Let(String::from("__dbx"), None, Expr::List(alloc::vec![Expr::Int(2), Expr::Int(0), Expr::List(Vec::new())])),
-            Stmt::ExprStmt(Expr::Call(String::from("__schedule"), alloc::vec![Expr::ClosureRef(String::from("__dart_delayed_cb"), alloc::vec![String::from("__dbx"), String::from("cb")])])),
-            Stmt::Return(Expr::Var(String::from("__dbx"))),
-        ],
-    });
-    // `__erl_iolist_bytes(x)` — flatten an iolist (nested lists of ints / `[packed, bits]`
-    // binaries / 8-bit ints) into a byte list. Used by `iolist_to_binary` and binary building.
-    ordered.push(Func {
-        name: String::from("__erl_iolist_bytes"), tparams: Vec::new(),
-        params: alloc::vec![(String::from("x"), Ty::I64)], ret: Ty::I64,
-        is_static: false, is_export: false, defaults: Vec::new(),
-        body: alloc::vec![
-            // Integer element -> one byte `[x]`.
-            Stmt::If(
-                Expr::Bin(BinOp::Eq, Box::new(Expr::Call(String::from("__type_of"), alloc::vec![Expr::Var(String::from("x"))])), Box::new(Expr::Str(String::from("int")))),
-                alloc::vec![Stmt::Return(Expr::List(alloc::vec![Expr::Var(String::from("x"))]))],
-                alloc::vec![],
-            ),
-            // Binary pair `[packed, bits]` (list of length 2 with two integers and a non-zero
-            // byte-aligned bit count) -> `__bin_iter(x)`. Nested `if`s keep the integer checks
-            // guarded (And does not short-circuit in the interpreter).
-            Stmt::If(
-                Expr::Bin(BinOp::Eq, Box::new(Expr::Call(String::from("len"), alloc::vec![Expr::Var(String::from("x"))])), Box::new(Expr::Int(2))),
-                alloc::vec![
-                    Stmt::Let(String::from("__ib_a"), None, Expr::Index(Box::new(Expr::Var(String::from("x"))), Box::new(Expr::Int(0)))),
-                    Stmt::Let(String::from("__ib_b"), None, Expr::Index(Box::new(Expr::Var(String::from("x"))), Box::new(Expr::Int(1)))),
-                    Stmt::If(
-                        Expr::Bin(BinOp::Eq, Box::new(Expr::Call(String::from("__type_of"), alloc::vec![Expr::Var(String::from("__ib_a"))])), Box::new(Expr::Str(String::from("int")))),
-                        alloc::vec![Stmt::If(
-                            Expr::Bin(BinOp::Eq, Box::new(Expr::Call(String::from("__type_of"), alloc::vec![Expr::Var(String::from("__ib_b"))])), Box::new(Expr::Str(String::from("int")))),
+    if ast.dart {
+        // `__dart_delayed_cb(box, cb)` — microtask body for `Future.delayed(d, () => v)`:
+        // evaluate `cb()` (when present) and settle `box` with the result.
+        ordered.push(Func {
+            name: String::from("__dart_delayed_cb"), tparams: Vec::new(),
+            params: alloc::vec![(String::from("box"), Ty::I64), (String::from("cb"), Ty::I64)], ret: Ty::I64,
+            is_static: false, is_export: false, defaults: Vec::new(),
+            body: alloc::vec![
+                Stmt::Let(String::from("__dv"), None, Expr::Int(0)),
+                Stmt::If(
+                    Expr::Bin(BinOp::Ne, Box::new(Expr::Var(String::from("cb"))), Box::new(Expr::Int(0))),
+                    alloc::vec![Stmt::Assign(String::from("__dv"), Expr::Call(String::from("__apply"), alloc::vec![Expr::Var(String::from("cb")), Expr::List(Vec::new())]))],
+                    alloc::vec![],
+                ),
+                Stmt::ExprStmt(Expr::Call(String::from("__promise_settle"), alloc::vec![Expr::Var(String::from("box")), Expr::Int(1), Expr::Var(String::from("__dv"))])),
+                Stmt::Return(Expr::Int(0)),
+            ],
+        });
+        // `__dart_delayed_box(cb)` -> pending promise box settled from a microtask.
+        ordered.push(Func {
+            name: String::from("__dart_delayed_box"), tparams: Vec::new(),
+            params: alloc::vec![(String::from("cb"), Ty::I64)], ret: Ty::I64,
+            is_static: false, is_export: false, defaults: Vec::new(),
+            body: alloc::vec![
+                Stmt::Let(String::from("__dbx"), None, Expr::List(alloc::vec![Expr::Int(2), Expr::Int(0), Expr::List(Vec::new())])),
+                Stmt::ExprStmt(Expr::Call(String::from("__schedule"), alloc::vec![Expr::ClosureRef(String::from("__dart_delayed_cb"), alloc::vec![String::from("__dbx"), String::from("cb")])])),
+                Stmt::Return(Expr::Var(String::from("__dbx"))),
+            ],
+        });
+    }
+    // Only emit the iolist flattening helper for programs that call `iolist_to_binary`
+    // (eramo); it uses `__type_of`, which not every backend lowers.
+    if ast.funcs.iter().any(|f| body_has_call(&f.body, "iolist_to_binary") || body_has_call(&f.body, "erlang:iolist_to_binary"))
+        || ast.structs.iter().any(|sd| sd.methods.iter().any(|m| body_has_call(&m.body, "iolist_to_binary") || body_has_call(&m.body, "erlang:iolist_to_binary")))
+    {
+        // `__erl_iolist_bytes(x)` — flatten an iolist (nested lists of ints / `[packed, bits]`
+        // binaries / 8-bit ints) into a byte list. Used by `iolist_to_binary` and binary building.
+        ordered.push(Func {
+            name: String::from("__erl_iolist_bytes"), tparams: Vec::new(),
+            params: alloc::vec![(String::from("x"), Ty::I64)], ret: Ty::I64,
+            is_static: false, is_export: false, defaults: Vec::new(),
+            body: alloc::vec![
+                // Integer element -> one byte `[x]`.
+                Stmt::If(
+                    Expr::Bin(BinOp::Eq, Box::new(Expr::Call(String::from("__type_of"), alloc::vec![Expr::Var(String::from("x"))])), Box::new(Expr::Str(String::from("int")))),
+                    alloc::vec![Stmt::Return(Expr::List(alloc::vec![Expr::Var(String::from("x"))]))],
+                    alloc::vec![],
+                ),
+                // Binary pair `[packed, bits]` (list of length 2 with two integers and a non-zero
+                // byte-aligned bit count) -> `__bin_iter(x)`. Nested `if`s keep the integer checks
+                // guarded (And does not short-circuit in the interpreter).
+                Stmt::If(
+                    Expr::Bin(BinOp::Eq, Box::new(Expr::Call(String::from("len"), alloc::vec![Expr::Var(String::from("x"))])), Box::new(Expr::Int(2))),
+                    alloc::vec![
+                        Stmt::Let(String::from("__ib_a"), None, Expr::Index(Box::new(Expr::Var(String::from("x"))), Box::new(Expr::Int(0)))),
+                        Stmt::Let(String::from("__ib_b"), None, Expr::Index(Box::new(Expr::Var(String::from("x"))), Box::new(Expr::Int(1)))),
+                        Stmt::If(
+                            Expr::Bin(BinOp::Eq, Box::new(Expr::Call(String::from("__type_of"), alloc::vec![Expr::Var(String::from("__ib_a"))])), Box::new(Expr::Str(String::from("int")))),
                             alloc::vec![Stmt::If(
-                                Expr::Bin(BinOp::Gt, Box::new(Expr::Var(String::from("__ib_b"))), Box::new(Expr::Int(0))),
+                                Expr::Bin(BinOp::Eq, Box::new(Expr::Call(String::from("__type_of"), alloc::vec![Expr::Var(String::from("__ib_b"))])), Box::new(Expr::Str(String::from("int")))),
                                 alloc::vec![Stmt::If(
-                                    Expr::Bin(BinOp::Eq, Box::new(Expr::Bin(BinOp::Mod, Box::new(Expr::Var(String::from("__ib_b"))), Box::new(Expr::Int(8)))), Box::new(Expr::Int(0))),
-                                    alloc::vec![Stmt::Return(Expr::Call(String::from("__bin_iter"), alloc::vec![Expr::Var(String::from("x"))]))],
+                                    Expr::Bin(BinOp::Gt, Box::new(Expr::Var(String::from("__ib_b"))), Box::new(Expr::Int(0))),
+                                    alloc::vec![Stmt::If(
+                                        Expr::Bin(BinOp::Eq, Box::new(Expr::Bin(BinOp::Mod, Box::new(Expr::Var(String::from("__ib_b"))), Box::new(Expr::Int(8)))), Box::new(Expr::Int(0))),
+                                        alloc::vec![Stmt::Return(Expr::Call(String::from("__bin_iter"), alloc::vec![Expr::Var(String::from("x"))]))],
+                                        alloc::vec![],
+                                    )],
                                     alloc::vec![],
                                 )],
                                 alloc::vec![],
                             )],
                             alloc::vec![],
-                        )],
-                        alloc::vec![],
-                    ),
-                ],
-                alloc::vec![],
-            ),
-            // General list: concatenate flattened elements.
-            Stmt::Let(String::from("__ib_out"), None, Expr::List(alloc::vec![])),
-            Stmt::Let(String::from("__ib_i"), None, Expr::Int(0)),
-            Stmt::While(
-                Expr::Bin(BinOp::Lt, Box::new(Expr::Var(String::from("__ib_i"))), Box::new(Expr::Call(String::from("len"), alloc::vec![Expr::Var(String::from("x"))]))),
-                alloc::vec![
-                    Stmt::Let(String::from("__ib_sub"), None, Expr::Call(String::from("__erl_iolist_bytes"), alloc::vec![Expr::Index(Box::new(Expr::Var(String::from("x"))), Box::new(Expr::Var(String::from("__ib_i"))))])),
-                    Stmt::Assign(String::from("__ib_out"), Expr::Bin(BinOp::Add, Box::new(Expr::Var(String::from("__ib_out"))), Box::new(Expr::Var(String::from("__ib_sub"))))),
-                    Stmt::Assign(String::from("__ib_i"), Expr::Bin(BinOp::Add, Box::new(Expr::Var(String::from("__ib_i"))), Box::new(Expr::Int(1)))),
-                ],
-            ),
-            Stmt::Return(Expr::Var(String::from("__ib_out"))),
-        ],
-    });
+                        ),
+                    ],
+                    alloc::vec![],
+                ),
+                // General list: concatenate flattened elements.
+                Stmt::Let(String::from("__ib_out"), None, Expr::List(alloc::vec![])),
+                Stmt::Let(String::from("__ib_i"), None, Expr::Int(0)),
+                Stmt::While(
+                    Expr::Bin(BinOp::Lt, Box::new(Expr::Var(String::from("__ib_i"))), Box::new(Expr::Call(String::from("len"), alloc::vec![Expr::Var(String::from("x"))]))),
+                    alloc::vec![
+                        Stmt::Let(String::from("__ib_sub"), None, Expr::Call(String::from("__erl_iolist_bytes"), alloc::vec![Expr::Index(Box::new(Expr::Var(String::from("x"))), Box::new(Expr::Var(String::from("__ib_i"))))])),
+                        Stmt::Assign(String::from("__ib_out"), Expr::Bin(BinOp::Add, Box::new(Expr::Var(String::from("__ib_out"))), Box::new(Expr::Var(String::from("__ib_sub"))))),
+                        Stmt::Assign(String::from("__ib_i"), Expr::Bin(BinOp::Add, Box::new(Expr::Var(String::from("__ib_i"))), Box::new(Expr::Int(1)))),
+                    ],
+                ),
+                Stmt::Return(Expr::Var(String::from("__ib_out"))),
+            ],
+        });
+    }
     for f in &ast.funcs {
         // Partial template specialization `template<typename T> ret f<T, int>(...)` arrives as a
         // Func named `f__partial__*_i64`; record it under its base template for pattern matching.
