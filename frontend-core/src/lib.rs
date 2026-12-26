@@ -27376,7 +27376,33 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     return Ok(b.load("__cnt_acc").map_err(|e| alloc::format!("{}", e))?);
                 }
                 if target == "erase" && av.len() == 2 {
-                    return Ok(b.const_i64(0));
+                    // `v.erase(it)`: remove the element at index `it` (iterator = index model).
+                    let n = b.coll_op(easy_lang_ir::CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let pre = b.coll_op(easy_lang_ir::CollOp::Slice, &[recv, z, av[1]]);
+                    let after = b.bin(easy_lang_ir::BinOp::Add, av[1], one);
+                    let suf = b.coll_op(easy_lang_ir::CollOp::Slice, &[recv, after, n]);
+                    let res = b.coll_op(easy_lang_ir::CollOp::Concat, &[pre, suf]);
+                    if let Expr::Var(v) = &args[0] { b.define(v, res); }
+                    return Ok(res);
+                }
+                if target == "erase" && av.len() == 3 {
+                    // C++ `v.erase(begin, end)`: erase the iterator range and shrink the
+                    // container to the range start (`remove_if` returns the new logical end).
+                    let from = av[1];
+                    let z = b.const_i64(0);
+                    let res = b.coll_op(easy_lang_ir::CollOp::Slice, &[recv, z, from]);
+                    fn base_var_er(e: &Expr) -> Option<&str> {
+                        match e {
+                            Expr::Var(v) => Some(v.as_str()),
+                            Expr::Call(f, a) if matches!(f.as_str(), "begin" | "end" | "rbegin" | "rend") && a.len() == 1 => base_var_er(&a[0]),
+                            _ => None,
+                        }
+                    }
+                    let tv = base_var_er(&args[0]).map(|s| s.to_string());
+                    if let Some(vn) = tv { b.define(&vn, res); }
+                    return Ok(res);
                 }
                 if (target == "front" || target == "Front") && av.len() == 1 {
                     let z = b.const_i64(0);
@@ -27432,6 +27458,116 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         },
                     ).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(b.load("__acc_acc").map_err(|e| alloc::format!("{}", e))?);
+                }
+                if (target == "std::count_if" || target == "count_if") && av.len() == 3 {
+                    // C++ `std::count_if(begin, end, pred)`: count elements satisfying pred.
+                    let kept = emit_array_method(em, b, "filter", recv, av[2])?;
+                    return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[kept]));
+                }
+                if (target == "std::any_of" || target == "any_of" || target == "std::all_of" || target == "all_of" || target == "std::none_of" || target == "none_of") && av.len() == 3 {
+                    let kept = emit_array_method(em, b, "filter", recv, av[2])?;
+                    let kn = b.coll_op(easy_lang_ir::CollOp::Len, &[kept]);
+                    let zero = b.const_i64(0);
+                    if target.ends_with("any_of") {
+                        return Ok(b.bin(easy_lang_ir::BinOp::Gt, kn, zero));
+                    }
+                    if target.ends_with("none_of") {
+                        return Ok(b.bin(easy_lang_ir::BinOp::Eq, kn, zero));
+                    }
+                    let total = b.coll_op(easy_lang_ir::CollOp::Len, &[recv]);
+                    return Ok(b.bin(easy_lang_ir::BinOp::Eq, kn, total));
+                }
+                if (target == "std::transform" || target == "transform") && av.len() == 4 {
+                    // C++ `std::transform(begin, end, out_begin, unary_op)`: map in place when the
+                    // output is the same container (`v.begin()`); write the mapped list back.
+                    let mapped = emit_array_method(em, b, "map", recv, av[3])?;
+                    let mut out_var: Option<&str> = None;
+                    fn out_var_of(e: &Expr) -> Option<&str> {
+                        match e {
+                            Expr::Var(v) => Some(v.as_str()),
+                            Expr::Call(f, a) if matches!(f.as_str(), "begin" | "end") && a.len() == 1 => out_var_of(&a[0]),
+                            _ => None,
+                        }
+                    }
+                    out_var = out_var_of(&args[2]);
+                    let ov = out_var.map(|s| s.to_string());
+                    if let Some(vn) = ov { b.define(&vn, mapped); }
+                    return Ok(mapped);
+                }
+                if (target == "std::for_each" || target == "for_each") && av.len() == 3 {
+                    let out = emit_array_method(em, b, "forEach", recv, av[2])?;
+                    return Ok(out);
+                }
+                if (target == "std::find_if" || target == "find_if") && av.len() == 3 {
+                    // Returns the first matching element itself (`*it` is the identity under the
+                    // shared iterator model, cf. `std::max_element`); 0 when none match.
+                    let n = b.coll_op(easy_lang_ir::CollOp::Len, &[recv]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let found = alloc::format!("__fi_f_{}", b.block_count());
+                    let resn = alloc::format!("__fi_r_{}", b.block_count());
+                    b.define(&found, zero);
+                    b.define(&resn, zero);
+                    b.define("__fi_i", zero);
+                    let fc = found.clone(); let rc = resn.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__fi_i").map_err(|e| alloc::format!("{}", e))?; let f = bb.load(&fc).map_err(|e| alloc::format!("{}", e))?; let go = bb.bin(easy_lang_ir::BinOp::Eq, f, zero); let lt = bb.bin(easy_lang_ir::BinOp::Lt, i, n); Ok(bb.bin(easy_lang_ir::BinOp::And, lt, go)) },
+                        |bb| {
+                            let i = bb.load("__fi_i").map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, i]);
+                            let ok = bb.call_ind(av[2], x);
+                            let z = bb.const_i64(0);
+                            let hit = bb.bin(easy_lang_ir::BinOp::Ne, ok, z);
+                            let r = bb.load(&rc).map_err(|e| alloc::format!("{}", e))?;
+                            let r2 = bb.if_else_value(hit, |_| Ok(x), |_| Ok(r)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&rc, r2);
+                            let f = bb.load(&fc).map_err(|e| alloc::format!("{}", e))?;
+                            let f2 = bb.if_else_value(hit, |_| Ok(one), |_| Ok(f)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&fc, f2);
+                            let i2 = bb.bin(easy_lang_ir::BinOp::Add, i, one);
+                            bb.define("__fi_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(b.load(&resn).map_err(|e| alloc::format!("{}", e))?);
+                }
+                if (target == "std::remove_if" || target == "remove_if") && av.len() == 3 {
+                    // Filter out elements satisfying pred and write the kept elements back to the
+                    // container variable; returns the new logical end (length). A following
+                    // `v.erase(removed, v.end())` is a no-op (already shrunk).
+                    let n = b.coll_op(easy_lang_ir::CollOp::Len, &[recv]);
+                    let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    b.define("__rm_i", zero);
+                    b.define("__rm_out", out);
+                    b.while_loop(
+                        |bb| { let i = bb.load("__rm_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(easy_lang_ir::BinOp::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__rm_i").map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, i]);
+                            let ok = bb.call_ind(av[2], x);
+                            let z = bb.const_i64(0);
+                            let drop = bb.bin(easy_lang_ir::BinOp::Ne, ok, z);
+                            let cur = bb.load("__rm_out").map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.if_else_value(drop, |_| Ok(cur), |b2| Ok(b2.builtin(easy_lang_ir::B::Append, &[cur, x], Ty::Unit))).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define("__rm_out", nx);
+                            let i2 = bb.bin(easy_lang_ir::BinOp::Add, i, one);
+                            bb.define("__rm_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let res = b.load("__rm_out").map_err(|e| alloc::format!("{}", e))?;
+                    fn base_var_rm(e: &Expr) -> Option<&str> {
+                        match e {
+                            Expr::Var(v) => Some(v.as_str()),
+                            Expr::Call(f, a) if matches!(f.as_str(), "begin" | "end" | "rbegin" | "rend") && a.len() == 1 => base_var_rm(&a[0]),
+                            _ => None,
+                        }
+                    }
+                    let tv = base_var_rm(&args[0]).map(|s| s.to_string());
+                    if let Some(vn) = tv { b.define(&vn, res); }
+                    return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[res]));
                 }
                 if (target == "std::max_element" || target == "max_element" || target == "std::min_element" || target == "min_element") && av.len() == 2 {
                     // Returns the index of the max/min element (compatible with `*it` deref).
