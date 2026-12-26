@@ -133,6 +133,39 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
 
 struct P { t: Vec<Tok>, i: usize, records: alloc::collections::BTreeMap<String, Vec<(String, i64)>> }
 
+/// Rewrite top-level `return e` into `var = e` so a try body's value survives the finally
+/// block (which runs on every path); `finally` bodies rewrite `return e` to a plain expression
+/// statement (finally's own value is discarded).
+fn try_body_capture(stmts: Vec<Stmt>, var: &str) -> Vec<Stmt> {
+    stmts.into_iter().map(|st| match st {
+        Stmt::Return(e) => Stmt::Assign(String::from(var), e),
+        other => other,
+    }).collect()
+}
+
+fn try_finally_expr(stmts: Vec<Stmt>) -> Vec<Stmt> {
+    stmts.into_iter().map(|st| match st {
+        Stmt::Return(e) => Stmt::ExprStmt(e),
+        other => other,
+    }).collect()
+}
+
+/// Convert `__erl_throw(V)` calls in desugared clause bodies into IR `throw` statements.
+fn to_throw_stmts_local(body: Vec<Stmt>) -> Vec<Stmt> {
+    fn rec(body: Vec<Stmt>) -> Vec<Stmt> {
+        body.into_iter().map(|st| match st {
+            Stmt::Return(Expr::Call(n, mut a)) if n == "__erl_throw" && a.len() == 1 => Stmt::Throw(a.remove(0)),
+            Stmt::ExprStmt(Expr::Call(n, mut a)) if n == "__erl_throw" && a.len() == 1 => Stmt::Throw(a.remove(0)),
+            Stmt::If(c, t, e) => Stmt::If(c, rec(t), rec(e)),
+            Stmt::While(c, b) => Stmt::While(c, rec(b)),
+            Stmt::Block(b) => Stmt::Block(rec(b)),
+            Stmt::Try(t, cv, ct, h, fin) => Stmt::Try(rec(t), cv, ct, rec(h), rec(fin)),
+            other => other,
+        }).collect()
+    }
+    rec(body)
+}
+
 impl P {
     fn peek(&self) -> Option<&Tok> { self.t.get(self.i) }
     fn at_op(&self, s: &str) -> bool { matches!(self.peek(), Some(Tok::Op(x)) if x == s) }
@@ -348,6 +381,23 @@ impl P {
     fn parse_try_expr(&mut self) -> Result<Expr, String> {
         self.i += 1; // try
         let body = self.parse_clause_body()?;
+        let mut fin_body: Vec<Stmt> = Vec::new();
+        if self.at_atom("after") {
+            // `try Body after AfterBody end`: no catch clause; run the after body after Body.
+            self.i += 1;
+            fin_body = self.parse_clause_body()?;
+            if !self.at_atom("end") { return Err("erl: expected end after try after".into()); }
+            self.i += 1;
+            let tv = String::from("__tryv");
+            let b2 = try_body_capture(to_throw_stmts_local(body), &tv);
+            let f2 = try_finally_expr(fin_body);
+            let lam = Expr::Lambda(Vec::new(), alloc::vec![
+                Stmt::Let(tv.clone(), None, Expr::Int(0)),
+                Stmt::Try(b2, Some(String::from("__exc")), None, Vec::new(), f2),
+                Stmt::Return(Expr::Var(tv)),
+            ]);
+            return Ok(Expr::Call(String::from("__apply"), alloc::vec![lam]));
+        }
         if !self.at_atom("catch") { return Err("erl: expected catch in try".into()); }
         self.i += 1;
         // Collect arms: `Class:Pattern -> Body ; ...` (the `Class:` prefix is optional in our
@@ -379,6 +429,11 @@ impl P {
             let hbody = self.parse_clause_body()?;
             arms.push((pat, hbody));
             if self.at_op(";") { self.i += 1; continue; }
+            if self.at_atom("after") {
+                // `try Body catch ... after AfterBody end`.
+                self.i += 1;
+                fin_body = self.parse_clause_body()?;
+            }
             if self.at_atom("end") { self.i += 1; }
             break;
         }
@@ -401,25 +456,21 @@ impl P {
             ]);
             alloc::vec![Stmt::Return(disp)]
         };
-        fn to_throw_stmts(body: Vec<Stmt>) -> Vec<Stmt> {
-            body.into_iter().map(|st| match st {
-                Stmt::Return(Expr::Call(n, mut a)) if n == "__erl_throw" && a.len() == 1 => Stmt::Throw(a.remove(0)),
-                Stmt::ExprStmt(Expr::Call(n, mut a)) if n == "__erl_throw" && a.len() == 1 => Stmt::Throw(a.remove(0)),
-                Stmt::If(c, t, e) => Stmt::If(c, to_throw_stmts(t), to_throw_stmts(e)),
-                Stmt::While(c, b) => Stmt::While(c, to_throw_stmts(b)),
-                Stmt::Block(b) => Stmt::Block(to_throw_stmts(b)),
-                Stmt::Try(t, cv, ct, h, fin) => Stmt::Try(to_throw_stmts(t), cv, ct, to_throw_stmts(h), to_throw_stmts(fin)),
-                other => other,
-            }).collect()
-        }
-        let body = to_throw_stmts(body);
-        let handler = to_throw_stmts(handler);
+        let body = to_throw_stmts_local(body);
+        let handler = to_throw_stmts_local(handler);
         let cvar = Some(cvar.unwrap_or_else(|| String::from("__exc")));
-        let lam = Expr::Lambda(Vec::new(), alloc::vec![Stmt::Try(body, cvar, None, handler, Vec::new())]);
+        let tv = String::from("__tryv");
+        let body = try_body_capture(body, &tv);
+        let handler = try_body_capture(handler, &tv);
+        let fin_body = try_finally_expr(fin_body);
+        let lam = Expr::Lambda(Vec::new(), alloc::vec![
+            Stmt::Let(tv.clone(), None, Expr::Int(0)),
+            Stmt::Try(body, cvar, None, handler, fin_body),
+            Stmt::Return(Expr::Var(tv)),
+        ]);
         Ok(Expr::Call(String::from("__apply"), alloc::vec![lam]))
     }
 
-    /// `begin E1, E2, ... end` — sequence of expressions; value is the last.
     fn parse_begin_expr(&mut self) -> Result<Expr, String> {
         self.i += 1; // begin
         let mut stmts = self.parse_clause_body()?;
