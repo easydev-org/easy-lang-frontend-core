@@ -890,6 +890,30 @@ impl P {
         Ok(e)
     }
     fn primary(&mut self) -> Result<Expr, String> {
+        // String-literal binary `<<"abc">>`: each byte becomes an 8-bit field (big-endian).
+        if self.at_op("<<") && matches!(self.peek_n(1), Some(Tok::Str(_))) && matches!(self.peek_n(2), Some(Tok::Op(w)) if w == ">>") {
+            if let Some(Tok::Str(txt)) = self.peek_n(1).cloned() {
+                self.i += 3;
+                let mut fields: Vec<Expr> = Vec::new();
+                for b in txt.as_bytes() {
+                    fields.push(Expr::Bin(BinOp::Shl, Box::new(Expr::Int(*b as i64)), Box::new(Expr::Int(0))));
+                }
+                let mut acc: Vec<Expr> = Vec::new();
+                let mut bits = 0i64;
+                for f in fields {
+                    let e = match f { Expr::Bin(_, b, _) => *b, other => other };
+                    acc.push(e);
+                    bits += 8;
+                }
+                let mut it = acc.into_iter();
+                let first = it.next().unwrap_or(Expr::Int(0));
+                let mut val = first;
+                for e in it {
+                    val = Expr::Bin(BinOp::BitOr, Box::new(Expr::Bin(BinOp::Shl, Box::new(val), Box::new(Expr::Int(8)))), Box::new(e));
+                }
+                return Ok(Expr::List(alloc::vec![val, Expr::Int(bits)]));
+            }
+        }
         // Bit-string construction `<<E1:W1, E2:W2, ...>>` -> big-endian packed integer.
         if self.at_op("<<") {
             self.i += 1;
