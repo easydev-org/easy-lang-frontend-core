@@ -944,8 +944,8 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     }
     // Only emit the iolist flattening helper for programs that call `iolist_to_binary`
     // (eramo); it uses `__type_of`, which not every backend lowers.
-    if ast.funcs.iter().any(|f| body_has_call(&f.body, "iolist_to_binary") || body_has_call(&f.body, "erlang:iolist_to_binary"))
-        || ast.structs.iter().any(|sd| sd.methods.iter().any(|m| body_has_call(&m.body, "iolist_to_binary") || body_has_call(&m.body, "erlang:iolist_to_binary")))
+    if ast.funcs.iter().any(|f| body_has_call(&f.body, "iolist_to_binary") || body_has_call(&f.body, "erlang:iolist_to_binary") || body_has_call(&f.body, "list_to_binary") || body_has_call(&f.body, "erlang:list_to_binary"))
+        || ast.structs.iter().any(|sd| sd.methods.iter().any(|m| body_has_call(&m.body, "iolist_to_binary") || body_has_call(&m.body, "erlang:iolist_to_binary") || body_has_call(&m.body, "list_to_binary") || body_has_call(&m.body, "erlang:list_to_binary")))
     {
         // `__erl_iolist_bytes(x)` — flatten an iolist (nested lists of ints / `[packed, bits]`
         // binaries / 8-bit ints) into a byte list. Used by `iolist_to_binary` and binary building.
@@ -17647,6 +17647,42 @@ fn expr_is_double_ffi(em: &Emitter, e: &Expr) -> bool {
     }
 }
 
+
+/// Emit Erlang `list_to_binary`/`binary:list_to_bin`: build `[packed, bits]` big-endian binary
+/// from a byte list.
+fn emit_erl_list_to_bin(_em: &Emitter, b: &mut FnBuilder, bytes: u32) -> Result<u32, String> {
+    let n = b.coll_op(easy_lang_ir::CollOp::Len, &[bytes]);
+    let zero = b.const_i64(0);
+    let one = b.const_i64(1);
+    let eight = b.const_i64(8);
+    let acc = b.coll_op(easy_lang_ir::CollOp::NewList, &[zero, zero]);
+    let bn = alloc::format!("__l2b_b_{}", b.block_count());
+    b.define(&bn, bytes);
+    b.define("__l2b_acc", acc);
+    b.define("__l2b_i", zero);
+    b.while_loop(
+        |bb| { let i = bb.load("__l2b_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+        |bb| {
+            let i = bb.load("__l2b_i").map_err(|e| alloc::format!("{}", e))?;
+            let bv = bb.load(&bn).map_err(|e| alloc::format!("{}", e))?;
+            let byte = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[bv, i]);
+            let a = bb.load("__l2b_acc").map_err(|e| alloc::format!("{}", e))?;
+            let packed = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[a, zero]);
+            let abits = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[a, one]);
+            let sh = bb.bin(BinOp::Shl, packed, eight);
+            let np = bb.bin(BinOp::BitOr, sh, byte);
+            let nb = bb.bin(BinOp::Add, abits, eight);
+            let nacc = bb.coll_op(easy_lang_ir::CollOp::NewList, &[np, nb]);
+            bb.define("__l2b_acc", nacc);
+            let i_now = bb.load("__l2b_i").map_err(|e| alloc::format!("{}", e))?;
+            let i2 = bb.bin(BinOp::Add, i_now, one);
+            bb.define("__l2b_i", i2);
+            Ok(())
+        },
+    ).map_err(|e| alloc::format!("{}", e))?;
+    b.load("__l2b_acc").map_err(|e| alloc::format!("{}", e))
+}
+
 fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
     Ok(match e {
         Expr::Int(n) => b.const_i64(*n),
@@ -19938,12 +19974,87 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 return b.load("__b64e_acc").map_err(|e| alloc::format!("{}", e));
             }
             if name == "io_lib:format" && args.len() == 2 {
-                // `io_lib:format("~p", [V])` -> stringification of the first value (the demo
-                // prints all args; ~p of a single value is its string form).
+                // `io_lib:format(Fmt, Args)`: splice `~p`/`~s`/`~b`/`~w` placeholders with args;
+                // `~n` becomes a newline; other `~x` directives are skipped.
+                let fmt = emit_expr(em, b, &args[0])?;
                 let values = emit_expr(em, b, &args[1])?;
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[fmt]);
+                let nv = b.coll_op(easy_lang_ir::CollOp::Len, &[values]);
                 let zero = b.const_i64(0);
-                let v0 = b.coll_op(easy_lang_ir::CollOp::ListGet, &[values, zero]);
-                return Ok(b.builtin(easy_lang_ir::B::Str, &[v0], Ty::Str));
+                let empty = b.const_str("");
+                let outn = alloc::format!("__ifmt_o_{}", b.block_count());
+                b.define(&outn, empty);
+                b.define("__ifmt_i", zero);
+                b.define("__ifmt_a", zero);
+                let fname = alloc::format!("__ifmt_f_{}", b.block_count());
+                let vname = alloc::format!("__ifmt_v_{}", b.block_count());
+                b.define(&fname, fmt);
+                b.define(&vname, values);
+                b.while_loop(
+                    |bb| { let i = bb.load("__ifmt_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__ifmt_i").map_err(|e| alloc::format!("{}", e))?;
+                        let f = bb.load(&fname).map_err(|e| alloc::format!("{}", e))?;
+                        let ch = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[f, i]);
+                        let tilde = bb.const_str("~");
+                        let is_tilde = bb.bin(BinOp::Eq, ch, tilde);
+                        let cur = bb.load(&outn).map_err(|e| alloc::format!("{}", e))?;
+                        let nx_char = bb.bin(BinOp::Add, cur, ch);
+                        let out1 = bb.if_else_value(is_tilde, |_| Ok(cur), |_| Ok(nx_char)).map_err(|e| alloc::format!("{}", e))?;
+                        bb.define(&outn, out1);
+                        let in_now = bb.load("__ifmt_i").map_err(|e| alloc::format!("{}", e))?;
+                        let one = bb.const_i64(1);
+                        let di = bb.bin(BinOp::Add, in_now, one);
+                        let fv = bb.load(&fname).map_err(|e| alloc::format!("{}", e))?;
+                        let next_ch = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[fv, di]);
+                        let dir_ch = bb.if_else_value(is_tilde, |_| Ok(next_ch), |_| Ok(tilde)).map_err(|e| alloc::format!("{}", e))?;
+                        let nl_c = bb.const_str("n");
+                        let is_nl = bb.bin(BinOp::Eq, dir_ch, nl_c);
+                        let nl_s = bb.const_str("\n");
+                        let cur_now = bb.load(&outn).map_err(|e| alloc::format!("{}", e))?;
+                        let out2 = bb.if_else_value(is_nl,
+                            |b2| { let o = b2.load(&outn).map_err(|e| alloc::format!("{}", e))?; Ok(b2.bin(BinOp::Add, o, nl_s)) },
+                            |_| Ok(cur_now)).map_err(|e| alloc::format!("{}", e))?;
+                        bb.define(&outn, out2);
+                        let p_s = bb.const_str("p");
+                        let s_s = bb.const_str("s");
+                        let w_s = bb.const_str("w");
+                        let b_s = bb.const_str("b");
+                        let is_p = bb.bin(BinOp::Eq, dir_ch, p_s);
+                        let is_s = bb.bin(BinOp::Eq, dir_ch, s_s);
+                        let is_w = bb.bin(BinOp::Eq, dir_ch, w_s);
+                        let is_b = bb.bin(BinOp::Eq, dir_ch, b_s);
+                        let ps = bb.bin(BinOp::Or, is_p, is_s);
+                        let wb = bb.bin(BinOp::Or, is_w, is_b);
+                        let is_arg = bb.bin(BinOp::Or, ps, wb);
+                        let use_arg = bb.bin(BinOp::And, is_tilde, is_arg);
+                        let a_idx = bb.load("__ifmt_a").map_err(|e| alloc::format!("{}", e))?;
+                        let a_ok = bb.bin(BinOp::Lt, a_idx, nv);
+                        let take = bb.bin(BinOp::And, use_arg, a_ok);
+                        let vv = bb.load(&vname).map_err(|e| alloc::format!("{}", e))?;
+                        let arg_v = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[vv, a_idx]);
+                        let arg_s = bb.builtin(easy_lang_ir::B::Str, &[arg_v], Ty::Str);
+                        let cur_now2 = bb.load(&outn).map_err(|e| alloc::format!("{}", e))?;
+                        let out3 = bb.if_else_value(take,
+                            |b2| { let o = b2.load(&outn).map_err(|e| alloc::format!("{}", e))?; Ok(b2.bin(BinOp::Add, o, arg_s)) },
+                            |_| Ok(cur_now2)).map_err(|e| alloc::format!("{}", e))?;
+                        bb.define(&outn, out3);
+                        let a_now = bb.load("__ifmt_a").map_err(|e| alloc::format!("{}", e))?;
+                        let one_e = bb.const_i64(1);
+                        let a_plus = bb.bin(BinOp::Add, a_now, one_e);
+                        let a_next = bb.if_else_value(take, |_| Ok(a_plus), |_| Ok(a_now)).map_err(|e| alloc::format!("{}", e))?;
+                        bb.define("__ifmt_a", a_next);
+                        let j_now = bb.load("__ifmt_i").map_err(|e| alloc::format!("{}", e))?;
+                        let one_i = bb.const_i64(1);
+                        let two_i = bb.const_i64(2);
+                        let j1 = bb.bin(BinOp::Add, j_now, one_i);
+                        let j2 = bb.bin(BinOp::Add, j_now, two_i);
+                        let i_next = bb.if_else_value(is_tilde, |_| Ok(j2), |_| Ok(j1)).map_err(|e| alloc::format!("{}", e))?;
+                        bb.define("__ifmt_i", i_next);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return b.load(&outn).map_err(|e| alloc::format!("{}", e));
             }
             // ---- Erlang STDLIB expansion 9 (tuples, iolist_to_binary, float_to_list, type tests) ----
             if (name == "setelement" || name == "erlang:setelement") && args.len() == 3 {
@@ -21514,7 +21625,504 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 ).map_err(|e| alloc::format!("{}", e))?;
                 return b.load(&on).map_err(|e| alloc::format!("{}", e));
             }
-            // `is_process_alive(Pid)` — real liveness query on the cooperative process scheduler.
+            // ---- Erlang STDLIB expansion 12 (string/binary/unicode/erlang:* extras) ----
+            if name == "string:reverse" && args.len() == 1 {
+                let sv = emit_expr(em, b, &args[0])?;
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[sv]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let empty = b.const_str("");
+                let outn = alloc::format!("__srv_o_{}", b.block_count());
+                let sn = alloc::format!("__srv_s_{}", b.block_count());
+                b.define(&outn, empty);
+                b.define(&sn, sv);
+                b.define("__srv_i", zero);
+                b.while_loop(
+                    |bb| { let i = bb.load("__srv_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__srv_i").map_err(|e| alloc::format!("{}", e))?;
+                        let s_now = bb.load(&sn).map_err(|e| alloc::format!("{}", e))?;
+                        let ch = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[s_now, i]);
+                        let cur = bb.load(&outn).map_err(|e| alloc::format!("{}", e))?;
+                        let nx = bb.bin(BinOp::Add, ch, cur);
+                        bb.define(&outn, nx);
+                        let i_now = bb.load("__srv_i").map_err(|e| alloc::format!("{}", e))?;
+                        let i2 = bb.bin(BinOp::Add, i_now, one);
+                        bb.define("__srv_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return b.load(&outn).map_err(|e| alloc::format!("{}", e));
+            }
+            if name == "string:chars" && args.len() == 2 {
+                // `string:chars(Char, N)`: string of N copies of Char (code point int or string).
+                let ch = emit_expr(em, b, &args[0])?;
+                let n = emit_expr(em, b, &args[1])?;
+                let chs = {
+                    let k = b.builtin(easy_lang_ir::B::TypeOf, &[ch], Ty::Str);
+                    let sk = b.const_str("str");
+                    let is_s = b.bin(BinOp::Eq, k, sk);
+                    let from_code = b.call_extern("ext/jvm/char-str(J)J", &[ch], Ty::Str);
+                    b.if_else_value(is_s, |_| Ok(ch), |_| Ok(from_code)).map_err(|e| alloc::format!("{}", e))?
+                };
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let empty = b.const_str("");
+                let outn = alloc::format!("__sch_o_{}", b.block_count());
+                let chn = alloc::format!("__sch_c_{}", b.block_count());
+                b.define(&outn, empty);
+                b.define(&chn, chs);
+                b.define("__sch_i", zero);
+                b.while_loop(
+                    |bb| { let i = bb.load("__sch_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let cur = bb.load(&outn).map_err(|e| alloc::format!("{}", e))?;
+                        let c = bb.load(&chn).map_err(|e| alloc::format!("{}", e))?;
+                        let nx = bb.bin(BinOp::Add, cur, c);
+                        bb.define(&outn, nx);
+                        let i_now = bb.load("__sch_i").map_err(|e| alloc::format!("{}", e))?;
+                        let i2 = bb.bin(BinOp::Add, i_now, one);
+                        bb.define("__sch_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return b.load(&outn).map_err(|e| alloc::format!("{}", e));
+            }
+            if name == "string:contains" && args.len() == 2 {
+                let s1 = emit_expr(em, b, &args[0])?;
+                let pat = emit_expr(em, b, &args[1])?;
+                let idx = b.builtin(easy_lang_ir::B::Find, &[s1, pat], Ty::I64);
+                let zero = b.const_i64(0);
+                return Ok(b.bin(BinOp::Ge, idx, zero));
+            }
+            if name == "string:titlecase" && args.len() == 1 {
+                // OTP 27 `string:titlecase/1`: uppercase the first character only; the rest of
+                // the string is left unchanged.
+                let sv = emit_expr(em, b, &args[0])?;
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[sv]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let has = b.bin(BinOp::Gt, n, zero);
+                let first = b.coll_op(easy_lang_ir::CollOp::ListGet, &[sv, zero]);
+                let up = b.builtin(easy_lang_ir::B::Upper, &[first], Ty::Str);
+                let rest = b.coll_op(easy_lang_ir::CollOp::Slice, &[sv, one, n]);
+                let out = b.bin(BinOp::Add, up, rest);
+                return b.if_else_value(has, |_| Ok(out), |_| Ok(sv)).map_err(|e| alloc::format!("{}", e));
+            }
+            if name == "string:casefold" && args.len() == 1 {
+                let a = emit_expr(em, b, &args[0])?;
+                return Ok(b.builtin(easy_lang_ir::B::Lower, &[a], Ty::Str));
+            }
+            if name == "string:trim" && (args.len() == 2 || args.len() == 3) {
+                // `string:trim(Str, Where[, Chars])`: Where = leading | trailing | both.
+                let sv = emit_expr(em, b, &args[0])?;
+                let mode = match args.get(1) { Some(Expr::Str(x)) => x.clone(), _ => String::from("both") };
+                let chs = match args.get(2) { Some(a) => emit_expr(em, b, a)?, None => b.const_str(" ") };
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[sv]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let trim_lead = mode != "trailing";
+                let trim_trail = mode != "leading";
+                let startn = alloc::format!("__stm_a_{}", b.block_count());
+                b.define(&startn, zero);
+                if trim_lead {
+                    let sn1 = alloc::format!("__stm_s_{}", b.block_count());
+                    let cn1 = alloc::format!("__stm_c_{}", b.block_count());
+                    let dn1 = alloc::format!("__stm_d_{}", b.block_count());
+                    b.define(&sn1, sv); b.define(&cn1, chs); b.define(&dn1, zero);
+                    b.while_loop(
+                        |bb| {
+                            let i = bb.load(&startn).map_err(|e| alloc::format!("{}", e))?;
+                            let d = bb.load(&dn1).map_err(|e| alloc::format!("{}", e))?;
+                            let go = bb.bin(BinOp::Eq, d, zero);
+                            let inr = bb.bin(BinOp::Lt, i, n);
+                            Ok(bb.bin(BinOp::And, go, inr))
+                        },
+                        |bb| {
+                            let i = bb.load(&startn).map_err(|e| alloc::format!("{}", e))?;
+                            let s_now = bb.load(&sn1).map_err(|e| alloc::format!("{}", e))?;
+                            let ch = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[s_now, i]);
+                            let cs = bb.load(&cn1).map_err(|e| alloc::format!("{}", e))?;
+                            let is_t = bb.builtin(easy_lang_ir::B::Contains, &[cs, ch], Ty::Bool);
+                            let nd = bb.if_else_value(is_t, |_| Ok(zero), |_| Ok(one)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&dn1, nd);
+                            let o = bb.const_i64(1);
+                            let adv = bb.if_else_value(is_t, |_| Ok(o), |_| Ok(zero)).map_err(|e| alloc::format!("{}", e))?;
+                            let i2 = bb.bin(BinOp::Add, i, adv);
+                            bb.define(&startn, i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                }
+                let s0 = b.load(&startn).map_err(|e| alloc::format!("{}", e))?;
+                let lead_slice = b.coll_op(easy_lang_ir::CollOp::Slice, &[sv, s0, n]);
+                let ln_now = b.coll_op(easy_lang_ir::CollOp::Len, &[lead_slice]);
+                let endn = alloc::format!("__stm_e_{}", b.block_count());
+                b.define(&endn, ln_now);
+                if trim_trail {
+                    let sn2 = alloc::format!("__stm_s2_{}", b.block_count());
+                    let cn2 = alloc::format!("__stm_c2_{}", b.block_count());
+                    let dn2 = alloc::format!("__stm_d2_{}", b.block_count());
+                    b.define(&sn2, lead_slice); b.define(&cn2, chs); b.define(&dn2, zero);
+                    b.while_loop(
+                        |bb| {
+                            let e = bb.load(&endn).map_err(|e| alloc::format!("{}", e))?;
+                            let d = bb.load(&dn2).map_err(|e| alloc::format!("{}", e))?;
+                            let go = bb.bin(BinOp::Eq, d, zero);
+                            let pos = bb.bin(BinOp::Gt, e, zero);
+                            Ok(bb.bin(BinOp::And, go, pos))
+                        },
+                        |bb| {
+                            let e = bb.load(&endn).map_err(|e| alloc::format!("{}", e))?;
+                            let s_now = bb.load(&sn2).map_err(|e| alloc::format!("{}", e))?;
+                            let o = bb.const_i64(1);
+                            let lasti = bb.bin(BinOp::Sub, e, o);
+                            let ch = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[s_now, lasti]);
+                            let cs = bb.load(&cn2).map_err(|e| alloc::format!("{}", e))?;
+                            let is_t = bb.builtin(easy_lang_ir::B::Contains, &[cs, ch], Ty::Bool);
+                            let nd = bb.if_else_value(is_t, |_| Ok(zero), |_| Ok(one)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&dn2, nd);
+                            let adv = bb.if_else_value(is_t, |_| Ok(o), |_| Ok(zero)).map_err(|e| alloc::format!("{}", e))?;
+                            let e2 = bb.bin(BinOp::Sub, e, adv);
+                            bb.define(&endn, e2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                }
+                let e_fin = b.load(&endn).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(b.coll_op(easy_lang_ir::CollOp::Slice, &[lead_slice, zero, e_fin]));
+            }
+            if name == "lists:flatten" && args.len() == 1 {
+                // `lists:flatten(List)`: recursively flatten nested lists into one flat list.
+                // Strings are returned unchanged (OTP: a string is already a flat list of chars).
+                let src = emit_expr(em, b, &args[0])?;
+                let k0 = b.builtin(easy_lang_ir::B::TypeOf, &[src], Ty::Str);
+                let sk = b.const_str("str");
+                let is_str = b.bin(BinOp::Eq, k0, sk);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                let work = b.coll_op(easy_lang_ir::CollOp::NewList, &[src]);
+                let wn = alloc::format!("__lf_w_{}", b.block_count());
+                let on = alloc::format!("__lf_o_{}", b.block_count());
+                b.define(&wn, work);
+                b.define(&on, out);
+                let flat = (|| -> Result<u32, String> {
+                    b.while_loop(
+                        |bb| { let w = bb.load(&wn).map_err(|e| alloc::format!("{}", e))?; let wl = bb.coll_op(easy_lang_ir::CollOp::Len, &[w]); Ok(bb.bin(BinOp::Gt, wl, zero)) },
+                        |bb| {
+                            let w = bb.load(&wn).map_err(|e| alloc::format!("{}", e))?;
+                            let wl = bb.coll_op(easy_lang_ir::CollOp::Len, &[w]);
+                            let o1 = bb.const_i64(1);
+                            let li = bb.bin(BinOp::Sub, wl, o1);
+                            let item = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[w, li]);
+                            let rest = bb.coll_op(easy_lang_ir::CollOp::Slice, &[w, zero, li]);
+                            bb.define(&wn, rest);
+                            let k = bb.builtin(easy_lang_ir::B::TypeOf, &[item], Ty::Str);
+                            let lk = bb.const_str("list");
+                            let is_list = bb.bin(BinOp::Eq, k, lk);
+                            let cur = bb.load(&on).map_err(|e| alloc::format!("{}", e))?;
+                            let item_len = bb.coll_op(easy_lang_ir::CollOp::Len, &[item]);
+                            // if nested list: push its elements (reversed) onto work
+                            let is_nested = bb.if_else_value(is_list, |_| Ok(item_len), |_| Ok(zero)).map_err(|e| alloc::format!("{}", e))?;
+                            let has_nested = bb.bin(BinOp::Gt, is_nested, zero);
+                            let work_cur = bb.load(&wn).map_err(|e| alloc::format!("{}", e))?;
+                            let nw = bb.if_else_value(has_nested,
+                                |b2| {
+                                    let wc = b2.load(&wn).map_err(|e| alloc::format!("{}", e))?;
+                                    let jn = b2.const_i64(0);
+                                    let _ = jn;
+                                    // copy all elements of item onto work in reverse order
+                                    let z = b2.const_i64(0);
+                                    let on2 = b2.const_i64(1);
+                                    let jstart = b2.bin(BinOp::Sub, item_len, on2);
+                                    let jn2 = alloc::format!("__lf_j_{}", b2.block_count());
+                                    b2.define(&jn2, jstart);
+                                    let itc = alloc::format!("__lf_it_{}", b2.block_count());
+                                    b2.define(&itc, item);
+                                    let wc2 = alloc::format!("__lf_wc_{}", b2.block_count());
+                                    b2.define(&wc2, wc);
+                                    b2.while_loop(
+                                        |b3| { let j = b3.load(&jn2).map_err(|e| alloc::format!("{}", e))?; Ok(b3.bin(BinOp::Ge, j, z)) },
+                                        |b3| {
+                                            let j = b3.load(&jn2).map_err(|e| alloc::format!("{}", e))?;
+                                            let iv = b3.load(&itc).map_err(|e| alloc::format!("{}", e))?;
+                                            let el = b3.coll_op(easy_lang_ir::CollOp::ListGet, &[iv, j]);
+                                            let wcur = b3.load(&wc2).map_err(|e| alloc::format!("{}", e))?;
+                                            let nwcur = b3.builtin(easy_lang_ir::B::Append, &[wcur, el], Ty::Unit);
+                                            b3.define(&wc2, nwcur);
+                                            let jj = b3.load(&jn2).map_err(|e| alloc::format!("{}", e))?;
+                                            let om = b3.const_i64(1);
+                                            let j2 = b3.bin(BinOp::Sub, jj, om);
+                                            b3.define(&jn2, j2);
+                                            Ok(())
+                                        },
+                                    ).map_err(|e| alloc::format!("{}", e))?;
+                                    Ok(b2.load(&wc2).map_err(|e| alloc::format!("{}", e))?)
+                                },
+                                |_| Ok(work_cur)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&wn, nw);
+                            let not_nested_item = bb.bin(BinOp::Eq, has_nested, zero);
+                            let cur2 = bb.load(&on).map_err(|e| alloc::format!("{}", e))?;
+                            let no = bb.if_else_value(not_nested_item,
+                                |b2| Ok(b2.builtin(easy_lang_ir::B::Append, &[cur2, item], Ty::Unit)),
+                                |_| Ok(cur2)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&on, no);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    b.load(&on).map_err(|e| alloc::format!("{}", e))
+                })()?;
+                return b.if_else_value(is_str, |_| Ok(src), |_| Ok(flat)).map_err(|e| alloc::format!("{}", e));
+            }
+            if name == "binary:list_to_bin" && args.len() == 1 {
+                let bytes = emit_expr(em, b, &args[0])?;
+                return emit_erl_list_to_bin(em, b, bytes);
+            }
+            if name == "binary:encode_hex" && (args.len() == 1 || args.len() == 2) {
+                let bytes = emit_expr(em, b, &Expr::Call(String::from("__bin_iter"), alloc::vec![args[0].clone()]))?;
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[bytes]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let nib_n = b.const_i64(4);
+                let mask = b.const_i64(15);
+                let ten = b.const_i64(10);
+                let a_off = b.const_i64(55);
+                let d_off = b.const_i64(48);
+                let empty = b.const_str("");
+                let outn = alloc::format!("__eh_o_{}", b.block_count());
+                let bn = alloc::format!("__eh_b_{}", b.block_count());
+                b.define(&outn, empty);
+                b.define(&bn, bytes);
+                b.define("__eh_i", zero);
+                b.while_loop(
+                    |bb| { let i = bb.load("__eh_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__eh_i").map_err(|e| alloc::format!("{}", e))?;
+                        let bv = bb.load(&bn).map_err(|e| alloc::format!("{}", e))?;
+                        let byte = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[bv, i]);
+                        let hi = bb.bin(BinOp::Shr, byte, nib_n);
+                        let lo = bb.bin(BinOp::BitAnd, byte, mask);
+                        let hi_d = bb.bin(BinOp::Add, hi, d_off);
+                        let hi_ge = bb.bin(BinOp::Ge, hi, ten);
+                        let hi_a = bb.bin(BinOp::Add, hi, a_off);
+                        let hi_code = bb.if_else_value(hi_ge, |_| Ok(hi_a), |_| Ok(hi_d)).map_err(|e| alloc::format!("{}", e))?;
+                        let lo_d = bb.bin(BinOp::Add, lo, d_off);
+                        let lo_ge = bb.bin(BinOp::Ge, lo, ten);
+                        let lo_a = bb.bin(BinOp::Add, lo, a_off);
+                        let lo_code = bb.if_else_value(lo_ge, |_| Ok(lo_a), |_| Ok(lo_d)).map_err(|e| alloc::format!("{}", e))?;
+                        let hc = bb.call_extern("ext/jvm/char-str(J)J", &[hi_code], Ty::Str);
+                        let lc = bb.call_extern("ext/jvm/char-str(J)J", &[lo_code], Ty::Str);
+                        let cur = bb.load(&outn).map_err(|e| alloc::format!("{}", e))?;
+                        let t1 = bb.bin(BinOp::Add, cur, hc);
+                        let t2 = bb.bin(BinOp::Add, t1, lc);
+                        bb.define(&outn, t2);
+                        let i_now = bb.load("__eh_i").map_err(|e| alloc::format!("{}", e))?;
+                        let i2 = bb.bin(BinOp::Add, i_now, one);
+                        bb.define("__eh_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                let txt = b.load(&outn).map_err(|e| alloc::format!("{}", e))?;
+                if args.len() == 2 {
+                    if let Expr::Str(mode) = &args[1] {
+                        if mode == "uppercase" {
+                            return Ok(b.builtin(easy_lang_ir::B::Upper, &[txt], Ty::Str));
+                        }
+                    }
+                }
+                return Ok(txt);
+            }
+            if name == "binary:decode_hex" && args.len() == 1 {
+                // `binary:decode_hex(Bin)` -> `[packed, bits]` binary of the hex digits.
+                let bin_in = emit_expr(em, b, &args[0])?;
+                let chk = b.builtin(easy_lang_ir::B::TypeOf, &[bin_in], Ty::Str);
+                let sk = b.const_str("str");
+                let is_s = b.bin(BinOp::Eq, chk, sk);
+                let as_list = emit_expr(em, b, &Expr::Call(String::from("__bin_iter"), alloc::vec![args[0].clone()]))?;
+                let txt = b.if_else_value(is_s, |_| Ok(bin_in), |_| Ok(as_list)).map_err(|e| alloc::format!("{}", e))?;
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[txt]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let four = b.const_i64(4);
+                let ten = b.const_i64(10);
+                let a32 = b.const_i64(97);
+                let a48 = b.const_i64(65);
+                let c0 = b.const_i64(48);
+                let c_upper = b.const_i64(70);
+                let c_lower = b.const_i64(102);
+                let dn = alloc::format!("__dh_t_{}", b.block_count());
+                b.define(&dn, txt);
+                b.define("__dh_i", zero);
+                b.define("__dh_acc", zero);
+                b.define("__dh_bits", zero);
+                b.while_loop(
+                    |bb| { let i = bb.load("__dh_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__dh_i").map_err(|e| alloc::format!("{}", e))?;
+                        let tv = bb.load(&dn).map_err(|e| alloc::format!("{}", e))?;
+                        let ch = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[tv, i]);
+                        let ck = bb.builtin(easy_lang_ir::B::TypeOf, &[ch], Ty::Str);
+                        let sk2 = bb.const_str("str");
+                        let is_str_ch = bb.bin(BinOp::Eq, ck, sk2);
+                        let chars = bb.call_extern("ext/jvm/str-bytes(J)J", &[ch], Ty::I64);
+                        let ch_byte = bb.call_extern("ext/jvm/byte-get(JJ)J", &[chars, zero], Ty::I64);
+                        let code = bb.if_else_value(is_str_ch, |_| Ok(ch_byte), |_| Ok(ch)).map_err(|e| alloc::format!("{}", e))?;
+                        let ge48 = bb.bin(BinOp::Ge, code, a48);
+                        let le70 = bb.bin(BinOp::Le, code, c_upper);
+                        let is_up = bb.bin(BinOp::And, ge48, le70);
+                        let ge32 = bb.bin(BinOp::Ge, code, a32);
+                        let le102 = bb.bin(BinOp::Le, code, c_lower);
+                        let is_lo = bb.bin(BinOp::And, ge32, le102);
+                        let up_sub = bb.bin(BinOp::Sub, code, a48);
+                        let lo_sub = bb.bin(BinOp::Sub, code, a32);
+                        let up_v = bb.bin(BinOp::Add, up_sub, ten);
+                        let lo_v = bb.bin(BinOp::Add, lo_sub, ten);
+                        let dg_v = bb.bin(BinOp::Sub, code, c0);
+                        let v1 = bb.if_else_value(is_up, |_| Ok(up_v), |_| Ok(dg_v)).map_err(|e| alloc::format!("{}", e))?;
+                        let v2 = bb.if_else_value(is_lo, |_| Ok(lo_v), |_| Ok(v1)).map_err(|e| alloc::format!("{}", e))?;
+                        let acc = bb.load("__dh_acc").map_err(|e| alloc::format!("{}", e))?;
+                        let sh = bb.bin(BinOp::Shl, acc, four);
+                        let na = bb.bin(BinOp::BitOr, sh, v2);
+                        bb.define("__dh_acc", na);
+                        let bits = bb.load("__dh_bits").map_err(|e| alloc::format!("{}", e))?;
+                        let nb = bb.bin(BinOp::Add, bits, four);
+                        bb.define("__dh_bits", nb);
+                        let i_now = bb.load("__dh_i").map_err(|e| alloc::format!("{}", e))?;
+                        let i2 = bb.bin(BinOp::Add, i_now, one);
+                        bb.define("__dh_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                let acc = b.load("__dh_acc").map_err(|e| alloc::format!("{}", e))?;
+                let bits = b.load("__dh_bits").map_err(|e| alloc::format!("{}", e))?;
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[acc, bits]));
+            }
+            if (name == "unicode:characters_to_binary" || name == "unicode:characters_to_list") && args.len() == 1 {
+                let v = emit_expr(em, b, &args[0])?;
+                if name == "unicode:characters_to_list" {
+                    // binary `[packed, bits]` -> byte list; strings/lists pass through.
+                    let inn = emit_expr(em, b, &Expr::Call(String::from("__bin_iter"), alloc::vec![args[0].clone()]))?;
+                    let k = b.builtin(easy_lang_ir::B::TypeOf, &[v], Ty::Str);
+                    let sk = b.const_str("str");
+                    let is_str = b.bin(BinOp::Eq, k, sk);
+                    return b.if_else_value(is_str, |_| Ok(v), |_| Ok(inn)).map_err(|e| alloc::format!("{}", e));
+                }
+                // characters_to_binary: list of code points or single-char strings -> binary.
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[v]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let eight = b.const_i64(8);
+                let acc = b.coll_op(easy_lang_ir::CollOp::NewList, &[zero, zero]);
+                let vn = alloc::format!("__ucb_v_{}", b.block_count());
+                b.define(&vn, v);
+                b.define("__ucb_acc", acc);
+                b.define("__ucb_i", zero);
+                b.while_loop(
+                    |bb| { let i = bb.load("__ucb_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__ucb_i").map_err(|e| alloc::format!("{}", e))?;
+                        let vv = bb.load(&vn).map_err(|e| alloc::format!("{}", e))?;
+                        let elem = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[vv, i]);
+                        let k = bb.builtin(easy_lang_ir::B::TypeOf, &[elem], Ty::Str);
+                        let ik = bb.const_str("int");
+                        let is_int = bb.bin(BinOp::Eq, k, ik);
+                        let chars = bb.call_extern("ext/jvm/str-bytes(J)J", &[elem], Ty::I64);
+                        let first = bb.call_extern("ext/jvm/byte-get(JJ)J", &[chars, zero], Ty::I64);
+                        let code = bb.if_else_value(is_int, |_| Ok(elem), |_| Ok(first)).map_err(|e| alloc::format!("{}", e))?;
+                        let a = bb.load("__ucb_acc").map_err(|e| alloc::format!("{}", e))?;
+                        let packed = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[a, zero]);
+                        let abits = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[a, one]);
+                        let sh = bb.bin(BinOp::Shl, packed, eight);
+                        let np = bb.bin(BinOp::BitOr, sh, code);
+                        let nb = bb.bin(BinOp::Add, abits, eight);
+                        let nacc = bb.coll_op(easy_lang_ir::CollOp::NewList, &[np, nb]);
+                        bb.define("__ucb_acc", nacc);
+                        let i_now = bb.load("__ucb_i").map_err(|e| alloc::format!("{}", e))?;
+                        let i2 = bb.bin(BinOp::Add, i_now, one);
+                        bb.define("__ucb_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return b.load("__ucb_acc").map_err(|e| alloc::format!("{}", e));
+            }
+            if (name == "erlang:binary_to_list" || name == "binary_to_list") && args.len() == 1 {
+                return emit_expr(em, b, &Expr::Call(String::from("__bin_iter"), alloc::vec![args[0].clone()]));
+            }
+            if (name == "erlang:list_to_binary" || name == "list_to_binary") && args.len() == 1 {
+                let lst = emit_expr(em, b, &Expr::Call(String::from("__erl_iolist_bytes"), alloc::vec![args[0].clone()]))?;
+                return emit_erl_list_to_bin(em, b, lst);
+            }
+            if name == "erlang:atom_to_binary" && (args.len() == 1 || args.len() == 2) {
+                let a = emit_expr(em, b, &args[0])?;
+                let txt = b.builtin(easy_lang_ir::B::Str, &[a], Ty::Str);
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[txt]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let eight = b.const_i64(8);
+                let acc = b.coll_op(easy_lang_ir::CollOp::NewList, &[zero, zero]);
+                let tn = alloc::format!("__a2b_t_{}", b.block_count());
+                b.define(&tn, txt);
+                b.define("__a2b_acc", acc);
+                b.define("__a2b_i", zero);
+                b.while_loop(
+                    |bb| { let i = bb.load("__a2b_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__a2b_i").map_err(|e| alloc::format!("{}", e))?;
+                        let tv = bb.load(&tn).map_err(|e| alloc::format!("{}", e))?;
+                        let ch = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[tv, i]);
+                        let chars = bb.call_extern("ext/jvm/str-bytes(J)J", &[ch], Ty::I64);
+                        let code = bb.call_extern("ext/jvm/byte-get(JJ)J", &[chars, zero], Ty::I64);
+                        let a = bb.load("__a2b_acc").map_err(|e| alloc::format!("{}", e))?;
+                        let packed = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[a, zero]);
+                        let abits = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[a, one]);
+                        let sh = bb.bin(BinOp::Shl, packed, eight);
+                        let np = bb.bin(BinOp::BitOr, sh, code);
+                        let nb = bb.bin(BinOp::Add, abits, eight);
+                        let nacc = bb.coll_op(easy_lang_ir::CollOp::NewList, &[np, nb]);
+                        bb.define("__a2b_acc", nacc);
+                        let i_now = bb.load("__a2b_i").map_err(|e| alloc::format!("{}", e))?;
+                        let i2 = bb.bin(BinOp::Add, i_now, one);
+                        bb.define("__a2b_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return b.load("__a2b_acc").map_err(|e| alloc::format!("{}", e));
+            }
+            if name == "erlang:binary_to_atom" && (args.len() == 1 || args.len() == 2) {
+                let bytes = emit_expr(em, b, &Expr::Call(String::from("__bin_iter"), alloc::vec![args[0].clone()]))?;
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[bytes]);
+                let zero = b.const_i64(0);
+                let one = b.const_i64(1);
+                let empty = b.const_str("");
+                let outn = alloc::format!("__b2a_o_{}", b.block_count());
+                let bn = alloc::format!("__b2a_b_{}", b.block_count());
+                b.define(&outn, empty);
+                b.define(&bn, bytes);
+                b.define("__b2a_i", zero);
+                b.while_loop(
+                    |bb| { let i = bb.load("__b2a_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__b2a_i").map_err(|e| alloc::format!("{}", e))?;
+                        let bv = bb.load(&bn).map_err(|e| alloc::format!("{}", e))?;
+                        let code = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[bv, i]);
+                        let ch = bb.call_extern("ext/jvm/char-str(J)J", &[code], Ty::Str);
+                        let cur = bb.load(&outn).map_err(|e| alloc::format!("{}", e))?;
+                        let nx = bb.bin(BinOp::Add, cur, ch);
+                        bb.define(&outn, nx);
+                        let i_now = bb.load("__b2a_i").map_err(|e| alloc::format!("{}", e))?;
+                        let i2 = bb.bin(BinOp::Add, i_now, one);
+                        bb.define("__b2a_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return b.load(&outn).map_err(|e| alloc::format!("{}", e));
+            }
+            if (name == "list_to_float" || name == "erlang:list_to_float") && args.len() == 1 {
+                let s = emit_expr(em, b, &args[0])?;
+                return Ok(b.builtin(easy_lang_ir::B::ToDouble, &[s], Ty::F64));
+            }
+
             if (name == "is_process_alive" || name == "erlang:is_process_alive") && args.len() == 1 {
                 let p = emit_expr(em, b, &args[0])?;
                 return Ok(b.builtin(easy_lang_ir::B::ProcAlive, &[p], Ty::Bool));
@@ -21863,10 +22471,13 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let old = b.coll_op(easy_lang_ir::CollOp::DictGet, &[m, k]);
                 let keys = b.builtin(easy_lang_ir::B::Keys, &[m], Ty::Unit);
                 let has = b.builtin(easy_lang_ir::B::Contains, &[keys, k], Ty::Bool);
-                let mv = b.call_ind(f, old);
                 let nv = match init {
-                    Some(iv) => b.if_else_value(has, |_| Ok(mv), |_| Ok(iv)).map_err(|e| alloc::format!("{}", e))?,
-                    None => mv,
+                    Some(iv) => {
+                        let oldn = alloc::format!("__muw_o_{}", b.block_count());
+                        b.define(&oldn, old);
+                        b.if_else_value(has, |b2| { let o = b2.load(&oldn).map_err(|e| alloc::format!("{}", e))?; Ok(b2.call_ind(f, o)) }, |_| Ok(iv)).map_err(|e| alloc::format!("{}", e))?
+                    }
+                    None => b.call_ind(f, old),
                 };
                 let copy = b.builtin(easy_lang_ir::B::Copy, &[m], Ty::Unit);
                 return Ok(b.coll_op(easy_lang_ir::CollOp::DictSet, &[copy, k, nv]));
