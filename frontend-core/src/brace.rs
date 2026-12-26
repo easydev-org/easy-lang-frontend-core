@@ -4516,7 +4516,19 @@ impl P {
                     self.i += 1;
                     let mut args = Vec::new();
                     args = self.parse_call_args()?;
+                    // Kotlin trailing block lambda after a safe call: `s?.let { ... }` — the block
+                    // lambda becomes the call's last argument (scope-function semantics).
+                    if self.syn.kotlin && self.at_op("{") && self.is_brace_lambda() {
+                        let lam = self.primary()?;
+                        args.push(lam);
+                    }
                     let call = Expr::Method(Box::new(Expr::Var(String::from("__v"))), f, args);
+                    let body = Expr::Lambda(alloc::vec![String::from("__v")], alloc::vec![Stmt::Return(call)]);
+                    e = Expr::Call(alloc::string::String::from("__safe"), alloc::vec![e, body]);
+                } else if self.syn.kotlin && self.at_op("{") && self.is_brace_lambda() {
+                    // Kotlin trailing block lambda after a safe call: `t?.let { it.length }`.
+                    let lam = self.primary()?;
+                    let call = Expr::Method(Box::new(Expr::Var(String::from("__v"))), f, alloc::vec![lam]);
                     let body = Expr::Lambda(alloc::vec![String::from("__v")], alloc::vec![Stmt::Return(call)]);
                     e = Expr::Call(alloc::string::String::from("__safe"), alloc::vec![e, body]);
                 } else {

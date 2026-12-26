@@ -6072,7 +6072,8 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
         Expr::Method(r, m, _) if matches!(m.as_str(), "count" | "sum" | "reduce" | "anyMatch" | "allMatch" | "noneMatch") && jamo_stream_class_of(em, r).is_some() => RecvKind::Unknown,
         Expr::Method(_, m, _) => match m.as_str() {
             "toString" | "toUpperCase" | "toLowerCase" | "trim" | "substring" | "replace"
-            | "charAt" | "upper" | "lower" | "strip" | "uppercase" | "lowercase" | "replaceAll" => RecvKind::Str,
+            | "charAt" | "upper" | "lower" | "strip" | "uppercase" | "lowercase" | "replaceAll"
+            | "uppercaseChar" | "lowercaseChar" => RecvKind::Str,
             "keys" | "Keys" | "instanceMembers" | "associateWith" | "associateBy" | "groupBy" | "mapValues" | "mapKeys" => RecvKind::Dict,
             "keySet" | "values" | "entrySet" | "toArray" | "asList" | "subList" => RecvKind::List,
             "stream" | "filter" | "map" | "mapToInt" | "mapToLong" | "mapToDouble" | "sorted"
@@ -9367,6 +9368,18 @@ fn emit_builtin_method(
             match name {
                 "upper" | "toUpperCase" | "ToUpper" | "uppercase" => return Ok(Some(b.builtin(B::Upper, &[recv], Ty::Str))),
                 "lower" | "toLowerCase" | "ToLower" | "lowercase" => return Ok(Some(b.builtin(B::Lower, &[recv], Ty::Str))),
+                "uppercaseChar" => {
+                    let u = b.builtin(B::Upper, &[recv], Ty::Str);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    return Ok(Some(b.coll_op(CollOp::Slice, &[u, z, one])));
+                }
+                "lowercaseChar" => {
+                    let l = b.builtin(B::Lower, &[recv], Ty::Str);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    return Ok(Some(b.coll_op(CollOp::Slice, &[l, z, one])));
+                }
                 "toInt" | "toIntOrNull" | "toLong" | "toDouble" | "parseInt" => return Ok(Some(b.builtin(B::StrToInt, &[recv], Ty::I64))),
                 "trim" | "Trim" | "strip" => return Ok(Some(b.builtin(B::Strip, &[recv], Ty::Str))),
                 "length" | "Length" | "len" | "size" | "Size" => return Ok(Some(b.coll_op(CollOp::Len, &[recv]))),
@@ -30800,6 +30813,83 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if em.dart {
                 if let Some(v) = emit_dart_method(em, b, recv, mname, margs)? { return Ok(v); }
             }
+            // Kotlin Char methods on a char value (represented as its code point integer):
+            // `'a'.isLetter()`, `'5'.isDigit()`, `'A'.lowercaseChar()`, `'a'.uppercaseChar()`.
+            if em.kotlin && !em.dart && matches!(mname.as_str(), "isLetter" | "isDigit" | "isWhitespace" | "isUpperCase" | "isLowerCase" | "isLetterOrDigit" | "lowercaseChar" | "uppercaseChar") && !matches!(recv_kind_of(em, recv), RecvKind::Str) && !expr_is_str(em, recv) {
+                let rv = emit_expr(em, b, recv)?;
+                let c = |b: &mut FnBuilder, v: i64| -> u32 { b.const_i64(v) };
+                let res = match mname.as_str() {
+                    "isLetter" => {
+                        let c65 = c(b, 65); let c90 = c(b, 90); let c97 = c(b, 97); let c122 = c(b, 122);
+                        let a1 = b.bin(BinOp::Ge, rv, c65);
+                        let a2 = b.bin(BinOp::Le, rv, c90);
+                        let a3 = b.bin(BinOp::Ge, rv, c97);
+                        let a4 = b.bin(BinOp::Le, rv, c122);
+                        let lo = b.bin(BinOp::And, a1, a2);
+                        let hi = b.bin(BinOp::And, a3, a4);
+                        b.bin(BinOp::Or, lo, hi)
+                    }
+                    "isDigit" => {
+                        let c48 = c(b, 48); let c57 = c(b, 57);
+                        let a1 = b.bin(BinOp::Ge, rv, c48);
+                        let a2 = b.bin(BinOp::Le, rv, c57);
+                        b.bin(BinOp::And, a1, a2)
+                    }
+                    "isUpperCase" => {
+                        let c65 = c(b, 65); let c90 = c(b, 90);
+                        let a1 = b.bin(BinOp::Ge, rv, c65);
+                        let a2 = b.bin(BinOp::Le, rv, c90);
+                        b.bin(BinOp::And, a1, a2)
+                    }
+                    "isLowerCase" => {
+                        let c97 = c(b, 97); let c122 = c(b, 122);
+                        let a1 = b.bin(BinOp::Ge, rv, c97);
+                        let a2 = b.bin(BinOp::Le, rv, c122);
+                        b.bin(BinOp::And, a1, a2)
+                    }
+                    "isWhitespace" => {
+                        let s1 = c(b, 32); let s2 = c(b, 9); let s3 = c(b, 10); let s4 = c(b, 13);
+                        let p1 = b.bin(BinOp::Eq, rv, s1);
+                        let p2 = b.bin(BinOp::Eq, rv, s2);
+                        let p3 = b.bin(BinOp::Eq, rv, s3);
+                        let p4 = b.bin(BinOp::Eq, rv, s4);
+                        let t1 = b.bin(BinOp::Or, p1, p2);
+                        let t2 = b.bin(BinOp::Or, p3, p4);
+                        b.bin(BinOp::Or, t1, t2)
+                    }
+                    "isLetterOrDigit" => {
+                        let c48 = c(b, 48); let c57 = c(b, 57); let c65 = c(b, 65); let c90 = c(b, 90); let c97 = c(b, 97); let c122 = c(b, 122);
+                        let d1 = b.bin(BinOp::Ge, rv, c48);
+                        let d2 = b.bin(BinOp::Le, rv, c57);
+                        let a1 = b.bin(BinOp::Ge, rv, c65);
+                        let a2 = b.bin(BinOp::Le, rv, c90);
+                        let a3 = b.bin(BinOp::Ge, rv, c97);
+                        let a4 = b.bin(BinOp::Le, rv, c122);
+                        let dig = b.bin(BinOp::And, d1, d2);
+                        let up = b.bin(BinOp::And, a1, a2);
+                        let lo = b.bin(BinOp::And, a3, a4);
+                        let t = b.bin(BinOp::Or, up, lo);
+                        b.bin(BinOp::Or, dig, t)
+                    }
+                    "lowercaseChar" => {
+                        let c65 = c(b, 65); let c90 = c(b, 90); let c32 = c(b, 32);
+                        let a = b.bin(BinOp::Ge, rv, c65);
+                        let z = b.bin(BinOp::Le, rv, c90);
+                        let up = b.bin(BinOp::And, a, z);
+                        let lowered = b.bin(BinOp::Add, rv, c32);
+                        b.if_else_value(up, |_| Ok(lowered), |_| Ok(rv)).map_err(|e| alloc::format!("{}", e))?.clone()
+                    }
+                    _ => {
+                        let c97 = c(b, 97); let c122 = c(b, 122); let c32 = c(b, 32);
+                        let a = b.bin(BinOp::Ge, rv, c97);
+                        let z = b.bin(BinOp::Le, rv, c122);
+                        let lo = b.bin(BinOp::And, a, z);
+                        let raised = b.bin(BinOp::Sub, rv, c32);
+                        b.if_else_value(lo, |_| Ok(raised), |_| Ok(rv)).map_err(|e| alloc::format!("{}", e))?.clone()
+                    }
+                };
+                return Ok(res);
+            }
             // Java 15+ `String.formatted(args...)`: String.format(receiver, args...).
             if em.host_jvm && !em.kotlin && mname == "formatted" {
                 let mut cargs = alloc::vec![(**recv).clone()];
@@ -31125,6 +31215,19 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
         Expr::Field(a, fname) => {
+            // Kotlin/Java enum instance property syntax without parens: `c.name` / `c.ordinal`
+            // on an enum-typed receiver lower to the generated `name()`/`ordinal()` methods.
+            if matches!(fname.as_str(), "name" | "ordinal") && !em.enums.is_empty() {
+                if let Some(cls) = receiver_class_of(em, a) {
+                    if em.enums.iter().any(|(n, _)| *n == cls) {
+                        if let Some(rv) = emit_expr(em, b, a).ok() {
+                            if let Some(r) = emit_user_method(em, b, &cls, fname, rv, &[], &[])? {
+                                return Ok(r);
+                            }
+                        }
+                    }
+                }
+            }
             // Static field access through the class name: `A.x` reads the shared per-class
             // static object `__static_A`.
             if let Expr::Var(cls) = &**a {
