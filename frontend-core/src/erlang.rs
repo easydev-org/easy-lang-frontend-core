@@ -442,6 +442,7 @@ impl P {
         if !self.at_atom("of") { return Err("erl: expected of".into()); }
         self.i += 1;
         let mut cases: Vec<(LambdaPat, Vec<Stmt>)> = Vec::new();
+        let mut guards: Vec<Option<Expr>> = Vec::new();
         loop {
             // Clause patterns are full Erlang patterns: tuples `{ok, N}` (binding variables),
             // atoms, numbers, strings, wildcard `_`, or a bare variable binder.
@@ -494,15 +495,70 @@ impl P {
                 let lit = self.expr()?;
                 (LambdaPat::Lit(lit), Vec::new())
             };
+            // optional `when Guard`
+            let mut guard: Option<Expr> = None;
+            if self.at_atom("when") {
+                self.i += 1;
+                guard = Some(self.expr()?);
+            }
             if !self.at_op("->") { return Err("erl: expected -> in case".into()); }
             self.i += 1;
             let body = self.parse_clause_body()?;
+            if let Some(g) = guard {
+                guards.push(Some(g));
+            } else {
+                guards.push(None);
+            }
             cases.push((pat, body));
             if self.at_op(";") { self.i += 1; continue; }
             break;
         }
         if !self.at_kw_or_atom("end") { return Err("erl: expected end".into()); }
         self.i += 1;
+        if guards.iter().any(|g| g.is_some()) {
+            // Some clause has a `when Guard`: build an explicit if-chain where a failed guard
+            // falls through to the following clauses (LambdaCases dispatch has no guard support).
+            fn bind_pat(pat: &LambdaPat, access: Expr, conds: &mut Vec<Expr>, binds: &mut Vec<Stmt>) {
+                match pat {
+                    LambdaPat::Wild => {}
+                    LambdaPat::Bind(v) => binds.push(Stmt::Let(v.clone(), None, access)),
+                    LambdaPat::Lit(lit) => conds.push(Expr::Bin(BinOp::Eq, Box::new(access), Box::new(lit.clone()))),
+                    LambdaPat::Tuple(ps) => {
+                        let len = Expr::Call(String::from("length"), alloc::vec![access.clone()]);
+                        conds.push(Expr::Bin(BinOp::Eq, Box::new(len), Box::new(Expr::Int(ps.len() as i64))));
+                        for (i, q) in ps.iter().enumerate() {
+                            let idx = Expr::Index(Box::new(access.clone()), Box::new(Expr::Int(i as i64)));
+                            bind_pat(q, idx, conds, binds);
+                        }
+                    }
+                }
+            }
+            let mut chain: Vec<Stmt> = alloc::vec![Stmt::Return(Expr::Int(0))];
+            let n = cases.len();
+            let mut pairs: Vec<(LambdaPat, Option<Expr>, Vec<Stmt>)> = Vec::new();
+            let mut gs = guards.into_iter();
+            for (pat, body) in cases.into_iter() {
+                pairs.push((pat, gs.next().unwrap_or(None), body));
+            }
+            let _ = n;
+            for (pat, guard, body) in pairs.into_iter().rev() {
+                let mut conds: Vec<Expr> = Vec::new();
+                let mut binds: Vec<Stmt> = Vec::new();
+                bind_pat(&pat, Expr::Var(String::from("__arg")), &mut conds, &mut binds);
+                let then_body = match guard {
+                    Some(g) => alloc::vec![Stmt::If(g, body, core::mem::take(&mut chain))],
+                    None => body,
+                };
+                let mut then_all = binds;
+                then_all.extend(then_body);
+                chain = match conds.into_iter().reduce(|a, c| Expr::Bin(BinOp::And, Box::new(a), Box::new(c))) {
+                    Some(c) => alloc::vec![Stmt::If(c, then_all, core::mem::take(&mut chain))],
+                    None => then_all,
+                };
+            }
+            let lam = Expr::Lambda(alloc::vec![String::from("__arg")], chain);
+            return Ok(Expr::Call(String::from("__apply"), alloc::vec![lam, scrut]));
+        }
         Ok(Expr::Call(String::from("__apply"), alloc::vec![Expr::LambdaCases(cases), scrut]))
     }
     /// `receive Pat1 -> Body1; Pat2 -> Body2; ... end` — selective receive: scan this process's
@@ -875,10 +931,14 @@ impl P {
     fn muldiv(&mut self) -> Result<Expr, String> {
         let mut l = self.unary()?;
         loop {
-            let op = match self.peek() { Some(Tok::Op(o)) if matches!(o.as_str(), "*" | "/" | "%") => o.clone(), _ => break };
+            let op = match self.peek() {
+                Some(Tok::Op(o)) if matches!(o.as_str(), "*" | "/" | "%") => o.clone(),
+                Some(Tok::Atom(a)) if a == "rem" || a == "div" => a.clone(),
+                _ => break,
+            };
             self.i += 1;
             let r = self.unary()?;
-            let b = match op.as_str() { "*" => BinOp::Mul, "%" => BinOp::Mod, _ => BinOp::Div };
+            let b = match op.as_str() { "*" => BinOp::Mul, "%" | "rem" => BinOp::Mod, _ => BinOp::Div };
             l = Expr::Bin(b, Box::new(l), Box::new(r));
         }
         Ok(l)
@@ -1123,6 +1183,22 @@ impl P {
                     self.i += 1;
                     let body = self.body_until_end()?;
                     Ok(Expr::Lambda(params.into_iter().map(|(v, _)| v).collect(), body))
+                } else if matches!(self.peek(), Some(Tok::Atom(_))) {
+                    // `fun name/arity` (local) or `fun mod:name/arity` — a reference to a named
+                    // function; lower to a lambda whose body calls it (name captured as `__mfref`).
+                    let first = match self.bump() { Some(Tok::Atom(n)) => n, _ => return Err("erl: bad fun ref".into()) };
+                    let fname = if self.at_op(":") {
+                        self.i += 1;
+                        match self.bump() { Some(Tok::Atom(n)) => alloc::format!("{}:{}", first, n), _ => return Err("erl: bad fun ref".into()) }
+                    } else { first };
+                    if !self.at_op("/") { return Err("erl: expected / in fun ref".into()); }
+                    self.i += 1;
+                    let arity = match self.bump() { Some(Tok::Num(n)) => n as usize, _ => return Err("erl: expected arity in fun ref".into()) };
+                    let mut params = Vec::new();
+                    for k in 0..arity { params.push(alloc::format!("__fa{}", k)); }
+                    let args: Vec<Expr> = params.iter().map(|n| Expr::Var(n.clone())).collect();
+                    let body = alloc::vec![Stmt::Return(Expr::Call(fname, args))];
+                    Ok(Expr::Lambda(params, body))
                 } else {
                     Err("erl: unbound fun".into())
                 }
