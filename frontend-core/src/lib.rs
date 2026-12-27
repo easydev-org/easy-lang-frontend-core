@@ -511,6 +511,10 @@ struct Emitter {
     jamo_iter_src: core::cell::RefCell<BTreeMap<String, String>>,
     /// Nested struct field types (struct -> field -> class name), for `o.inner.member`.
     struct_field_classes: BTreeMap<String, BTreeMap<String, String>>,
+    /// C++ `std::optional<T>` locals (their value is the `[has, value]` list model).
+    cpp_opt_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
+    /// C++ `std::ostringstream`/`std::istringstream` locals (list model `[text]`).
+    cpp_ss_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
     /// Variables bound to an object-literal record (`const o = {a:1}`), used by `Object.keys/
     /// values` on the variable (records are not runtime dictionaries).
     obj_literal_aliases: core::cell::RefCell<BTreeMap<String, Expr>>,
@@ -729,6 +733,8 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         lambda_origin: BTreeMap::new(),
         jamo_iter_src: core::cell::RefCell::new(BTreeMap::new()),
         struct_field_classes: ast.struct_field_classes.clone(),
+        cpp_opt_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
+        cpp_ss_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         obj_literal_aliases: core::cell::RefCell::new(BTreeMap::new()),
         dict_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         kotlin_sched_used: core::cell::Cell::new(false),
@@ -6097,6 +6103,8 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
 
 /// Record the receiver kind of a variable from its declaration type and initializer.
 fn record_var_kind(em: &Emitter, var: &str, dt: &Option<Ty>, rhs: &Expr) {
+    if matches!(rhs, Expr::Call(cn, _) if cn == "__optional_some" || cn == "__optional_none") { em.cpp_opt_vars.borrow_mut().insert(var.to_string()); }
+    if matches!(rhs, Expr::Call(cn, _) if cn == "__new_StringStream") { em.cpp_ss_vars.borrow_mut().insert(var.to_string()); }
     let mut k = recv_kind_of(em, rhs);
     if k == RecvKind::Unknown {
         if let Some(Ty::Str) = dt { k = RecvKind::Str; }
@@ -25589,6 +25597,86 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 return Ok(b.builtin(easy_lang_ir::B::TypeOf, &[v], Ty::Str));
             }
             // `__obj_get(obj, field)` — read a field of an identity object.
+            // C++ string-stream write: append `str(v)` to the `[text]` buffer object.
+            // C++ `std::optional` methods (cimo parses `x.m()` as Call("m", [x])): `value`,
+            // `has_value`, `value_or(d)` on a tracked optional variable.
+            if !em.dart && !em.kotlin && matches!(name, "value" | "has_value" | "value_or") {
+                if let Some(Expr::Var(v)) = args.first() {
+                    if em.cpp_opt_vars.borrow().contains(v) {
+                        let rv = emit_expr(em, b, &args[0])?;
+                        let z = b.const_i64(0);
+                        let has = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, z]);
+                        if name == "has_value" {
+                            return Ok(b.bin(BinOp::Ne, has, z));
+                        }
+                        let one = b.const_i64(1);
+                        let val = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, one]);
+                        let present = b.bin(BinOp::Ne, has, z);
+                        if name == "value" {
+                            return b.if_else_value(present, |_| Ok(val), |_| Ok(z)).map_err(|e| alloc::format!("{}", e));
+                        }
+                        let dflt = if args.len() < 2 { z } else { emit_expr(em, b, &args[1])? };
+                        return b.if_else_value(present, |_| Ok(val), |_| Ok(dflt)).map_err(|e| alloc::format!("{}", e));
+                    }
+                }
+            }
+            // C++ string streams: `os.str()` / `os.str("x")`.
+            if !em.dart && !em.kotlin && name == "str" {
+                if let Some(Expr::Var(v)) = args.first() {
+                    if em.cpp_ss_vars.borrow().contains(v) {
+                        let rv = emit_expr(em, b, &args[0])?;
+                        if args.len() >= 2 {
+                            let nv = emit_expr(em, b, &args[1])?;
+                            let z = b.const_i64(0);
+                            let _ = b.coll_op(easy_lang_ir::CollOp::ListSet, &[rv, z, nv]);
+                            return Ok(b.const_i64(0));
+                        }
+                        let z = b.const_i64(0);
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, z]));
+                    }
+                }
+            }
+            // C++ `std::optional<T>` value model: `[has, value]` list.
+            if name == "__optional_some" || name == "__optional_none" {
+                if name == "__optional_none" {
+                    let z = b.const_i64(0);
+                    return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[z, z]));
+                }
+                let v = if args.is_empty() { b.const_i64(0) } else { emit_expr(em, b, &args[0])? };
+                let one = b.const_i64(1);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[one, v]));
+            }
+            // C++ `std::tuple<...>` / `std::make_tuple(...)` -> list of values.
+            if name == "__tuple_make" || (name == "make_tuple" && !em.fns.contains_key(name)) {
+                let mut vs = Vec::new();
+                for a in args { vs.push(emit_expr(em, b, a)?); }
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &vs));
+            }
+            // C++ `std::ostringstream`/`std::istringstream`: `[text]` string-stream object.
+            if name == "__new_StringStream" {
+                let init = if args.is_empty() { b.const_str("") } else { emit_expr(em, b, &args[0])? };
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[init]));
+            }
+            if name == "__ss_append" && args.len() == 2 {
+                let o = emit_expr(em, b, &args[0])?;
+                let v = emit_expr(em, b, &args[1])?;
+                let sv = b.builtin(easy_lang_ir::B::Str, &[v], Ty::Str);
+                let z = b.const_i64(0);
+                let cur = b.coll_op(easy_lang_ir::CollOp::ListGet, &[o, z]);
+                let joined = b.bin(BinOp::Add, cur, sv);
+                let _ = b.coll_op(easy_lang_ir::CollOp::ListSet, &[o, z, joined]);
+                return Ok(o);
+            }
+            // C++ string-stream read: parse the leading integer of the `[text]` buffer into the
+            // target variable (rebind it) and consume the parsed prefix.
+            if name == "__ss_read_int" && args.len() == 2 {
+                let o = emit_expr(em, b, &args[0])?;
+                let z = b.const_i64(0);
+                let cur = b.coll_op(easy_lang_ir::CollOp::ListGet, &[o, z]);
+                let n = b.builtin(easy_lang_ir::B::StrParsePrefixNum, &[cur], Ty::I64);
+                if let Expr::Var(tv) = &args[1] { b.define(tv, n); }
+                return Ok(b.const_i64(0));
+            }
             // C++ `std::move(x)`: identity in the value model.
             if name == "__std_move" && args.len() == 1 {
                 return emit_expr(em, b, &args[0]);
@@ -31351,6 +31439,43 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     }
                 };
                 return Ok(res);
+            }
+            // C++ `std::optional` methods: `o.value()`, `o.has_value()`, `o.value_or(d)`.
+            if !em.dart && !em.kotlin && matches!(mname.as_str(), "value" | "has_value" | "value_or") {
+                if let Expr::Var(v) = &**recv {
+                    if em.cpp_opt_vars.borrow().contains(v) {
+                        let rv = emit_expr(em, b, recv)?;
+                        let z = b.const_i64(0);
+                        let has = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, z]);
+                        if mname == "has_value" {
+                            return Ok(b.bin(BinOp::Ne, has, z));
+                        }
+                        let one = b.const_i64(1);
+                        let val = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, one]);
+                        let present = b.bin(BinOp::Ne, has, z);
+                        if mname == "value" {
+                            return b.if_else_value(present, |_| Ok(val), |_| Ok(z)).map_err(|e| alloc::format!("{}", e));
+                        }
+                        let dflt = if margs.is_empty() { z } else { emit_expr(em, b, &margs[0])? };
+                        return b.if_else_value(present, |_| Ok(val), |_| Ok(dflt)).map_err(|e| alloc::format!("{}", e));
+                    }
+                }
+            }
+            // C++ `std::ostringstream` / `std::istringstream`: `os.str()`, `os.str("x")`.
+            if !em.dart && !em.kotlin && mname == "str" {
+                if let Expr::Var(v) = &**recv {
+                    if em.cpp_ss_vars.borrow().contains(v) {
+                        let rv = emit_expr(em, b, recv)?;
+                        if let Some(a0) = margs.first() {
+                            let nv = emit_expr(em, b, a0)?;
+                            let z = b.const_i64(0);
+                            let _ = b.coll_op(easy_lang_ir::CollOp::ListSet, &[rv, z, nv]);
+                            return Ok(b.const_i64(0));
+                        }
+                        let z = b.const_i64(0);
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, z]));
+                    }
+                }
             }
             // Java 15+ `String.formatted(args...)`: String.format(receiver, args...).
             if em.host_jvm && !em.kotlin && mname == "formatted" {
