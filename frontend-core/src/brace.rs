@@ -4616,7 +4616,9 @@ impl P {
                         }
                         if self.at_op("{") && self.is_brace_lambda() {
                             let lam = self.primary()?;
-                            e = Expr::Call(nmc, alloc::vec![lam]);
+                            // Kotlin generic SAM constructor `Callable<Int> { 42 }` behaves like
+                            // `Callable { 42 }`: the block is the lambda value itself.
+                            e = if is_kotlin_sam(&nmc) && nmc != "CoroutineExceptionHandler" { lam } else { Expr::Call(nmc, alloc::vec![lam]) };
                             continue;
                         }
                     }
