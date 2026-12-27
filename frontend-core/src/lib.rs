@@ -13418,6 +13418,14 @@ const STD_EXC_PARENT: &[(&str, &str)] = &[
     ("OutOfMemoryError", "Error"),
     ("StackOverflowError", "Error"),
     ("RuntimeError", "Exception"),
+    ("std::runtime_error", "std::exception"),
+    ("std::logic_error", "std::exception"),
+    ("std::invalid_argument", "std::logic_error"),
+    ("std::out_of_range", "std::logic_error"),
+    ("std::domain_error", "std::logic_error"),
+    ("std::overflow_error", "std::runtime_error"),
+    ("std::bad_alloc", "std::exception"),
+    ("std::exception", "Exception"),
     ("LookupError", "Exception"),
     ("IndexError", "LookupError"),
     ("KeyError", "LookupError"),
@@ -13473,6 +13481,8 @@ fn is_std_class(name: &str) -> bool {
             | "ArithmeticError" | "LookupError" | "RuntimeError" | "StopIteration"
             | "AttributeError" | "NotImplementedError" | "OSError" | "IOError" | "EOFError"
             | "Object" | "String" | "Integer" | "Long" | "Double" | "Boolean" | "Character"
+            | "std::exception" | "std::runtime_error" | "std::logic_error" | "std::invalid_argument"
+            | "std::out_of_range" | "std::domain_error" | "std::overflow_error" | "std::bad_alloc"
     )
 }
 
@@ -18994,6 +19004,20 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             b.load(&res_name).map_err(|e| alloc::format!("{}", e))?
         }
         Expr::Call(name, args) => {
+            // C++ `catch (std::exception& e) { e.what() }`: the catch block binds `e__msg` with
+            // the caught message; `what()` (parsed as a method-style Call with the receiver first)
+            // returns it.
+            if name == "what" && args.len() == 1 {
+                if let Expr::Var(v) = &args[0] {
+                    if let Ok(m) = b.load(&alloc::format!("{}__msg_field", v)) {
+                        return Ok(if matches!(b.ty_of(m), Ty::Str) { m } else { b.as_str(m) });
+                    }
+                    if let Ok(m) = b.load(&alloc::format!("{}__msg", v)) {
+                        return Ok(if matches!(b.ty_of(m), Ty::Str) { m } else { b.as_str(m) });
+                    }
+                }
+                return Ok(b.const_str(""));
+            }
             // ---- Kotlin stdlib / java.util.concurrent.atomic runtime shims ----
             if em.kotlin {
                 match name.as_str() {
@@ -29577,7 +29601,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
             // Java exception `e.getMessage()` / C# `e.Message` / JS `e.message` on a caught
             // exception: the payload message (a string) or the exception's `__msg` field.
-            if (mname == "getMessage" || mname == "Message" || mname == "message") && margs.is_empty() {
+            if (mname == "getMessage" || mname == "Message" || mname == "message" || mname == "what") && margs.is_empty() {
                 if let Expr::Var(v) = &**recv {
                     // `new Exception("boom")` stores its message object; when the thrown value is
                     // the message string itself, `__msg` already holds it.
