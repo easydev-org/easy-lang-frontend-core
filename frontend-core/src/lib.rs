@@ -9276,6 +9276,106 @@ fn emit_host_jvm_method(
 
 /// Insertion sort of a list value using a comparator closure `(a, b) -> int` (`< 0` means `a`
 /// before `b`), returning a new list.
+/// Parse a Java `Comparator.comparing(keyFn[).reversed()][.thenComparing(keyFn2)]` expression into
+/// its key-selector expressions and a reversal flag.
+fn parse_jamo_comparator(e: &Expr) -> Option<(Vec<Expr>, bool)> {
+    match e {
+        Expr::Method(inner, m, a) if m == "reversed" && a.is_empty() => {
+            let (keys, rev) = parse_jamo_comparator(inner)?;
+            Some((keys, !rev))
+        }
+        Expr::Method(inner, m, a) if matches!(m.as_str(), "thenComparing" | "thenComparingInt" | "thenComparingLong") && a.len() == 1 => {
+            let (mut keys, rev) = parse_jamo_comparator(inner)?;
+            keys.push(a[0].clone());
+            Some((keys, rev))
+        }
+        Expr::Call(n, a) if matches!(n.as_str(), "Comparator.comparing" | "Comparator.comparingInt" | "Comparator.comparingLong") && a.len() == 1 => {
+            Some((alloc::vec![a[0].clone()], false))
+        }
+        _ => None,
+    }
+}
+
+/// Emit a comparator result (-1/0/1) between `a` and `c` by evaluating each key selector and
+/// comparing the keys (reversed when `rev`). First differing key decides.
+fn emit_comparator_cmp(b: &mut FnBuilder, a: u32, c: u32, keys: &[u32], rev: bool) -> Result<u32, String> {
+    use easy_lang_ir::BinOp as BO;
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    for &kf in keys {
+        let ka = b.call_ind(kf, a);
+        let kb = b.call_ind(kf, c);
+        pairs.push((ka, kb));
+    }
+    let z = b.const_i64(0);
+    let mut acc = z;
+    for (ka, kb) in pairs.into_iter().rev() {
+        let neq = b.bin(BO::Ne, ka, kb);
+        let gt = b.bin(BO::Gt, ka, kb);
+        let lt = b.bin(BO::Lt, ka, kb);
+        let one = b.const_i64(1);
+        let neg = b.const_i64(-1);
+        let zz = b.const_i64(0);
+        let g = b.if_else_value(gt, |_| Ok(one), |_| Ok(zz)).map_err(|e| alloc::format!("{}", e))?;
+        let r = b.if_else_value(lt, |_| Ok(neg), |_| Ok(g)).map_err(|e| alloc::format!("{}", e))?;
+        let r = if rev { b.neg(r) } else { r };
+        acc = b.if_else_value(neq, |_| Ok(r), |_| Ok(acc)).map_err(|e| alloc::format!("{}", e))?;
+    }
+    Ok(acc)
+}
+
+/// In-place bubble sort of `list` using key-selector closures (`Comparator.comparing(...)`).
+fn emit_list_sort_comparing(em: &Emitter, b: &mut FnBuilder, list: u32, keys: &[u32], rev: bool) -> Result<u32, String> {
+    let _ = em;
+    use easy_lang_ir::BinOp as BO;
+    let n = b.coll_op(easy_lang_ir::CollOp::Len, &[list]);
+    let zero = b.const_i64(0);
+    let one = b.const_i64(1);
+    let iname = alloc::format!("__cmpi_{}", b.block_count());
+    let lname = alloc::format!("__cmpl_{}", b.block_count());
+    b.define(&iname, zero);
+    b.define(&lname, list);
+    let ic = iname.clone();
+    let ic2 = iname.clone();
+    let lc = lname.clone();
+    b.while_loop(
+        |bb| { let i = bb.load(&ic).map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+        |bb| {
+            let i = bb.load(&ic2).map_err(|e| alloc::format!("{}", e))?;
+            let n1 = bb.bin(BO::Sub, n, one);
+            let lim = bb.bin(BO::Sub, n1, i);
+            let jname = alloc::format!("__cmpj_{}", bb.block_count());
+            bb.define(&jname, zero);
+            let jc = jname.clone();
+            let jc2 = jname.clone();
+            let src = bb.load(&lc).map_err(|e| alloc::format!("{}", e))?;
+            bb.while_loop(
+                |bbb| { let j = bbb.load(&jc).map_err(|e| alloc::format!("{}", e))?; Ok(bbb.bin(BO::Lt, j, lim)) },
+                |bbb| {
+                    let j = bbb.load(&jc2).map_err(|e| alloc::format!("{}", e))?;
+                    let x = bbb.coll_op(easy_lang_ir::CollOp::ListGet, &[src, j]);
+                    let j1 = bbb.bin(BO::Add, j, one);
+                    let y = bbb.coll_op(easy_lang_ir::CollOp::ListGet, &[src, j1]);
+                    let r = emit_comparator_cmp(bbb, x, y, keys, rev)?;
+                    let z = bbb.const_i64(0);
+                    let swap = bbb.bin(BO::Gt, r, z);
+                    bbb.if_else(swap, |c| {
+                        let _ = c.coll_op(easy_lang_ir::CollOp::ListSet, &[src, j, y]);
+                        let _ = c.coll_op(easy_lang_ir::CollOp::ListSet, &[src, j1, x]);
+                        Ok(())
+                    }, |_| Ok(())).map_err(|e| alloc::format!("{}", e))?;
+                    let j2 = bbb.bin(BO::Add, j, one);
+                    bbb.define(&jc2, j2);
+                    Ok(())
+                },
+            ).map_err(|e| alloc::format!("{}", e))?;
+            let i2 = bb.bin(BO::Add, i, one);
+            bb.define(&ic2, i2);
+            Ok(())
+        },
+    ).map_err(|e| alloc::format!("{}", e))?;
+    Ok(list)
+}
+
 fn emit_list_sort_cmp(em: &Emitter, b: &mut FnBuilder, list: u32, cmp: u32) -> Result<u32, String> {
     let _ = em;
     let n = b.coll_op(easy_lang_ir::CollOp::Len, &[list]);
@@ -9408,6 +9508,20 @@ fn emit_builtin_method(
                     return Ok(None);
                 }
                 "size" | "Size" | "length" | "Length" | "len" => return Ok(Some(b.coll_op(CollOp::Len, &[recv]))),
+                "compareTo" | "compareToIgnoreCase" if av.len() == 1 => {
+                    // Java `String.compareTo(other)` / `compareToIgnoreCase`: -1 / 0 / 1.
+                    let (l, r) = if name == "compareToIgnoreCase" {
+                        (b.builtin(B::Lower, &[recv], Ty::Str), b.builtin(B::Lower, &[av[0]], Ty::Str))
+                    } else { (recv, av[0]) };
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let neg = b.const_i64(-1);
+                    let gt = b.bin(BO::Gt, l, r);
+                    let lt = b.bin(BO::Lt, l, r);
+                    let g = b.if_else_value(gt, |_| Ok(one), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?;
+                    let res = b.if_else_value(lt, |_| Ok(neg), |_| Ok(g)).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(res));
+                }
                 "equals" | "Equals" | "equalsIgnoreCase" => {
                     if av.len() != 1 { return Ok(None); }
                     if name == "equalsIgnoreCase" {
@@ -9700,6 +9814,16 @@ fn emit_builtin_method(
                     let sorted = emit_list_sort_cmp(em, b, recv, av[0])?;
                     if let Expr::Var(v) = recv_expr { b.define(v, sorted); }
                     return Ok(Some(sorted));
+                }
+                "sort" if av.len() == 1 && em.host_jvm && !em.kotlin => {
+                    if let Some((key_exprs, rev)) = parse_jamo_comparator(&margs[0]) {
+                        let mut keys = Vec::new();
+                        for ke in &key_exprs { keys.push(emit_expr(em, b, ke)?); }
+                        let sorted = emit_list_sort_comparing(em, b, recv, &keys, rev)?;
+                        if let Expr::Var(v) = recv_expr { b.define(v, sorted); }
+                        return Ok(Some(sorted));
+                    }
+                    return Ok(None);
                 }
                 // jamo: List.subList(from, to) -> copy of the range [from, to).
                 "subList" if av.len() == 2 && em.host_jvm && !em.kotlin => {
@@ -29651,6 +29775,19 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
         Expr::Method(recv, mname, margs) => {
+            // Java `xs.sort(Comparator.comparing(...)[.reversed()][.thenComparing(...)])`: lower the
+            // comparator chain from its AST before generic argument emission (the comparator calls
+            // are not standalone expressions).
+            if em.host_jvm && !em.kotlin && mname == "sort" && margs.len() == 1 {
+                if let Some((key_exprs, rev)) = parse_jamo_comparator(&margs[0]) {
+                    let rv = emit_expr(em, b, recv)?;
+                    let mut keys = Vec::new();
+                    for ke in &key_exprs { keys.push(emit_expr(em, b, ke)?); }
+                    let sorted = emit_list_sort_comparing(em, b, rv, &keys, rev)?;
+                    if let Expr::Var(v) = &**recv { b.define(v, sorted); }
+                    return Ok(sorted);
+                }
+            }
             // Static method call through the class name: `A.m(...)` -> `A__m(...)` with the
             // shared per-class static object as its hidden receiver.
             if let Expr::Var(cls) = &**recv {
