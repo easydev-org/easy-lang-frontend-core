@@ -25589,6 +25589,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 return Ok(b.builtin(easy_lang_ir::B::TypeOf, &[v], Ty::Str));
             }
             // `__obj_get(obj, field)` — read a field of an identity object.
+            // C++ `std::move(x)`: identity in the value model.
+            if name == "__std_move" && args.len() == 1 {
+                return emit_expr(em, b, &args[0]);
+            }
             if name == "__obj_get" && args.len() == 2 {
                 let o = emit_expr(em, b, &args[0])?;
                 let f = if let Expr::Str(s) = &args[1] { s.clone() } else { String::new() };
