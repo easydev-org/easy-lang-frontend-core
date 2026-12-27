@@ -6085,6 +6085,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             | "reversed" | "toList" | "toSet" | "where" | "every" | "any" | "count" | "fold" | "joinToString"
             | "first" | "last" | "take" | "drop" | "skip" | "sublist" | "firstWhere" | "addAll" | "clear" | "distinct" | "OrderBy" | "orderBy" | "sortedBy" | "OrderByDescending" | "orderByDescending"
             | "sortedDescending" | "takeLast" | "lastIndexOf" | "removeAt" | "filterNot" | "takeWhile" | "dropWhile" | "skipWhile" | "indexWhere"
+            | "sortBy" | "sortByDescending" | "sortWith" | "retainAll"
             | "split" | "Split" | "splitlines" | "toSet" | "toList" | "reversed"
             | "Where" | "Select" | "Sum" | "First" | "Last" | "Count" | "Any" | "All" | "Aggregate" | "aggregate" | "Fold" | "fold"
             | "Reverse" | "SelectMany" | "GroupBy" | "Join" | "TakeWhile" | "SkipWhile" | "ToList" | "OrderBy" | "OrderByDescending" | "DistinctBy" | "Distinct" | "FirstOrDefault" | "LastOrDefault" | "ToArray"
@@ -10346,6 +10347,66 @@ fn emit_builtin_method(
                         emit_array_method(em, b, "map", recv, f)?
                     } else { recv };
                     return Ok(Some(b.builtin(B::Join, &[sep, elems], Ty::Str)));
+                }
+                "sortBy" if av.len() == 1 && em.kotlin => {
+                    // Kotlin `MutableList.sortBy { key }`: in-place sort by key, rebind receiver.
+                    let sorted = emit_builtin_method(em, b, RecvKind::List, "OrderBy", recv, recv_expr, av, margs)?;
+                    if let Some(v) = sorted {
+                        if let Expr::Var(vn) = recv_expr { b.define(vn, v); }
+                        return Ok(Some(v));
+                    }
+                    return Ok(None);
+                }
+                "sortByDescending" if av.len() == 1 && em.kotlin => {
+                    let sorted = emit_builtin_method(em, b, RecvKind::List, "OrderBy", recv, recv_expr, av, margs)?;
+                    if let Some(v) = sorted {
+                        let r = b.builtin(B::Reversed, &[v], Ty::Unit);
+                        if let Expr::Var(vn) = recv_expr { b.define(vn, r); }
+                        return Ok(Some(r));
+                    }
+                    return Ok(None);
+                }
+                "sortWith" if av.len() == 1 && em.kotlin => {
+                    // Kotlin `MutableList.sortWith(comparator)`: in-place variant of sortedWith.
+                    let sorted = emit_builtin_method(em, b, RecvKind::List, "sortedWith", recv, recv_expr, av, margs)?;
+                    if let Some(v) = sorted {
+                        if let Expr::Var(vn) = recv_expr { b.define(vn, v); }
+                        return Ok(Some(v));
+                    }
+                    return Ok(None);
+                }
+                "retainAll" if av.len() == 1 && em.kotlin => {
+                    // Kotlin `MutableList.retainAll { pred }`: keep only elements matching pred.
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let rn = alloc::format!("__kret_r_{}", b.block_count());
+                    let on = alloc::format!("__kret_o_{}", b.block_count());
+                    b.define(&rn, recv);
+                    b.define(&on, out);
+                    b.define("__kret_i", zero);
+                    let pred = av[0];
+                    let rnc = rn.clone(); let onc = on.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__kret_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__kret_i").map_err(|e| alloc::format!("{}", e))?;
+                            let src = bb.load(&rnc).map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[src, i]);
+                            let keepv = bb.call_ind(pred, x);
+                            let keep = bb.bin(BO::Ne, keepv, zero);
+                            let cur = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.if_else_value(keep, |b2| Ok(b2.builtin(B::Append, &[cur, x], Ty::Unit)), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&onc, nx);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__kret_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let res = b.load(&on).map_err(|e| alloc::format!("{}", e))?;
+                    if let Expr::Var(vn) = recv_expr { b.define(vn, res); }
+                    return Ok(Some(res));
                 }
                 "sortedByDescending" => {
                     if av.len() != 1 { return Ok(None); }
