@@ -11479,6 +11479,44 @@ fn emit_builtin_method(
                     }
                     return Ok(None);
                 }
+                "splice" => {
+                    // JS `xs.splice(start, deleteCount[, item...])`: remove deleteCount elements at
+                    // start (negative counts from the end) and insert items in place; returns the
+                    // removed elements. Updates the receiver variable.
+                    if av.len() < 2 { return Ok(None); }
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let neg = b.bin(BO::Lt, av[0], zero);
+                    let plus = b.bin(BO::Add, n, av[0]);
+                    let st = b.if_else_value(neg, |_| Ok(plus), |_| Ok(av[0])).map_err(|e| alloc::format!("{}", e))?;
+                    let st_lt = b.bin(BO::Lt, st, zero);
+                    let st2 = b.if_else_value(st_lt, |_| Ok(zero), |_| Ok(st)).map_err(|e| alloc::format!("{}", e))?;
+                    let _ = st2;
+                    let start_c = alloc::format!("__spl_s_{}", b.block_count());
+                    let clamped = b.bin(BO::Gt, st, n);
+                    let stf = b.if_else_value(clamped, |_| Ok(n), |_| Ok(st)).map_err(|e| alloc::format!("{}", e))?;
+                    b.define(&start_c, stf);
+                    // deleteCount: negative -> 0; clamp to remaining
+                    let del0 = b.bin(BO::Lt, av[1], zero);
+                    let delc = b.if_else_value(del0, |_| Ok(zero), |_| Ok(av[1])).map_err(|e| alloc::format!("{}", e))?;
+                    let end0 = b.bin(BO::Add, stf, delc);
+                    let end_gt = b.bin(BO::Gt, end0, n);
+                    let endv = b.if_else_value(end_gt, |_| Ok(n), |_| Ok(end0)).map_err(|e| alloc::format!("{}", e))?;
+                    let end_c = alloc::format!("__spl_e_{}", b.block_count());
+                    b.define(&end_c, endv);
+                    let (pre, mid, suf) = (b.coll_op(CollOp::Slice, &[recv, zero, stf]), b.coll_op(CollOp::Slice, &[recv, stf, endv]), b.coll_op(CollOp::Slice, &[recv, endv, n]));
+                    // Replacement list: inserted items only (empty when splice only deletes).
+                    let middle = if av.len() > 2 {
+                        b.coll_op(CollOp::NewList, &av[2..])
+                    } else {
+                        b.coll_op(CollOp::NewList, &[])
+                    };
+                    let t = b.coll_op(CollOp::Concat, &[pre, middle]);
+                    let out = b.coll_op(CollOp::Concat, &[t, suf]);
+                    if let Expr::Var(v) = recv_expr { b.define(v, out); }
+                    return Ok(Some(mid));
+                }
                 "slice" => {
                     // Array/Object slice: `xs.slice(start)` / `xs.slice(start, end)` (negative
                     // indices count from the end, per JS semantics).
@@ -31328,6 +31366,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 if is_lib_class(last) && b.load(cls).is_err() && em.var_types.borrow().get(cls).is_none() {
                     return emit_expr(em, b, &Expr::Call(alloc::format!("{}.{}", cls, mname), margs.to_vec()));
                 }
+            }
+            // JS `Number.prototype.toFixed(digits)`: fixed-point formatting (via NumToStringAsFixed,
+            // lowered on every target as Value-to-string; the JS backend keeps native toFixed? here
+            // it routes through the numeric format builtin).
+            if !em.kotlin && !em.dart && mname == "toFixed" && margs.len() == 1 {
+                let rv = emit_expr(em, b, recv)?;
+                let d = emit_expr(em, b, &margs[0])?;
+                return Ok(b.builtin(easy_lang_ir::B::NumToStringAsFixed, &[rv, d], Ty::Str));
             }
             // Dart num/RegExp helpers that apply to arbitrary receiver expressions.
             if em.dart {
