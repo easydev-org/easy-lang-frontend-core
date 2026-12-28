@@ -5829,6 +5829,12 @@ fn record_var_class_inner(em: &Emitter, var: &str, rhs: &Expr) {
             em.var_types.borrow_mut().insert(var.to_string(), cls.to_string());
             return;
         }
+        // Bare standard-class construction (`Exception("msg")`, `StateError("bad")`) records the
+        // exception class so `e.toString()` can render the Dart `ClassName: message` shape.
+        if is_std_class(name) {
+            em.var_types.borrow_mut().insert(var.to_string(), name.clone());
+            return;
+        }
         // Java static factories whose result has a known JDK class (`Optional.of(...)`,
         // `Collections.emptyList()`, `Arrays.asList(...)`).
         // java.time / java.nio.file instance-method results (`d.plusDays(1)` still a LocalDate).
@@ -13716,6 +13722,10 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
                 |bb, exc| {
                     if let Some(n) = &cvar {
                         bb.define(n, exc);
+                        if em.dart {
+                            let cls = cty.clone().unwrap_or_else(|| String::from("Exception"));
+                            em.var_types.borrow_mut().insert(n.clone(), cls);
+                        }
                         // The thrown payload/message (a string for `new Exception("msg")`) is
                         // exposed as `e.Message` (C#), `e.message` (JS) or `e.getMessage()`
                         // (Java). The payload itself is the exception value for message-only
@@ -13746,7 +13756,15 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             // Erlang `throw(Value)` carries the thrown value itself (atoms are strings), so the
             // payload is preserved there; text-style throws (Java/C#/Dart) only need the tag.
             let text_style = em.host_jvm || em.host_clr || em.kotlin || em.dart;
-            let v = if text_style && matches!(b.ty_of(v0), easy_lang_ir::Ty::Str) { b.const_i64(0) } else { v0 };
+            // Dart allows throwing any object including a plain string; keep the string payload
+            // so `catch (e) { e.toString() }` sees it (Java/C#/Kotlin only throw exception objects,
+            // where the message lives in `__msg`).
+            let v = if text_style && !em.dart && matches!(b.ty_of(v0), easy_lang_ir::Ty::Str) { b.const_i64(0) } else { v0 };
+            // Erlang `try throw(AtomOrString)` keeps the thrown value; on typed targets (JVM/CLR)
+            // the payload is a string handle, so retag it as Str for `io:format("~p", [E])`.
+            let v = if em.host_jvm || em.host_clr {
+                if matches!(b.ty_of(v0), easy_lang_ir::Ty::Str) { b.as_str(v0) } else { v }
+            } else { v };
             // The tag names the thrown exception's type: a string value, a `new Type()` /
             // `Type(...)` construction, or a bare class name; else a generic "Exception".
             let tag_name: String = match e {
@@ -13961,6 +13979,22 @@ fn name_or(s: &str) -> &str { s }
 /// True for a standard library class name we know how to construct (the standard exception
 /// hierarchy plus a few ubiquitous runtime types). Lets `new IllegalArgumentException()` work
 /// without a user declaration, and `throw ValueError()` carry the right tag.
+/// Dart `Exception`/`Error` subtype `toString()` prefix (`Exception: ` / `Bad state: ` etc.).
+fn dart_exc_prefix(name: &str) -> &'static str {
+    match name {
+        "Exception" => "Exception: ",
+        "StateError" => "Bad state: ",
+        "ArgumentError" => "Invalid argument(s): ",
+        "FormatException" => "FormatException: ",
+        "UnsupportedError" => "Unsupported operation: ",
+        "RangeError" => "RangeError: ",
+        "TypeError" => "TypeError: ",
+        "AssertionError" => "Assertion failed: ",
+        "Error" => "Error: ",
+        _ => "",
+    }
+}
+
 fn is_std_class(name: &str) -> bool {
     matches!(
         name,
@@ -28549,11 +28583,21 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     // Standard exception/class construction: the first positional argument is
                     // the message (string literal or any expression); named args are ignored.
                     let pos: Vec<&Expr> = args.iter().filter(|a| !matches!(a, Expr::Call(n, _) if n == "__named")).collect();
+                    let cls_for_to_str = if em.dart { dart_exc_prefix(tyname) } else { "" };
                     if let Some(m) = pos.first() {
                         let mv = emit_expr(em, b, m)?;
-                        let obj = b.new_obj(&["__msg", "message"]);
+                        let obj = b.new_obj(&["__msg", "message", "__tostr"]);
                         b.obj_set(obj, "__msg", mv);
                         b.obj_set(obj, "message", mv);
+                        let ts = if cls_for_to_str.is_empty() {
+                            let z = b.const_str("");
+                            b.bin(BinOp::Add, z, mv)
+                        } else {
+                            let p = b.const_str(cls_for_to_str);
+                            let joined = b.bin(BinOp::Add, p, mv);
+                            joined
+                        };
+                        b.obj_set(obj, "__tostr", ts);
                         if tyname == "SQLException" {
                             let st = if pos.len() > 1 { emit_expr(em, b, pos[1])? } else { b.const_str("null") };
                             let ec = if pos.len() > 2 { emit_expr(em, b, pos[2])? } else { b.const_i64(0) };
@@ -28562,7 +28606,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         }
                         return Ok(obj);
                     }
-                    return Ok(b.new_obj(&[]));
+                    let obj = b.new_obj(&["__tostr", "__msg"]);
+                    let ts = if cls_for_to_str.is_empty() { b.const_str("") } else { b.const_str(cls_for_to_str) };
+                    b.obj_set(obj, "__tostr", ts);
+                    let z = b.const_str("");
+                    b.obj_set(obj, "__msg", z);
+                    return Ok(obj);
                 }
                 return Err(alloc::format!("demo: unknown type `{}`", tyname));
             }
@@ -29632,6 +29681,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 return Ok(b.builtin(easy_lang_ir::B::Append, &[av[0], av[1]], Ty::Unit));
             }
             if (target == "toString" || target == "ToString") && av.len() == 1 {
+                if em.dart {
+                    let a0 = &args[0];
+                    let is_exc = matches!(a0, Expr::Var(v) if matches!(em.var_types.borrow().get(v).map(|c| c.as_str()), Some(c) if is_std_class(c)))
+                        || matches!(a0, Expr::Call(n, _) if is_std_class(n.strip_prefix("__new_").unwrap_or(n)));
+                    if is_exc {
+                        let ov = emit_expr(em, b, a0)?;
+                        return Ok(b.obj_get_typed(ov, "__tostr", Ty::Str));
+                    }
+                }
                 return Ok(b.builtin(easy_lang_ir::B::Str, &[av[0]], Ty::Str));
             }
             if em.host_jvm && target == "String.valueOf" && args.len() == 1 {
@@ -30086,14 +30144,28 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 // `Exception("msg")` stores the first positional argument in `__msg` (also exposed
                 // as `message`). Named args (`cause = ...`) do not carry the message.
                 let msg_expr = args.iter().find(|a| !matches!(a, Expr::Call(n, _) if n == "__named")).cloned();
+                let cls_for_to_str = if em.dart { dart_exc_prefix(&target) } else { "" };
                 if let Some(m) = msg_expr {
                     let mv = emit_expr(em, b, &m)?;
-                    let obj = b.new_obj(&["__msg", "message"]);
+                    let obj = b.new_obj(&["__msg", "message", "__tostr"]);
                     b.obj_set(obj, "__msg", mv);
                     b.obj_set(obj, "message", mv);
+                    let ts = if cls_for_to_str.is_empty() {
+                        let z = b.const_str("");
+                        b.bin(BinOp::Add, z, mv)
+                    } else {
+                        let p = b.const_str(cls_for_to_str);
+                        b.bin(BinOp::Add, p, mv)
+                    };
+                    b.obj_set(obj, "__tostr", ts);
                     return Ok(obj);
                 }
-                return Ok(b.new_obj(&[]));
+                let obj = b.new_obj(&["__tostr", "__msg"]);
+                let ts = if cls_for_to_str.is_empty() { b.const_str("") } else { b.const_str(cls_for_to_str) };
+                b.obj_set(obj, "__tostr", ts);
+                let z = b.const_str("");
+                b.obj_set(obj, "__msg", z);
+                return Ok(obj);
             }
             // `__apply(closure_expr, args…)` — immediate invocation of a lambda literal.
             if target == "__dart_lookup_function" && args.len() >= 4 {
