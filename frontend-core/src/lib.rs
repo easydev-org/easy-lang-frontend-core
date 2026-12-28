@@ -5656,6 +5656,16 @@ fn record_var_class_inner(em: &Emitter, var: &str, rhs: &Expr) {
                 }
             }
         }
+    }
+    if em.host_clr {
+        if let Expr::Call(cn, _) = rhs {
+            if let Some(raw) = cn.strip_prefix("__new_") {
+                let a0 = raw.split('<').next().unwrap_or(raw).rsplit('.').next().unwrap_or(raw).trim_end_matches("<>").to_string();
+                if matches!(a0.as_str(), "HashSet" | "Queue" | "Stack" | "List" | "ArrayList" | "Dictionary") {
+                    em.var_types.borrow_mut().entry(var.to_string()).or_insert(a0);
+                }
+            }
+        }
         // Declared JDK types the emitter dispatches on (`Optional<T>`, `Map.Entry<K,V>`,
         // `List<...>`, `Thread`, ...): record the simple class name from the declared type text.
         if !em.var_types.borrow().contains_key(var) {
@@ -6016,7 +6026,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
                     "Optional" => return RecvKind::Unknown,
                     "StringBuilder" | "StringBuffer" => return RecvKind::StrBuilder,
                     "HashMap" | "TreeMap" | "LinkedHashMap" | "Map" | "Dict" | "Dictionary" => return RecvKind::Dict,
-                    "ArrayList" | "LinkedList" | "List" | "Vector" | "Queue" | "HashSet" | "Set" | "LinkedHashSet" | "TreeSet" | "ArrayDeque" | "Deque" => return RecvKind::List,
+                    "ArrayList" | "LinkedList" | "List" | "Vector" | "Queue" | "HashSet" | "Set" | "LinkedHashSet" | "TreeSet" | "ArrayDeque" | "Deque" | "Stack" | "PriorityQueue" => return RecvKind::List,
                     "ConcurrentHashMap" => return RecvKind::Dict,
                     "CopyOnWriteArrayList" | "CopyOnWriteArraySet" | "ConcurrentLinkedQueue" | "LinkedBlockingQueue" | "ArrayBlockingQueue" | "ConcurrentLinkedDeque" => return RecvKind::List,
                     _ => {}
@@ -6041,7 +6051,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             let ty = raw.split('<').next().unwrap_or(raw).rsplit('.').next().unwrap_or("").trim_end_matches("<>");
             match ty {
                 "StringBuilder" | "StringBuffer" => RecvKind::StrBuilder,
-                "ArrayList" | "LinkedList" | "List" | "Vector" | "Array" | "Queue" | "HashSet" | "Set" | "LinkedHashSet" | "TreeSet" | "ArrayDeque" | "Deque" => RecvKind::List,
+                "ArrayList" | "LinkedList" | "List" | "Vector" | "Array" | "Queue" | "HashSet" | "Set" | "LinkedHashSet" | "TreeSet" | "ArrayDeque" | "Deque" | "Stack" | "PriorityQueue" => RecvKind::List,
                 "HashMap" | "TreeMap" | "LinkedHashMap" | "Map" | "Dict" | "Dictionary" | "ConcurrentHashMap" => RecvKind::Dict,
                 "CopyOnWriteArrayList" | "CopyOnWriteArraySet" | "ConcurrentLinkedQueue" | "LinkedBlockingQueue" | "ArrayBlockingQueue" | "ConcurrentLinkedDeque" => RecvKind::List,
                 "emptyFlow" => RecvKind::List,
@@ -9845,7 +9855,7 @@ fn emit_builtin_method(
                     if let Expr::Var(v) = recv_expr { b.define(v, rest); }
                     return Ok(Some(elem));
                 }
-                "add" | "push" | "append" | "Add" | "push_back" | "pushBack" | "AddLast" | "addLast" | "push_front" | "pushFront" | "addFirst" => {
+                "add" | "push" | "append" | "Add" | "push_back" | "pushBack" | "AddLast" | "addLast" | "push_front" | "pushFront" | "addFirst" | "Push" | "Enqueue" => {
                     if av.len() == 2 && em.kotlin && name == "add" {
                         // Kotlin MutableList.add(index, element): insert and update the receiver var.
                         let n = b.coll_op(CollOp::Len, &[recv]);
@@ -9860,6 +9870,19 @@ fn emit_builtin_method(
                         return Ok(Some(b.const_i64(0)));
                     }
                     if av.len() != 1 { return Ok(None); }
+                    if em.host_clr && matches!(name, "Add" | "add") {
+                        // C# HashSet<T>.Add deduplicates (list-backed set); List<T>.Add pushes.
+                        let is_set = matches!(recv_expr, Expr::Var(v) if em.var_types.borrow().get(v).map(|c| c.starts_with("HashSet")).unwrap_or(false))
+                            || matches!(recv_expr, Expr::Call(n, _) if n.starts_with("__new_HashSet"));
+                        if is_set {
+                            let has = b.builtin(B::Contains, &[recv, av[0]], Ty::Bool);
+                            let z = b.const_i64(0);
+                            let absent = b.bin(BO::Eq, has, z);
+                            let out = b.if_else_value(absent, |bb2| Ok(bb2.builtin(B::Append, &[recv, av[0]], Ty::Unit)), |_| Ok(recv)).map_err(|e| alloc::format!("{}", e))?;
+                            if let Expr::Var(v) = recv_expr { b.define(v, out); }
+                            return Ok(Some(b.bin(BO::Ne, has, z)));
+                        }
+                    }
                     if matches!(name, "push_front" | "pushFront" | "addFirst") {
                         // C++ deque push_front / Kotlin addFirst: prepend and rebind the receiver var.
                         let one = b.coll_op(CollOp::NewList, &[av[0]]);
@@ -9928,6 +9951,73 @@ fn emit_builtin_method(
                     ).map_err(|e| alloc::format!("{}", e))?;
                     out = b.load("__af_out").map_err(|e| alloc::format!("{}", e))?;
                     if let Expr::Var(v) = recv_expr { b.define(v, out); }
+                    return Ok(Some(out));
+                }
+                // C# `HashSet<T>` (list-backed): Add dedups, Contains/Remove/Count work via List.
+                "Contains" | "ContainsKey" if em.host_clr && av.len() == 1 => {
+                    return Ok(Some(b.builtin(B::Contains, &[recv, av[0]], Ty::Bool)));
+                }
+                "Dequeue" | "Pop" if em.host_clr && av.is_empty() => {
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let one = b.const_i64(1);
+                    let z = b.const_i64(0);
+                    let is_stack = matches!(recv_expr, Expr::Var(v) if em.var_types.borrow().get(v).map(|c| c.starts_with("Stack")).unwrap_or(false)
+                            || em.var_type_names.get(v).map(|t| t.starts_with("Stack")).unwrap_or(false))
+                        || matches!(recv_expr, Expr::Call(n2, _) if n2.starts_with("__new_Stack"));
+                    if is_stack {
+                        // Stack<T>.Pop: remove and return the top (last element).
+                        let last = b.bin(BO::Sub, n, one);
+                        let elem = b.coll_op(CollOp::ListGet, &[recv, last]);
+                        let rest = b.coll_op(CollOp::Slice, &[recv, z, last]);
+                        if let Expr::Var(v) = recv_expr { b.define(v, rest); }
+                        return Ok(Some(elem));
+                    }
+                    let elem = b.coll_op(CollOp::ListGet, &[recv, z]);
+                    let rest = b.coll_op(CollOp::Slice, &[recv, one, n]);
+                    if let Expr::Var(v) = recv_expr { b.define(v, rest); }
+                    return Ok(Some(elem));
+                }
+                "Peek" if em.host_clr && av.is_empty() => {
+                    let is_stack = matches!(recv_expr, Expr::Var(v) if em.var_types.borrow().get(v).map(|c| c.starts_with("Stack")).unwrap_or(false)
+                            || em.var_type_names.get(v).map(|t| t.starts_with("Stack")).unwrap_or(false))
+                        || matches!(recv_expr, Expr::Call(n2, _) if n2.starts_with("__new_Stack"));
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let one = b.const_i64(1);
+                    let idx = if is_stack { b.bin(BO::Sub, n, one) } else { b.const_i64(0) };
+                    return Ok(Some(b.coll_op(CollOp::ListGet, &[recv, idx])));
+                }
+                // C# `List<T>.Find/Exists/FindIndex/FindAll/TrueForAll/ForEach` with predicates.
+                "Find" | "FindIndex" | "Exists" | "TrueForAll" | "FindAll" if em.host_clr && av.len() == 1 && matches!(margs.first(), Some(Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_))) => {
+                    let kept = emit_array_method(em, b, "filter", recv, av[0])?;
+                    let kn = b.coll_op(CollOp::Len, &[kept]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    match name {
+                        "FindAll" => return Ok(Some(kept)),
+                        "Exists" => return Ok(Some(b.bin(BO::Gt, kn, z))),
+                        "TrueForAll" => {
+                            let total = b.coll_op(CollOp::Len, &[recv]);
+                            return Ok(Some(b.bin(BO::Eq, kn, total)));
+                        }
+                        "Find" => {
+                            let first = b.coll_op(CollOp::ListGet, &[kept, z]);
+                            let gt = b.bin(BO::Gt, kn, z);
+                            let r = b.if_else_value(gt, |_| Ok(first), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?;
+                            return Ok(Some(r));
+                        }
+                        _ => {
+                            // FindIndex: first index satisfying pred, else -1.
+                            let neg = b.const_i64(-1);
+                            let total = b.coll_op(CollOp::Len, &[recv]);
+                            let diff = b.bin(BO::Sub, total, kn);
+                            let gt = b.bin(BO::Gt, kn, z);
+                            let r = b.if_else_value(gt, |_| Ok(diff), |_| Ok(neg)).map_err(|e| alloc::format!("{}", e))?;
+                            return Ok(Some(r));
+                        }
+                    }
+                }
+                "ForEach" if em.host_clr && av.len() == 1 && matches!(margs.first(), Some(Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_))) => {
+                    let out = emit_array_method(em, b, "forEach", recv, av[0])?;
                     return Ok(Some(out));
                 }
                 "remove" | "Remove" => {
@@ -28002,6 +28092,9 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         let owner = "class [mscorlib]System.Collections.ArrayList";
                         let sym = clr_sym_new(owner, "()void");
                         return Ok(b.call_extern(&sym, &[], Ty::Unit));
+                    }
+                    if matches!(tyname, "HashSet" | "Queue" | "Stack") {
+                        return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[]));
                     }
                 }
                 if matches!(tyname, "Map" | "WeakMap" | "Set" | "mutableMapOf" | "mapOf" | "hashMapOf" | "linkedMapOf") && (!em.host_jvm || em.kotlin) && !em.host_clr {
