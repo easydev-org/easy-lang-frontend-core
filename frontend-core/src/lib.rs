@@ -24375,7 +24375,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     Some(a) => { let ln = emit_expr(em, b, a)?; b.bin(BinOp::Add, st, ln) }
                     None => n,
                 };
-                return Ok(b.coll_op(easy_lang_ir::CollOp::Slice, &[sv, st, end]));
+                return Ok(b.coll_op_ty(easy_lang_ir::CollOp::Slice, &[sv, st, end], Ty::Str));
             }
             if name == "string:left" && args.len() == 2 {
                 let sv = emit_expr(em, b, &args[0])?;
@@ -29515,10 +29515,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // `s.substring(a, b)` (Java: [a, b)) / `s.Substring(a, len)` — normalize to slice.
             if (target == "substring" || target == "Substring" || target == "slice" || target == "substr") && (av.len() == 2 || av.len() == 3) {
                 if av.len() == 2 {
-                    return Ok(b.coll_op(easy_lang_ir::CollOp::Slice, &[av[0], av[1], av[1]]));
+                    return Ok(b.coll_op_ty(easy_lang_ir::CollOp::Slice, &[av[0], av[1], av[1]], Ty::Str));
                 }
                 let end = b.bin(BinOp::Add, av[1], av[2]);
-                return Ok(b.coll_op(easy_lang_ir::CollOp::Slice, &[av[0], av[1], end]));
+                return Ok(b.coll_op_ty(easy_lang_ir::CollOp::Slice, &[av[0], av[1], end], Ty::Str));
             }
             // `a.equals(b)` (Java) / `a.Equals(b)` (C#) -> string equality; `equalsIgnoreCase`.
             if (target == "equals" || target == "Equals") && av.len() == 2 {
