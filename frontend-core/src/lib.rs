@@ -5175,6 +5175,7 @@ fn record_dart_type(em: &Emitter, var: &str, rhs: &Expr) {
             "Directory.systemTemp" | "Directory.systemTemp.createTempSync" | "Directory.systemTemp.createTemp" => Some("Directory"),
             "Stopwatch" => Some("Stopwatch"),
             "LineSplitter" => Some("LineSplitter"),
+            "BytesBuilder" | "__new_BytesBuilder" => Some("BytesBuilder"),
             "Uint8List" | "Int8List" | "Uint16List" | "Int16List" | "Uint32List" | "Int32List" | "Uint64List" | "Int64List" | "Float32List" | "Float64List" | "ByteData" => Some(match n.as_str() {
                 "Uint8List" => "Uint8List", "Int8List" => "Int8List", "Uint16List" => "Uint16List",
                 "Int16List" => "Int16List", "Uint32List" => "Uint32List", "Int32List" => "Int32List",
@@ -6072,6 +6073,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
         Expr::Field(_, f) => match f.as_str() {
             "instanceMembers" => RecvKind::Dict,
             "keys" | "values" | "reversed" | "entries" => RecvKind::List,
+            "runes" | "codeUnits" if em.dart => RecvKind::List,
             "stdout" | "stderr" => RecvKind::Str,
             _ => RecvKind::Unknown,
         },
@@ -9670,12 +9672,12 @@ fn emit_builtin_method(
                     if av.len() == 1 {
                         // substring(start) / Substring(start): to end of string.
                         let n = b.coll_op(CollOp::Len, &[recv]);
-                        return Ok(Some(b.coll_op(CollOp::Slice, &[recv, av[0], n])));
+                        return Ok(Some(b.coll_op_ty(CollOp::Slice, &[recv, av[0], n], Ty::Str)));
                     }
                     if av.len() == 2 {
                         // Java/Kotlin/Dart `substring(start, end)` (exclusive end); C# `Substring(start, len)`.
                         let end = if em.host_clr && !em.dart { b.bin(BO::Add, av[0], av[1]) } else { av[1] };
-                        return Ok(Some(b.coll_op(CollOp::Slice, &[recv, av[0], end])));
+                        return Ok(Some(b.coll_op_ty(CollOp::Slice, &[recv, av[0], end], Ty::Str)));
                     }
                     return Ok(None);
                 }
@@ -9721,9 +9723,17 @@ fn emit_builtin_method(
                     }
                     return Ok(None);
                 }
-                "indexOf" | "find" => {
+                "indexOf" | "find" | "IndexOf" | "Find" => {
                     if av.len() != 1 { return Ok(None); }
-                    return Ok(Some(b.builtin(B::Find, &[recv, av[0]], Ty::I64)));
+                    // Kotlin `s.indexOf('c')`: a Char argument is a code point int; search its
+                    // one-character string form.
+                    let needle = if em.kotlin && !expr_is_str(em, &margs[0]) && matches!(margs[0], Expr::Int(_)) {
+                        b.builtin(B::StrFromCharCode, &[av[0]], Ty::Str)
+                    } else { av[0] };
+                    let has = b.builtin(B::Contains, &[recv, needle], Ty::Bool);
+                    let idx = b.builtin(B::Find, &[recv, needle], Ty::I64);
+                    let neg = b.const_i64(-1);
+                    return Ok(Some(b.if_else_value(has, |_| Ok(idx), |_| Ok(neg)).map_err(|e| alloc::format!("{}", e))?));
                 }
                 "contains" | "Contains" | "startsWith" | "StartsWith" | "endsWith" | "EndsWith" | "hasPrefix" | "hasSuffix" | "includes" => {
                     if av.len() != 1 { return Ok(None); }
@@ -13306,6 +13316,10 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             if matches!(dt, Some(Ty::I32)) {
                 em.int_vars.borrow_mut().insert(n.clone());
                 v = b.as_i32(v);
+            }
+            // Floating-point declarations: remember the variable so casts/conversions see F64.
+            if matches!(dt, Some(Ty::F64 | Ty::F32)) || matches!(b.ty_of(v), Ty::F64 | Ty::F32) {
+                em.var_prim.borrow_mut().insert(n.clone(), String::from("f64"));
             }
             b.define(n, v);
             // `new T[n]` -> record the length expression so indexing uses O(1) bounded array
@@ -16998,6 +17012,9 @@ fn emit_dart_call(em: &Emitter, b: &mut FnBuilder, name: &str, args: &[Expr]) ->
         return Ok(Some(b.coll_op(CollOp::NewList, &[one, z])));
     }
     // ---- dart:typed_data (list-backed typed buffers; Uint8List stores byte-masked ints) ----
+    if name == "BytesBuilder" || name == "__new_BytesBuilder" {
+        return Ok(Some(b.coll_op(CollOp::NewList, &[])));
+    }
     if matches!(name, "Uint8List" | "Int8List" | "Uint16List" | "Int16List" | "Uint32List" | "Int32List" | "Uint64List" | "Int64List" | "Float32List" | "Float64List" | "ByteData") {
         let zero = b.const_i64(0);
         let elem = if name == "Float32List" || name == "Float64List" { b.const_f64(0.0) } else { zero };
@@ -17368,6 +17385,79 @@ fn dart_is_proc_stream(em: &Emitter, e: &Expr) -> bool {
 
 fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, margs: &[Expr]) -> Result<Option<u32>, String> {
     use easy_lang_ir::{B, BinOp as BO, CollOp};
+    if em.dart && matches!(mname, "toStringAsPrecision" | "toStringAsExponential") && !dart_bigint_expr(em, recv) {
+        let rv = emit_expr(em, b, recv)?;
+        let d = if margs.len() == 1 { emit_expr(em, b, &margs[0])? } else { b.const_i64(0) };
+        let op = if mname == "toStringAsPrecision" { easy_lang_ir::B::NumToStringAsPrecision } else { easy_lang_ir::B::NumToStringAsExponential };
+        return Ok(Some(b.builtin(op, &[rv, d], Ty::Str)));
+    }
+    if em.dart && mname == "toStringAsFixed" && margs.len() == 1 && !dart_bigint_expr(em, recv) {
+        let rv = emit_expr(em, b, recv)?;
+        let d = emit_expr(em, b, &margs[0])?;
+        return Ok(Some(b.builtin(easy_lang_ir::B::NumToStringAsFixed, &[rv, d], Ty::Str)));
+    }
+    if em.dart && mname == "toInt" && margs.is_empty() && !dart_bigint_expr(em, recv) {
+        let rv = emit_expr(em, b, recv)?;
+        return Ok(Some(b.builtin(easy_lang_ir::B::NumTrunc, &[rv], Ty::I64)));
+    }
+    if em.dart && mname == "gcd" && margs.len() == 1 && !dart_bigint_expr(em, recv) {
+        // Dart `int.gcd(other)`: Euclid's algorithm (non-negative result).
+        let a = emit_expr(em, b, recv)?;
+        let c0 = emit_expr(em, b, &margs[0])?;
+        let zero = b.const_i64(0);
+        let la = b.bin(BO::Lt, a, zero);
+        let na = b.neg(a);
+        let abs_a = b.if_else_value(la, |_| Ok(na), |_| Ok(a)).map_err(|e| alloc::format!("{}", e))?;
+        let lc = b.bin(BO::Lt, c0, zero);
+        let nc = b.neg(c0);
+        let abs_c = b.if_else_value(lc, |_| Ok(nc), |_| Ok(c0)).map_err(|e| alloc::format!("{}", e))?;
+        let an = alloc::format!("__gcd_a_{}", b.block_count());
+        let bn = alloc::format!("__gcd_b_{}", b.block_count());
+        b.define(&an, abs_a);
+        b.define(&bn, abs_c);
+        let ac = an.clone(); let bc = bn.clone();
+        b.while_loop(
+            |bb| { let bv = bb.load(&bc).map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Ne, bv, zero)) },
+            |bb| {
+                let av = bb.load(&ac).map_err(|e| alloc::format!("{}", e))?;
+                let bv = bb.load(&bc).map_err(|e| alloc::format!("{}", e))?;
+                let rem = bb.bin(BO::Mod, av, bv);
+                bb.define(&ac, bv);
+                bb.define(&bc, rem);
+                Ok(())
+            },
+        ).map_err(|e| alloc::format!("{}", e))?;
+        return b.load(&an).map_err(|e| alloc::format!("{}", e)).map(Some);
+    }
+    if em.dart && (mname == "codeUnits" || mname == "runes") && margs.is_empty() {
+        // UTF-16 code unit / rune code point list of a string (bounded loop over chars).
+        let sv = emit_expr(em, b, recv)?;
+        let n = b.coll_op(CollOp::Len, &[sv]);
+        let zero = b.const_i64(0);
+        let one = b.const_i64(1);
+        let out = b.coll_op(CollOp::NewList, &[]);
+        let on = alloc::format!("__cu_o_{}", b.block_count());
+        b.define(&on, out);
+        let onc = on.clone();
+        b.define("__cu_i", zero);
+        let sn = alloc::format!("__cu_s_{}", b.block_count());
+        b.define(&sn, sv);
+        b.while_loop(
+            |bb| { let i = bb.load("__cu_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+            |bb| {
+                let i = bb.load("__cu_i").map_err(|e| alloc::format!("{}", e))?;
+                let svv = bb.load(&sn).map_err(|e| alloc::format!("{}", e))?;
+                let code = bb.builtin(easy_lang_ir::B::StrCharCodeAt, &[svv, i], Ty::I64);
+                let cur = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                let nx = bb.builtin(easy_lang_ir::B::Append, &[cur, code], Ty::Unit);
+                bb.define(&onc, nx);
+                let i2 = bb.bin(BO::Add, i, one);
+                bb.define("__cu_i", i2);
+                Ok(())
+            },
+        ).map_err(|e| alloc::format!("{}", e))?;
+        return b.load(&on).map_err(|e| alloc::format!("{}", e)).map(Some);
+    }
     if em.dart && mname == "codeUnitAt" && margs.len() == 1 {
         // Dart `'abc'.codeUnitAt(i)` -> UTF-16 code unit of the character at i (byte of the
         // string's byte sequence for ASCII input).
@@ -18391,6 +18481,54 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
                 }
             }
             if mname == "buffer" && margs.is_empty() { return Ok(Some(rv)); }
+            return Ok(None);
+        }
+        "BytesBuilder" => {
+            let rv = emit_expr(em, b, recv)?;
+            if mname == "add" && margs.len() == 1 {
+                let xs = emit_expr(em, b, &margs[0])?;
+                let n = b.coll_op(CollOp::Len, &[xs]);
+                let z = b.const_i64(0);
+                let one = b.const_i64(1);
+                let an = alloc::format!("__bba_a_{}", b.block_count());
+                b.define(&an, xs);
+                b.define("__bba_i", z);
+                let ac = an.clone();
+                b.while_loop(
+                    |bb| { let i = bb.load("__bba_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__bba_i").map_err(|e| alloc::format!("{}", e))?;
+                        let sv = bb.load(&ac).map_err(|e| alloc::format!("{}", e))?;
+                        let v = bb.coll_op(CollOp::ListGet, &[sv, i]);
+                        bb.builtin(B::Append, &[rv, v], Ty::Unit);
+                        let i2 = bb.bin(BO::Add, i, one);
+                        bb.define("__bba_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(Some(rv));
+            }
+            if mname == "addByte" && margs.len() == 1 {
+                let v = emit_expr(em, b, &margs[0])?;
+                let m = b.const_i64(255);
+                let vv = b.bin(BO::BitAnd, v, m);
+                b.builtin(B::Append, &[rv, vv], Ty::Unit);
+                return Ok(Some(rv));
+            }
+            if mname == "clear" && margs.is_empty() {
+                if let Expr::Var(v) = recv {
+                    let empty = b.coll_op(CollOp::NewList, &[]);
+                    b.define(v, empty);
+                    return Ok(Some(empty));
+                }
+                return Ok(Some(rv));
+            }
+            if mname == "toBytes" && margs.is_empty() {
+                return Ok(Some(rv));
+            }
+            if mname == "length" && margs.is_empty() {
+                return Ok(Some(b.coll_op(CollOp::Len, &[rv])));
+            }
             return Ok(None);
         }
         "StringBuffer" => {
@@ -26776,12 +26914,16 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 if target == "f64" {
                     return Ok(b.trunc_i32(v));
                 }
-                // `(int) d` from a double: truncate toward zero via a helper builtin `__f2i`.
-                if matches!(args[1], Expr::Float(_)) || matches!(args[1], Expr::Bin(_, _, _) if true) {
-                    // Best effort: the emitter's Bin on a float yields F64; use F64->I64 conversion
-                    // via B::FloorDiv? Simpler: treat as identity when not statically float.
+                // `(int) d` where `d` is a floating-point value: truncate toward zero. Detection:
+                // a float-typed register, a float literal, or a variable declared `double`/`float`.
+                let is_float = matches!(b.ty_of(v), Ty::F64 | Ty::F32)
+                    || matches!(&args[1], Expr::Float(_))
+                    || matches!(&args[1], Expr::Var(vn) if matches!(em.var_type_names.get(vn).map(|t| t.as_str()), Some("double" | "float" | "Double" | "Float"))
+                        || em.var_prim.borrow().get(vn).map(|t| t == "f64").unwrap_or(false))
+                    || matches!(&args[1], Expr::Bin(BinOp::Div, _, _) if em.dart || em.kotlin);
+                if target == "i64" && is_float {
+                    return Ok(b.builtin(easy_lang_ir::B::NumTrunc, &[v], Ty::I64));
                 }
-                let _ = v;
                 return Ok(v);
             }
             // Runtime-dispatched `.join()` / `.start()` / `.isAlive` on a Kotlin value: a real
@@ -30416,6 +30558,13 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // ---- Kotlin runtime shims: AtomicInteger/Boolean/Reference, Lazy.value, Thread.join,
             //      CoroutineDispatcher.close, CoroutineName.name ----------
             if em.kotlin {
+                // Kotlin `d.toInt()` on a floating-point value truncates toward zero.
+                if mname == "toInt" && margs.is_empty() && !dart_bigint_expr(em, recv) && !expr_is_str(em, recv)
+                    && !matches!(&**recv, Expr::Str(_)) && recv_kind_of(em, recv) != RecvKind::Str
+                    && !matches!(&**recv, Expr::Var(v) if em.kotlin_atomic_vars.borrow().contains(v)) {
+                    let rv = emit_expr(em, b, recv)?;
+                    return Ok(b.builtin(easy_lang_ir::B::NumTrunc, &[rv], Ty::I64));
+                }
                 if is_kotlin_atomic(em, recv) {
                     // AtomicInteger/Long/Boolean/Reference: linearizable read-modify-write
                     // (B::KtAtomicOp) so concurrent host OS threads observe consistent values.
@@ -32493,6 +32642,35 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
         }
         Expr::Field(a, fname) => {
+            // Dart `'abc'.codeUnits` / `'abc'.runes`: code point list of a string.
+            if em.dart && (fname == "codeUnits" || fname == "runes") {
+                let sv = emit_expr(em, b, a)?;
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[sv]);
+                let z = b.const_i64(0);
+                let one = b.const_i64(1);
+                let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                let on = alloc::format!("__cut_o_{}", b.block_count());
+                let sn = alloc::format!("__cut_s_{}", b.block_count());
+                b.define(&on, out);
+                b.define(&sn, sv);
+                b.define("__cut_i", z);
+                let onc = on.clone(); let snc = sn.clone();
+                b.while_loop(
+                    |bb| { let i = bb.load("__cut_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__cut_i").map_err(|e| alloc::format!("{}", e))?;
+                        let s2 = bb.load(&snc).map_err(|e| alloc::format!("{}", e))?;
+                        let code = bb.builtin(easy_lang_ir::B::StrCharCodeAt, &[s2, i], Ty::I64);
+                        let cur = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                        let nx = bb.builtin(easy_lang_ir::B::Append, &[cur, code], Ty::Unit);
+                        bb.define(&onc, nx);
+                        let i2 = bb.bin(BinOp::Add, i, one);
+                        bb.define("__cut_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return b.load(&on).map_err(|e| alloc::format!("{}", e));
+            }
             // Kotlin/Java enum instance property syntax without parens: `c.name` / `c.ordinal`
             // on an enum-typed receiver lower to the generated `name()`/`ordinal()` methods.
             if matches!(fname.as_str(), "name" | "ordinal") && !em.enums.is_empty() {
@@ -33302,6 +33480,19 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     "hashCode" => return Ok(rv),
                     _ => {}
                 }
+            }
+            // Dart `num.sign` (-1/0/1) and `num.isNegative` properties (non-BigInt receiver).
+            if em.dart && !dart_bigint_expr(em, a) && matches!(fname.as_str(), "sign" | "isNegative") {
+                let z = b.const_i64(0);
+                let one = b.const_i64(1);
+                let neg1 = b.const_i64(-1);
+                if fname == "isNegative" {
+                    return Ok(b.bin(BinOp::Lt, av, z));
+                }
+                let is_neg = b.bin(BinOp::Lt, av, z);
+                let is_zero = b.bin(BinOp::Eq, av, z);
+                let inner = b.if_else_value(is_zero, |_| Ok(z), |_| Ok(one)).map_err(|e| alloc::format!("{}", e))?;
+                return b.if_else_value(is_neg, |_| Ok(neg1), |_| Ok(inner)).map_err(|e| alloc::format!("{}", e));
             }
             // Dart `int.isEven` / `isOdd` properties.
             if em.dart && matches!(fname.as_str(), "isEven" | "isOdd") {

@@ -188,6 +188,17 @@ fn tokenize_with(src: &str, interp: bool, dart_single: bool) -> Result<Vec<Tk>, 
             while i < b.len() && b[i].is_ascii_digit() { i += 1; }
             let mut real = false;
             if i < b.len() && b[i] == b'.' && i + 1 < b.len() && b[i + 1].is_ascii_digit() { real = true; i += 1; while i < b.len() && b[i].is_ascii_digit() { i += 1; } }
+            // Scientific notation: `1.5e-3`, `2E10`, `1e+5` (Java/C#/Dart/JS literals).
+            if i < b.len() && matches!(b[i], b'e' | b'E') {
+                let mut j = i + 1;
+                if j < b.len() && matches!(b[j], b'+' | b'-') { j += 1; }
+                if j < b.len() && b[j].is_ascii_digit() {
+                    j += 1;
+                    while j < b.len() && b[j].is_ascii_digit() { j += 1; }
+                    real = true;
+                    i = j;
+                }
+            }
             let txt = core::str::from_utf8(&b[s..i]).map_err(|_| "utf8")?;
             // Java/C# numeric suffixes: long `L`/`l`, float `f`/`F`, double `d`/`D`.
             if i < b.len() && matches!(b[i], b'L' | b'l' | b'f' | b'F' | b'd' | b'D') && !real {
