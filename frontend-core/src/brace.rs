@@ -4406,7 +4406,8 @@ impl P {
                     self.i += 3;
                     let inner = self.unary()?;
                     let ty = match w.as_str() {
-                        "int" | "char" | "short" | "byte" => "i64",
+                        "int" | "short" | "byte" => "i64",
+                        "char" => "char",
                         "double" | "float" => "f64",
                         _ => "any",
                     };

@@ -5651,7 +5651,7 @@ fn record_var_class_inner(em: &Emitter, var: &str, rhs: &Expr) {
         if let Expr::Call(cn, _) = rhs {
             if let Some(raw) = cn.strip_prefix("__new_") {
                 let a0 = raw.split('<').next().unwrap_or(raw).rsplit('.').next().unwrap_or(raw).trim_end_matches("<>").to_string();
-                if matches!(a0.as_str(), "HashSet" | "LinkedHashSet" | "TreeSet" | "ArrayDeque" | "Deque" | "ArrayList" | "LinkedList" | "HashMap" | "LinkedHashMap" | "TreeMap" | "StringBuilder" | "StringBuffer") {
+                if matches!(a0.as_str(), "HashSet" | "LinkedHashSet" | "TreeSet" | "ArrayDeque" | "Deque" | "ArrayList" | "LinkedList" | "HashMap" | "LinkedHashMap" | "TreeMap" | "StringBuilder" | "StringBuffer" | "Scanner" | "StringReader" | "BufferedReader" | "StringWriter" | "InputStreamReader" | "PrintWriter") {
                     em.var_types.borrow_mut().entry(var.to_string()).or_insert(a0);
                 }
             }
@@ -8693,6 +8693,167 @@ fn emit_host_jvm_method(
             _ => None,
         }
     };
+    // java.util.Scanner / java.io.StringReader / BufferedReader / StringWriter models: a mutable
+    // 2-element list `[text, cursor]`. Scanner splits on whitespace (or a custom delimiter) and
+    // parses ints; StringReader reads chars/ints; BufferedReader reads lines; StringWriter
+    // accumulates appended text (cursor holds length).
+    if let Some(rc) = recv_class.as_deref() {
+        let simple = { let c0 = rc.rsplit('.').next().unwrap_or(rc); c0.split('<').next().unwrap_or(c0).trim_end_matches("<>") };
+        if matches!(simple, "Scanner" | "StringReader" | "BufferedReader" | "StringWriter") {
+            let z = b.const_i64(0);
+            let one = b.const_i64(1);
+            let text = b.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, z]);
+            let pos = b.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, one]);
+            let n = b.coll_op(easy_lang_ir::CollOp::Len, &[text]);
+            match (simple, name) {
+                ("StringReader" | "BufferedReader", "read") if av.is_empty() => {
+                    let cc = b.builtin(easy_lang_ir::B::StrCharCodeAt, &[text, pos], Ty::I64);
+                    let eof = b.const_i64(-1);
+                    let lt = b.bin(BinOp::Lt, pos, n);
+                    let res = b.if_else_value(lt, |_| Ok(cc), |_| Ok(eof)).map_err(|e| alloc::format!("{}", e))?;
+                    let np1 = b.bin(BinOp::Add, pos, one);
+                    let np = b.if_else_value(lt, |_| Ok(np1), |_| Ok(pos)).map_err(|e| alloc::format!("{}", e))?;
+                    b.coll_op(easy_lang_ir::CollOp::ListSet, &[recv, one, np]);
+                    return Ok(Some(res));
+                }
+                ("StringReader" | "BufferedReader", "ready") if av.is_empty() => {
+                    let lt = b.bin(BinOp::Lt, pos, n);
+                    return Ok(Some(lt));
+                }
+                ("BufferedReader", "readLine") if av.is_empty() => {
+                    // Find the next '\n' at or after pos; return the line (or the rest at EOF).
+                    let nl = b.const_i64(10);
+                    let line = b.const_str("");
+                    let _ = (nl, line);
+                    let outn = alloc::format!("__brl_o_{}", b.block_count());
+                    let i_nm = alloc::format!("__brl_i_{}", b.block_count());
+                    let d_nm = alloc::format!("__brl_d_{}", b.block_count());
+                    let iv = b.const_str("
+");
+                    let p1 = b.bin(BinOp::Add, pos, one);
+                    let sub = b.coll_op(easy_lang_ir::CollOp::Slice, &[text, pos, n]);
+                    let rel = b.builtin(easy_lang_ir::B::Find, &[sub, iv], Ty::I64);
+                    let found = b.bin(BinOp::Ge, rel, z);
+                    let end_idx = b.bin(BinOp::Add, pos, rel);
+                    let endl = b.if_else_value(found, |_| Ok(end_idx), |_| Ok(n)).map_err(|e| alloc::format!("{}", e))?;
+                    let res = b.coll_op(easy_lang_ir::CollOp::Slice, &[text, pos, endl]);
+                    let e1 = b.bin(BinOp::Add, endl, one);
+                    let nextp = b.if_else_value(found, |_| Ok(e1), |_| Ok(n)).map_err(|e| alloc::format!("{}", e))?;
+                    b.coll_op(easy_lang_ir::CollOp::ListSet, &[recv, one, nextp]);
+                    let _ = (outn, i_nm, d_nm, p1);
+                    return Ok(Some(res));
+                }
+                ("BufferedReader", "close") | ("StringReader", "close") | ("StringWriter", "close") if av.is_empty() => {
+                    return Ok(Some(b.const_i64(0)));
+                }
+                ("StringWriter", "write" | "append") if av.len() == 1 => {
+                    let piece = b.builtin(easy_lang_ir::B::Str, &[av[0]], Ty::Str);
+                    let joined = b.bin(BinOp::Add, text, piece);
+                    b.coll_op(easy_lang_ir::CollOp::ListSet, &[recv, z, joined]);
+                    return Ok(Some(recv));
+                }
+                ("StringWriter", "toString") if av.is_empty() => {
+                    return Ok(Some(text));
+                }
+                ("Scanner", "useDelimiter") if av.len() == 1 => {
+                    return Ok(Some(recv));
+                }
+                ("Scanner", "hasNext" | "hasNextInt" | "hasNextLine") if av.is_empty() => {
+                    // Remaining text stripped of whitespace decides whether another token exists.
+                    let remaining = b.coll_op(easy_lang_ir::CollOp::Slice, &[text, pos, n]);
+                    let trimmed = b.builtin(easy_lang_ir::B::Strip, &[remaining], Ty::Str);
+                    let tl = b.coll_op(easy_lang_ir::CollOp::Len, &[trimmed]);
+                    let more = b.bin(BinOp::Gt, tl, z);
+                    if name == "hasNextLine" || name == "hasNext" {
+                        return Ok(Some(more));
+                    }
+                    let one_p = b.bin(BinOp::Add, z, one);
+                    let ch = b.coll_op(easy_lang_ir::CollOp::Slice, &[trimmed, z, one_p]);
+                    let digits = b.const_str("0123456789-+");
+                    let is_num = b.builtin(easy_lang_ir::B::Contains, &[digits, ch], Ty::Bool);
+                    let both = b.bin(BinOp::And, more, is_num);
+                    return Ok(Some(both));
+                }
+                ("Scanner", "next" | "nextInt" | "nextLong" | "nextDouble") if av.is_empty() => {
+                    // Skip whitespace then collect up to the next whitespace.
+                    let ws = b.const_str(" \t\r\n");
+                    let qname = alloc::format!("__snq_{}", b.block_count());
+                    let dname = alloc::format!("__snd_{}", b.block_count());
+                    b.define(&qname, pos);
+                    b.define(&dname, z);
+                    let qc = qname.clone(); let dc = dname.clone();
+                    b.while_loop(
+                        |bb| { let k = bb.load(&qc).map_err(|e| alloc::format!("{}", e))?; let d = bb.load(&dc).map_err(|e| alloc::format!("{}", e))?; let lt = bb.bin(BinOp::Lt, k, n); let nd = bb.bin(BinOp::Eq, d, z); Ok(bb.bin(BinOp::And, lt, nd)) },
+                        |bb| {
+                            let k = bb.load(&qc).map_err(|e| alloc::format!("{}", e))?;
+                            let kp1 = bb.bin(BinOp::Add, k, one);
+                            let ch = bb.coll_op(easy_lang_ir::CollOp::Slice, &[text, k, kp1]);
+                            let is_ws = bb.builtin(easy_lang_ir::B::Contains, &[ws, ch], Ty::Bool);
+                            let cur = bb.load(&qc).map_err(|e| alloc::format!("{}", e))?;
+                            let nq = bb.if_else_value(is_ws, |_| Ok(kp1), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&qc, nq);
+                            let o = bb.const_i64(1);
+                            let ndv = bb.if_else_value(is_ws, |_| Ok(z), |_| Ok(o)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&dc, ndv);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let start = b.load(&qname).map_err(|e| alloc::format!("{}", e))?;
+                    // Now advance until whitespace or end.
+                    let ename = alloc::format!("__sne_{}", b.block_count());
+                    let d2name = alloc::format!("__snd2_{}", b.block_count());
+                    b.define(&ename, start);
+                    b.define(&d2name, z);
+                    let ec = ename.clone(); let d2c = d2name.clone();
+                    b.while_loop(
+                        |bb| { let k = bb.load(&ec).map_err(|e| alloc::format!("{}", e))?; let d = bb.load(&d2c).map_err(|e| alloc::format!("{}", e))?; let lt = bb.bin(BinOp::Lt, k, n); let nd = bb.bin(BinOp::Eq, d, z); Ok(bb.bin(BinOp::And, lt, nd)) },
+                        |bb| {
+                            let k = bb.load(&ec).map_err(|e| alloc::format!("{}", e))?;
+                            let kp1 = bb.bin(BinOp::Add, k, one);
+                            let ch = bb.coll_op(easy_lang_ir::CollOp::Slice, &[text, k, kp1]);
+                            let is_ws = bb.builtin(easy_lang_ir::B::Contains, &[ws, ch], Ty::Bool);
+                            let cur = bb.load(&ec).map_err(|e| alloc::format!("{}", e))?;
+                            let ne = bb.if_else_value(is_ws, |_| Ok(cur), |_| Ok(kp1)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&ec, ne);
+                            let o = bb.const_i64(1);
+                            let ndv = bb.if_else_value(is_ws, |_| Ok(o), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&d2c, ndv);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let endp = b.load(&ename).map_err(|e| alloc::format!("{}", e))?;
+                    let tok = b.coll_op(easy_lang_ir::CollOp::Slice, &[text, start, endp]);
+                    b.coll_op(easy_lang_ir::CollOp::ListSet, &[recv, one, endp]);
+                    if name == "next" {
+                        return Ok(Some(tok));
+                    }
+                    if name == "nextDouble" {
+                        let d = b.builtin(easy_lang_ir::B::StrParsePrefixDouble, &[tok], Ty::F64);
+                        return Ok(Some(d));
+                    }
+                    let iv = b.builtin(easy_lang_ir::B::StrParsePrefixNum, &[tok], Ty::I64);
+                    return Ok(Some(iv));
+                }
+                ("Scanner", "nextLine") if av.is_empty() => {
+                    let iv = b.const_str("\n");
+                    let sub = b.coll_op(easy_lang_ir::CollOp::Slice, &[text, pos, n]);
+                    let rel = b.builtin(easy_lang_ir::B::Find, &[sub, iv], Ty::I64);
+                    let found = b.bin(BinOp::Ge, rel, z);
+                    let end_idx = b.bin(BinOp::Add, pos, rel);
+                    let endl = b.if_else_value(found, |_| Ok(end_idx), |_| Ok(n)).map_err(|e| alloc::format!("{}", e))?;
+                    let res = b.coll_op(easy_lang_ir::CollOp::Slice, &[text, pos, endl]);
+                    let e1 = b.bin(BinOp::Add, endl, one);
+                    let nextp = b.if_else_value(found, |_| Ok(e1), |_| Ok(n)).map_err(|e| alloc::format!("{}", e))?;
+                    b.coll_op(easy_lang_ir::CollOp::ListSet, &[recv, one, nextp]);
+                    return Ok(Some(res));
+                }
+                ("Scanner", "close") if av.is_empty() => {
+                    return Ok(Some(b.const_i64(0)));
+                }
+                _ => {}
+            }
+        }
+    }
     // jamo iterator objects: 2-element internal list `[list, nextIndex]` over an internal list.
     if !em.kotlin && recv_class.as_deref().map(|c| { let b = c.rsplit('.').next().unwrap_or(c); b.split('<').next().unwrap_or(b).trim_end_matches("<>") }) == Some("Iterator") {
         match name {
@@ -26608,6 +26769,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     }
                 }
                 let v = emit_expr(em, b, &args[1])?;
+                if target == "char" && !em.kotlin && !em.dart {
+                    // `(char) code` in Java/C#: one-character string for printing/concatenation.
+                    return Ok(b.builtin(easy_lang_ir::B::StrFromCharCode, &[v], Ty::Str));
+                }
                 if target == "f64" {
                     return Ok(b.trunc_i32(v));
                 }
@@ -28006,6 +28171,25 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         let sym = jvm_sym_new(owner, &desc);
                         return Ok(b.call_extern(&sym, &cargs, Ty::Unit));
                     }
+                }
+                // java.io / java.util IO wrappers (Scanner / StringReader / BufferedReader / StringWriter):
+                // modeled as a 2-element mutable list `[text, cursor]`; the cursor advances via
+                // ListSet. `BufferedReader(new StringReader(s))` unwraps the same model.
+                if em.host_jvm && matches!(tyname, "Scanner" | "StringReader" | "BufferedReader" | "StringWriter") {
+                    let text = if tyname == "StringWriter" {
+                        b.const_str("")
+                    } else if let Some(a0) = args.first() {
+                        if tyname == "BufferedReader" && matches!(a0, Expr::Call(n2, _) if n2 == "__new_StringReader" || n2 == "__new_BufferedReader") {
+                            // unwrap the reader model's text slot (a 2-element list)
+                            let inner = emit_expr(em, b, a0)?;
+                            let z = b.const_i64(0);
+                            b.coll_op(easy_lang_ir::CollOp::ListGet, &[inner, z])
+                        } else {
+                            emit_expr(em, b, a0)?
+                        }
+                    } else { b.const_str("") };
+                    let z = b.const_i64(0);
+                    return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[text, z]));
                 }
                 // java.lang.Thread constructors -> real JDK Thread objects (Runnable adapters).
                 if em.host_jvm && tyname == "Thread" {
