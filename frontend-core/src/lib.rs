@@ -5656,16 +5656,6 @@ fn record_var_class_inner(em: &Emitter, var: &str, rhs: &Expr) {
                 }
             }
         }
-    }
-    if em.host_clr {
-        if let Expr::Call(cn, _) = rhs {
-            if let Some(raw) = cn.strip_prefix("__new_") {
-                let a0 = raw.split('<').next().unwrap_or(raw).rsplit('.').next().unwrap_or(raw).trim_end_matches("<>").to_string();
-                if matches!(a0.as_str(), "HashSet" | "Queue" | "Stack" | "List" | "ArrayList" | "Dictionary") {
-                    em.var_types.borrow_mut().entry(var.to_string()).or_insert(a0);
-                }
-            }
-        }
         // Declared JDK types the emitter dispatches on (`Optional<T>`, `Map.Entry<K,V>`,
         // `List<...>`, `Thread`, ...): record the simple class name from the declared type text.
         if !em.var_types.borrow().contains_key(var) {
@@ -5781,6 +5771,16 @@ fn record_var_class_inner(em: &Emitter, var: &str, rhs: &Expr) {
                     em.jamo_iter_src.borrow_mut().insert(var.to_string(), src.clone());
                 }
                 return;
+            }
+        }
+    }
+    if em.host_clr {
+        if let Expr::Call(cn, _) = rhs {
+            if let Some(raw) = cn.strip_prefix("__new_") {
+                let a0 = raw.split('<').next().unwrap_or(raw).rsplit('.').next().unwrap_or(raw).trim_end_matches("<>").to_string();
+                if matches!(a0.as_str(), "HashSet" | "Queue" | "Stack" | "List" | "ArrayList" | "Dictionary") {
+                    em.var_types.borrow_mut().entry(var.to_string()).or_insert(a0);
+                }
             }
         }
     }
