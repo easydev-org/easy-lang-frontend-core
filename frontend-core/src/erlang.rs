@@ -458,6 +458,22 @@ impl P {
         };
         let body = to_throw_stmts_local(body);
         let handler = to_throw_stmts_local(handler);
+        // If the try body throws a string value (an Erlang atom/string payload), mark the catch
+        // type as "__str" so the emitter types the bound caught variable as a string handle;
+        // `io:format("~p", [E])` then prints the payload text instead of a raw handle.
+        fn has_str_throw(sts: &[Stmt]) -> bool {
+            fn st(s: &Stmt) -> bool {
+                match s {
+                    Stmt::Throw(e) => !matches!(e, Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Neg(_)),
+                    Stmt::If(_, a, b) => a.iter().any(st) || b.iter().any(st),
+                    Stmt::While(_, b) | Stmt::Block(b) | Stmt::ForEach(_, _, b) => b.iter().any(st),
+                    Stmt::Try(t, _, _, h, f) => t.iter().any(st) || h.iter().any(st) || f.iter().any(st),
+                    _ => false,
+                }
+            }
+            sts.iter().any(st)
+        }
+        let cty = if has_str_throw(&body) { Some(String::from("__str")) } else { None };
         let cvar = Some(cvar.unwrap_or_else(|| String::from("__exc")));
         let tv = String::from("__tryv");
         let body = try_body_capture(body, &tv);
@@ -465,7 +481,7 @@ impl P {
         let fin_body = try_finally_expr(fin_body);
         let lam = Expr::Lambda(Vec::new(), alloc::vec![
             Stmt::Let(tv.clone(), None, Expr::Int(0)),
-            Stmt::Try(body, cvar, None, handler, fin_body),
+            Stmt::Try(body, cvar, cty, handler, fin_body),
             Stmt::Return(Expr::Var(tv)),
         ]);
         Ok(Expr::Call(String::from("__apply"), alloc::vec![lam]))

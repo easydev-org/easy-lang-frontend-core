@@ -13721,7 +13721,14 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
                 has_catch,
                 |bb, exc| {
                     if let Some(n) = &cvar {
-                        bb.define(n, exc);
+                        if cty.as_deref() == Some("__str") {
+                            // Erlang string/atom throw payload: bind the caught variable as a
+                            // string handle so printing/slicing treat it as text.
+                            let sx = bb.as_str(exc);
+                            bb.define(n, sx);
+                        } else {
+                            bb.define(n, exc);
+                        }
                         if em.dart {
                             let cls = cty.clone().unwrap_or_else(|| String::from("Exception"));
                             em.var_types.borrow_mut().insert(n.clone(), cls);
