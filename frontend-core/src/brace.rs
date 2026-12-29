@@ -634,6 +634,18 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
         if p.syn.kotlin && p.at_kw("object") && matches!(p.peek_n(1), Tk::Id(_)) {
             let sd = p.parse_class()?;
             let mut sd = sd;
+            // `object O { val n = 7 }`: keep the properties as fields of the singleton object and
+            // run the field initializers once via the class static-init hook (`__static_O`), the
+            // same mechanism as `static` class fields; `O.n` and bare `n` in methods read them.
+            if let Some(fi) = sd.methods.iter().position(|m| m.name == "__fieldinit") {
+                let body = sd.methods[fi].body.clone();
+                sd.methods.remove(fi);
+                sd.methods.push(Func { name: String::from("__static_init"), tparams: Vec::new(), params: Vec::new(), ret: Ty::Unit, body, is_static: true, is_export: false, defaults: Vec::new() });
+                p.static_fields.push((sd.name.clone(), String::from("__static_init")));
+                for (fname, _) in sd.fields.iter() {
+                    p.static_fields.push((sd.name.clone(), fname.clone()));
+                }
+            }
             for m in sd.methods.iter_mut() { m.is_static = true; }
             // Mark the declaration as a Kotlin `object` singleton so the emitter can treat a
             // bare reference to its name as the singleton instance (context key / marker).
@@ -4098,16 +4110,24 @@ impl P {
             }
         }
         let mut cond = self.or()?;
-        // Kotlin infix ranges: `a downTo b` (descending) and `a until b` (exclusive).
+        // Kotlin infix ranges: `a downTo b [step n]` (descending) and `a until b` (exclusive).
         while self.syn.kotlin && (self.at_kw("downTo") || self.at_kw("until")) {
             let down = self.at_kw("downTo");
             self.i += 1;
             let v = self.or()?;
-            if down {
-                cond = Expr::Call(alloc::string::String::from("__down_to"), alloc::vec![cond, v]);
+            let start = cond.clone();
+            let mut rng = if down {
+                Expr::Call(alloc::string::String::from("__down_to"), alloc::vec![cond, v])
             } else {
-                cond = Expr::Call(alloc::string::String::from("__until"), alloc::vec![cond, v]);
+                Expr::Call(alloc::string::String::from("__until"), alloc::vec![cond, v])
+            };
+            // `a downTo b step n`: sparse descending range.
+            if self.at_kw("step") {
+                self.i += 1;
+                let st = self.or()?;
+                rng = Expr::Call(alloc::string::String::from("__range_step"), alloc::vec![start, rng, st]);
             }
+            cond = rng;
         }
         // Kotlin infix `k to v` -> Pair(k, v) (for mapOf).
         while self.syn.kotlin && self.at_kw("to") {

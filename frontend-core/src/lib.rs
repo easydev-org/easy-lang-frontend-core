@@ -10245,6 +10245,20 @@ fn emit_builtin_method(
                     // in range -> the one-char string (prints as the char); out of range -> 0 (null).
                     return Ok(Some(b.if_else_value(inb, |_| Ok(ch), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?));
                 }
+                "getOrElse" if em.kotlin && av.len() == 2 => {
+                    // Kotlin `s.getOrElse(index) { default }`: char at index or lambda(index) result.
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let g = b.bin(BO::Ge, av[0], z);
+                    let l = b.bin(BO::Lt, av[0], n);
+                    let inb = b.bin(BO::And, g, l);
+                    let idx = b.if_else_value(inb, |_| Ok(av[0]), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?;
+                    let end = b.bin(BO::Add, idx, one);
+                    let ch = b.coll_op_ty(CollOp::Slice, &[recv, idx, end], Ty::Str);
+                    let dv = b.call_ind(av[0], av[0]);
+                    return Ok(Some(b.if_else_value(inb, |_| Ok(ch), |_| Ok(dv)).map_err(|e| alloc::format!("{}", e))?));
+                }
                 "toCharArray" | "toList" => {
                     // A Kotlin String is a Char sequence: toList()/toCharArray() yields the
                     // characters as a list (each a one-character string, or code point).
@@ -10875,7 +10889,7 @@ fn emit_builtin_method(
                         || matches!(recv_expr, Expr::Call(n2, _) if n2.starts_with("__new_Stack"));
                     if is_stack {
                         // Stack<T>.Pop: remove and return the top (last element).
-                        let last = b.bin(BO::Sub, n, one);
+                        let last = b.bin(BinOp::Sub, n, one);
                         let elem = b.coll_op(CollOp::ListGet, &[recv, last]);
                         let rest = b.coll_op(CollOp::Slice, &[recv, z, last]);
                         if let Expr::Var(v) = recv_expr { b.define(v, rest); }
@@ -12186,6 +12200,17 @@ fn emit_builtin_method(
                 "toTypedArray" if av.is_empty() && em.kotlin => {
                     let empty = b.coll_op(CollOp::NewList, &[]);
                     return Ok(Some(b.coll_op(CollOp::Concat, &[empty, recv])));
+                }
+                "elementAtOrElse" if av.len() == 2 && em.kotlin => {
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let idx = av[0];
+                    let in_range = b.bin(BO::Lt, idx, n);
+                    let nonneg = b.bin(BO::Ge, idx, z);
+                    let ok = b.bin(BinOp::And, in_range, nonneg);
+                    let gv = b.coll_op(CollOp::ListGet, &[recv, idx]);
+                    let fv = b.call_ind(av[1], idx);
+                    return b.if_else_value(ok, |_| Ok(gv), |_| Ok(fv)).map_err(|e| alloc::format!("{}", e)).map(Some);
                 }
                 "elementAtOrNull" if av.len() == 1 && em.kotlin => {
                     let n = b.coll_op(CollOp::Len, &[recv]);
@@ -29651,6 +29676,103 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 ).map_err(|e| alloc::format!("{}", e))?;
                 return Ok(b.const_i64(0));
             }
+            // Kotlin `x.takeIf { pred }` / `x.takeUnless { pred }`: x (non-null) when the predicate
+            // holds, else null (0).
+            if em.kotlin && (name == "takeIf" || name == "takeUnless") && args.len() == 2 {
+                let recv = emit_expr(em, b, &args[0])?;
+                let f = emit_expr(em, b, &args[1])?;
+                let r = b.call_ind(f, recv);
+                let z = b.const_i64(0);
+                let ok = b.bin(BinOp::Ne, r, z);
+                let keep = if name == "takeIf" { ok } else { b.not(ok) };
+                return b.if_else_value(keep, |_| Ok(recv), |_| Ok(z)).map_err(|e| alloc::format!("{}", e));
+            }
+            // Kotlin `s.ifEmpty { default }` / `s.ifBlank { default }`: receiver unless empty/blank.
+            if em.kotlin && (name == "ifEmpty" || name == "ifBlank") && args.len() == 2 {
+                let recv = emit_expr(em, b, &args[0])?;
+                let f = emit_expr(em, b, &args[1])?;
+                let tk = b.builtin(easy_lang_ir::B::TypeOf, &[recv], Ty::Str);
+                let sk = b.const_str("str");
+                let is_s = b.bin(BinOp::Eq, tk, sk);
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[recv]);
+                let z = b.const_i64(0);
+                let empty = b.bin(BinOp::Eq, n, z);
+                let blank = if name == "ifBlank" {
+                    let tr = b.builtin(easy_lang_ir::B::Strip, &[recv], Ty::Str);
+                    let tn = b.coll_op(easy_lang_ir::CollOp::Len, &[tr]);
+                    b.bin(BinOp::Eq, tn, z)
+                } else { empty };
+                // ifBlank also treats non-string (collection) receivers as empty-check.
+                let cond = b.if_else_value(is_s, |_| Ok(blank), |_| Ok(empty)).map_err(|e| alloc::format!("{}", e))?;
+                let dflt = b.apply(f, &[]);
+                return b.if_else_value(cond, |_| Ok(dflt), |_| Ok(recv)).map_err(|e| alloc::format!("{}", e));
+            }
+            // Kotlin `s.getOrElse(index) { default }` routed here from the String receiver: char in
+            // range, else lambda(index).
+            if em.kotlin && name == "getOrElse" && args.len() == 3 {
+                let srecv = emit_expr(em, b, &args[0])?;
+                let idx = emit_expr(em, b, &args[1])?;
+                let f = emit_expr(em, b, &args[2])?;
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[srecv]);
+                let z = b.const_i64(0);
+                let one = b.const_i64(1);
+                let g = b.bin(BinOp::Ge, idx, z);
+                let l = b.bin(BinOp::Lt, idx, n);
+                let inb = b.bin(BinOp::And, g, l);
+                let safe = b.if_else_value(inb, |_| Ok(idx), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?;
+                let end = b.bin(BinOp::Add, safe, one);
+                let ch = b.coll_op_ty(easy_lang_ir::CollOp::Slice, &[srecv, safe, end], Ty::Str);
+                let dv = b.call_ind(f, idx);
+                return b.if_else_value(inb, |_| Ok(ch), |_| Ok(dv)).map_err(|e| alloc::format!("{}", e));
+            }
+            // Kotlin `listOfNotNull(a, null, b)`: build the list skipping null (0) elements.
+            if em.kotlin && name == "listOfNotNull" {
+                let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                let on = alloc::format!("__lon_o_{}", b.block_count());
+                b.define(&on, out);
+                for a in args {
+                    let v = emit_expr(em, b, a)?;
+                    let z = b.const_i64(0);
+                    let nz = b.bin(BinOp::Ne, v, z);
+                    let cur = b.load(&on).map_err(|e| alloc::format!("{}", e))?;
+                    let nx = b.if_else_value(nz, |bb| Ok(bb.builtin(easy_lang_ir::B::Append, &[cur, v], Ty::Unit)), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                    b.define(&on, nx);
+                }
+                return b.load(&on).map_err(|e| alloc::format!("{}", e));
+            }
+            // Kotlin `arrayOf(...)` / `intArrayOf(...)` / `doubleArrayOf(...)` / `longArrayOf(...)`:
+            // eager list values.
+            if em.kotlin && matches!(name.as_ref(), "arrayOf" | "intArrayOf" | "longArrayOf" | "doubleArrayOf" | "floatArrayOf" | "booleanArrayOf" | "charArrayOf" | "emptyArray") {
+                let mut vs = Vec::new();
+                for a in args { vs.push(emit_expr(em, b, a)?); }
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &vs));
+            }
+            // Kotlin `Array(n) { i -> ... }` / `IntArray(n) { i -> ... }`: list computed by the lambda.
+            if em.kotlin && matches!(name.as_ref(), "Array" | "IntArray" | "LongArray" | "DoubleArray" | "FloatArray" | "BooleanArray" | "CharArray") && args.len() == 2 {
+                let n = emit_expr(em, b, &args[0])?;
+                let f = emit_expr(em, b, &args[1])?;
+                let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                let z = b.const_i64(0);
+                let one = b.const_i64(1);
+                let on = alloc::format!("__arr_o_{}", b.block_count());
+                let nn = alloc::format!("__arr_n_{}", b.block_count());
+                b.define(&on, out); b.define("__arr_i", z); b.define(&nn, n);
+                let oc = on.clone(); let nc = nn.clone();
+                b.while_loop(
+                    |bb| { let i = bb.load("__arr_i").map_err(|e| alloc::format!("{}", e))?; let nn = bb.load(&nc).map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, nn)) },
+                    |bb| {
+                        let i = bb.load("__arr_i").map_err(|e| alloc::format!("{}", e))?;
+                        let r = bb.call_ind(f, i);
+                        let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                        let nx = bb.builtin(easy_lang_ir::B::Append, &[cur, r], Ty::Unit);
+                        bb.define(&oc, nx);
+                        let i1 = bb.bin(BinOp::Add, i, one);
+                        bb.define("__arr_i", i1);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return b.load(&on).map_err(|e| alloc::format!("{}", e));
+            }
             // Kotlin `with(x) { ... }` — apply the lambda to x.
             if name == "with" && args.len() == 2 && em.kotlin {
                 let x = emit_expr(em, b, &args[0])?;
@@ -32958,11 +33080,43 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
             if em.kotlin {
                 match mname.as_str() {
+                    // Kotlin `(1..10).step(3)`: sparse range -> pick every n-th element.
+                    "step" if margs.len() == 1 => {
+                        let rv = emit_expr(em, b, recv)?;
+                        let stepv = emit_expr(em, b, &margs[0])?;
+                        let n = b.coll_op(easy_lang_ir::CollOp::Len, &[rv]);
+                        let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                        let z = b.const_i64(0);
+                        let in_ = alloc::format!("__stp_r_{}", b.block_count());
+                        let on = alloc::format!("__stp_o_{}", b.block_count());
+                        b.define(&in_, rv); b.define(&on, out); b.define("__stp_i", z);
+                        let rc = in_.clone(); let oc = on.clone();
+                        b.while_loop(
+                            |bb| { let i = bb.load("__stp_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                            |bb| {
+                                let i = bb.load("__stp_i").map_err(|e| alloc::format!("{}", e))?;
+                                let src = bb.load(&rc).map_err(|e| alloc::format!("{}", e))?;
+                                let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[src, i]);
+                                let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                                let nx = bb.builtin(easy_lang_ir::B::Append, &[cur, x], Ty::Unit);
+                                bb.define(&oc, nx);
+                                let i1 = bb.bin(BinOp::Add, i, stepv);
+                                bb.define("__stp_i", i1);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(b.load(&on).map_err(|e| alloc::format!("{}", e))?);
+                    }
                     // Kotlin `Int.toString(radix)`.
                     "toString" if margs.len() == 1 && !matches!(recv_kind_of(em, recv), RecvKind::List | RecvKind::Dict | RecvKind::Str) && !expr_is_str(em, recv) => {
                         let rv = emit_expr(em, b, recv)?;
                         let radix = emit_expr(em, b, &margs[0])?;
                         return Ok(b.builtin(easy_lang_ir::B::NumToStringRadix, &[rv, radix], Ty::Str));
+                    }
+                    // Kotlin `Int.toChar()`: a Char value == its code point (the demo Char model is
+                    // a code point int: `'A' == 65`).
+                    "toChar" if margs.is_empty() && !matches!(recv_kind_of(em, recv), RecvKind::Str | RecvKind::List | RecvKind::Dict) && !expr_is_str(em, recv) => {
+                        return emit_expr(em, b, recv);
                     }
                     // Kotlin `Int.toLong()` / `toShort()` / `toByte()`: identity numeric value.
                     "toLong" | "toShort" | "toByte" | "toInt" if margs.is_empty() && !matches!(recv_kind_of(em, recv), RecvKind::Str | RecvKind::List | RecvKind::Dict) && !expr_is_str(em, recv) => {
@@ -34499,7 +34653,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 }
             }
             // C#/Java `a.CompareTo(b)` on scalars -> -1/0/1.
-            if mname == "CompareTo" && margs.len() == 1 {
+            if (mname == "CompareTo" || (em.kotlin && mname == "compareTo")) && margs.len() == 1 {
                 let rv = emit_expr(em, b, recv)?;
                 let other = emit_expr(em, b, &margs[0])?;
                 let lt = b.bin(BinOp::Lt, rv, other);
@@ -34602,7 +34756,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
             // Kotlin/Dart scope + HOF methods with lambda arguments that need the receiver as an
             // argument (sumOf/forEachIndexed/let/run/apply/also): route through the Call handler.
-            if (em.kotlin || em.dart) && matches!(mname.as_str(), "sumOf" | "forEachIndexed" | "let" | "run" | "apply" | "also") {
+            if (em.kotlin || em.dart) && matches!(mname.as_str(), "sumOf" | "forEachIndexed" | "let" | "run" | "apply" | "also" | "takeIf" | "takeUnless" | "ifEmpty" | "ifBlank") {
+                let mut c = alloc::vec![(**recv).clone()];
+                c.extend(margs.iter().cloned());
+                return emit_expr(em, b, &Expr::Call(mname.clone(), c));
+            }
+            // `List.getOrElse(i) { default }`: keep the list overload (2 args, lambda default) on
+            // the builtin path; only String `/` the String-typed getOrElse go through the Call path.
+            if (em.kotlin || em.dart) && mname == "getOrElse" && !(em.kotlin && matches!(recv_kind_of(em, recv), RecvKind::List | RecvKind::Dict)) {
                 let mut c = alloc::vec![(**recv).clone()];
                 c.extend(margs.iter().cloned());
                 return emit_expr(em, b, &Expr::Call(mname.clone(), c));
@@ -34827,6 +34988,16 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let z = b.const_i64(0);
                 let is_even = b.bin(BinOp::Eq, r, z);
                 return Ok(if fname == "isEven" { is_even } else { b.not(is_even) });
+            }
+            // Kotlin `String.lastIndex` / `List.lastIndex` / `.indices` (0..lastIndex).
+            if em.kotlin && matches!(fname.as_str(), "lastIndex" | "indices") {
+                let base = emit_expr(em, b, a)?;
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[base]);
+                let one = b.const_i64(1);
+                let last = b.bin(BinOp::Sub, n, one);
+                if fname == "lastIndex" { return Ok(last); }
+                let zero = b.const_i64(0);
+                return Ok(b.builtin(easy_lang_ir::B::Range, &[zero, n], Ty::Unit));
             }
             if em.kotlin && fname == "code" {
                 let rv = emit_expr(em, b, a)?;
@@ -35136,6 +35307,24 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         ("Long", "MAX_VALUE") => return Ok(b.const_i64(i64::MAX)),
                         ("Long", "MIN_VALUE") => return Ok(b.const_i64(i64::MIN)),
                         ("Long", "SIZE") => return Ok(b.const_i64(64)),
+                        // Kotlin `Int.MAX_VALUE` / `Int.MIN_VALUE` / `Byte.*` / `Short.*` / `*.SIZE_BITS`.
+                        ("Int", "MAX_VALUE") => return Ok(b.const_i64(i32::MAX as i64)),
+                        ("Int", "MIN_VALUE") => return Ok(b.const_i64(i32::MIN as i64)),
+                        ("Int", "SIZE_BITS") => return Ok(b.const_i64(32)),
+                        ("Int", "SIZE_BYTES") => return Ok(b.const_i64(4)),
+                        ("Long", "SIZE_BITS") => return Ok(b.const_i64(64)),
+                        ("Long", "SIZE_BYTES") => return Ok(b.const_i64(8)),
+                        ("Short", "MAX_VALUE") => return Ok(b.const_i64(i16::MAX as i64)),
+                        ("Short", "MIN_VALUE") => return Ok(b.const_i64(i16::MIN as i64)),
+                        ("Short", "SIZE_BITS") => return Ok(b.const_i64(16)),
+                        ("Byte", "MAX_VALUE") => return Ok(b.const_i64(i8::MAX as i64)),
+                        ("Byte", "MIN_VALUE") => return Ok(b.const_i64(i8::MIN as i64)),
+                        ("Byte", "SIZE_BITS") => return Ok(b.const_i64(8)),
+                        ("Double", "MAX_VALUE") => return Ok(b.const_f64(f64::MAX)),
+                        ("Double", "MIN_VALUE") => return Ok(b.const_f64(5e-324)),
+                        ("Double", "NaN") => return Ok(b.const_f64(f64::NAN)),
+                        ("Double", "POSITIVE_INFINITY") => return Ok(b.const_f64(f64::INFINITY)),
+                        ("Double", "NEGATIVE_INFINITY") => return Ok(b.const_f64(f64::NEG_INFINITY)),
                         _ => {}
                     }
                     if base == "TimeUnit" {
