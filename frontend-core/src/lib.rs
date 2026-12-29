@@ -493,6 +493,9 @@ struct Emitter {
     jamo_lambda_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
     /// Jamo: variables assigned a closure/function reference (interface functional values).
     jamo_closure_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
+    /// Kotlin variables declared from `setOf(...)`/`mutableSetOf(...)`/`hashSetOf(...)`: their
+    /// `add` must deduplicate (a Set, not a list).
+    kt_set_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
     /// Kotlin lifted-lambda parameter -> captured-variable class (from the enclosing scope's
     /// tracked types), so host-object calls inside lifted lambdas dispatch correctly.
     kt_captured_types: core::cell::RefCell<BTreeMap<String, Vec<String>>>,
@@ -726,6 +729,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         jamo_proxy_used: core::cell::Cell::new(false),
         jamo_lambda_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         jamo_closure_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
+        kt_set_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         kt_captured_types: core::cell::RefCell::new(BTreeMap::new()),
         sem_hints: BTreeMap::new(),
         current_fn: core::cell::RefCell::new(String::new()),
@@ -3259,7 +3263,7 @@ fn lift_lambdas_in_expr(e: &mut Expr, lifted: &mut Vec<Func>, counter: &mut usiz
         Expr::Bin(_, a, b) => { lift_lambdas_in_expr(a, lifted, counter, changed, scope); lift_lambdas_in_expr(b, lifted, counter, changed, scope); }
         Expr::Neg(a) | Expr::Not(a) => lift_lambdas_in_expr(a, lifted, counter, changed, scope),
         Expr::Call(n, a) => {
-            if n == "__scope_inline" { /* emitted inline; do not lift */ }
+            if n == "__scope_inline" || n == "buildString" { /* emitted inline; do not lift */ }
             else { for x in a { lift_lambdas_in_expr(x, lifted, counter, changed, scope); } }
         },
         Expr::Method(r, m, a) => {
@@ -6070,6 +6074,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             "__zeros" | "__mdzeros" | "listOf" | "mutableListOf" | "arrayListOf" => RecvKind::List,
             "flowOf" | "__flow_of" | "__flow_build" | "emptyFlow" | "__new_emptyFlow" => RecvKind::List,
             "mapOf" | "mutableMapOf" | "hashMapOf" | "linkedMapOf" | "__new_Map" | "__typed_map" => RecvKind::Dict,
+            "setOf" | "mutableSetOf" | "hashSetOf" | "linkedSetOf" => RecvKind::List,
             "__typed_set" | "__typed_list" | "__range" | "__range_step" | "__down_to" | "__until" => RecvKind::List,
             "__mirror_members" | "__mirror_instance_members" | "keys" | "Keys" => RecvKind::Dict,
             "__mirror_class_symbol" | "__mirror_get_name" | "Symbol" | "__symbol_lit" => RecvKind::Str,
@@ -6096,7 +6101,8 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
         Expr::Method(_, m, _) => match m.as_str() {
             "toString" | "toUpperCase" | "toLowerCase" | "trim" | "substring" | "replace"
             | "charAt" | "upper" | "lower" | "strip" | "uppercase" | "lowercase" | "replaceAll"
-            | "uppercaseChar" | "lowercaseChar" => RecvKind::Str,
+            | "uppercaseChar" | "lowercaseChar" | "trimStart" | "trimEnd" | "toInt" | "toDouble"
+            | "repeat" | "removePrefix" | "removeSuffix" | "padStart" | "padEnd" => RecvKind::Str,
             "keys" | "Keys" | "instanceMembers" | "associateWith" | "associateBy" | "associate" | "groupBy" | "mapValues" | "mapKeys" => RecvKind::Dict,
             "keySet" | "values" | "entrySet" | "toArray" | "asList" | "subList" => RecvKind::List,
             "stream" | "filter" | "map" | "mapToInt" | "mapToLong" | "mapToDouble" | "sorted"
@@ -6113,7 +6119,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             | "firstOrNull" | "lastOrNull" | "flatMapConcat" | "flatMapMerge" | "zip" | "chunked" | "scan" | "runningFold" | "sortedByDescending" | "maxOrNull" | "minOrNull" | "windowed"
             | "collectIndexed" | "collect" | "emptyFlow" | "reduce" | "catch" | "flowOn" | "conflate"
             | "firstOrNull" | "toMutableList" | "toTypedArray" | "deferred" | "expand" | "dropLast" | "zipWithNext" | "runningReduce" | "indexOfFirst" | "indexOfLast" | "foldIndexed" | "reduceIndexed" | "partition" | "takeLastWhile" | "dropLastWhile" | "getOrNull" | "getOrElse" | "toMutableList" | "toTypedArray" | "elementAtOrNull" | "filterNotNull" | "mapNotNull"
-            | "flatten" | "asSequence" | "sequenceOf" => RecvKind::List,
+            | "flatten" | "asSequence" | "sequenceOf" | "toCharArray" | "withIndex" | "toList" | "toMutableList" => RecvKind::List,
             _ => RecvKind::Unknown,
         },
         _ => RecvKind::Unknown,
@@ -6132,6 +6138,9 @@ fn record_var_kind(em: &Emitter, var: &str, dt: &Option<Ty>, rhs: &Expr) {
     // list so `t.Item1` and `t.Count`/`foreach` see it as a sequence.
     if em.host_clr && matches!(rhs, Expr::Call(n, _) if n == "__tuple" || n == "__new_ValueTuple") {
         k = RecvKind::List;
+    }
+    if em.kotlin && matches!(rhs, Expr::Call(n, _) if matches!(n.as_str(), "setOf" | "mutableSetOf" | "hashSetOf" | "linkedSetOf")) {
+        em.kt_set_vars.borrow_mut().insert(alloc::string::String::from(var));
     }
     if k != RecvKind::Unknown { em.var_kinds.borrow_mut().insert(alloc::string::String::from(var), k); }
 }
@@ -9865,13 +9874,148 @@ fn emit_builtin_method(
                     return Ok(Some(b.bin(BO::Mul, recv, av[0])));
                 }
                 "trimStart" | "trimEnd" => {
-                    // Python-style `lstrip`/`rstrip` aren't builtins; approximate with Strip for
-                    // trimStart and a slice-based trimEnd (portable across targets).
-                    if name == "trimStart" { return Ok(Some(b.builtin(B::Strip, &[recv], Ty::Str))); }
-                    // trimEnd: scan back over trailing spaces via reverse/trim/reverse.
-                    let rev = b.builtin(B::Reversed, &[recv], Ty::Str);
-                    let tr = b.builtin(B::Strip, &[rev], Ty::Str);
-                    return Ok(Some(b.builtin(B::Reversed, &[tr], Ty::Str)));
+                    // trimStart: advance over leading whitespace; trimEnd: scan the end back over
+                    // trailing whitespace. (A string is a byte sequence here.)
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    if name == "trimStart" {
+                        let z = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        let sp = b.const_str(" ");
+                        let tab = b.const_str("\t");
+                        let nl = b.const_str("\n");
+                        let cr = b.const_str("\r");
+                        let ibeg = alloc::format!("__trs_i_{}", b.block_count());
+                        b.define(&ibeg, z);
+                        let ib = ibeg.clone();
+                        let ib2 = ibeg.clone();
+                        b.while_loop(
+                            |bb| {
+                                let i = bb.load(&ib).map_err(|e| alloc::format!("{}", e))?;
+                                let i1 = bb.bin(BO::Add, i, one);
+                                let ch = bb.coll_op(CollOp::Slice, &[recv, i, i1]);
+                                let e1 = bb.bin(BO::Eq, ch, sp);
+                                let e2 = bb.bin(BO::Eq, ch, tab);
+                                let e3 = bb.bin(BO::Eq, ch, nl);
+                                let e4 = bb.bin(BO::Eq, ch, cr);
+                                let o1 = bb.bin(BO::Or, e1, e2);
+                                let o2 = bb.bin(BO::Or, e3, e4);
+                                let is_sp = bb.bin(BO::Or, o1, o2);
+                                let lt = bb.bin(BO::Lt, i, n);
+                                Ok(bb.bin(BO::And, lt, is_sp))
+                            },
+                            |bb| {
+                                let i = bb.load(&ib2).map_err(|e| alloc::format!("{}", e))?;
+                                let i1 = bb.bin(BO::Add, i, one);
+                                bb.define(&ib2, i1);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        let st_v = b.load(&ibeg).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(Some(b.coll_op_ty(CollOp::Slice, &[recv, st_v, n], Ty::Str)));
+                    }
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let sp = b.const_str(" ");
+                    let tab = b.const_str("\t");
+                    let nl = b.const_str("\n");
+                    let cr = b.const_str("\r");
+                    let iend = alloc::format!("__tre_i_{}", b.block_count());
+                    b.define(&iend, n);
+                    let en = iend.clone();
+                    let en2 = iend.clone();
+                    b.while_loop(
+                        |bb| {
+                            let i = bb.load(&en).map_err(|e| alloc::format!("{}", e))?;
+                            let i1 = bb.bin(BO::Sub, i, one);
+                            let ch = bb.coll_op(CollOp::Slice, &[recv, i1, i]);
+                            let e1 = bb.bin(BO::Eq, ch, sp);
+                            let e2 = bb.bin(BO::Eq, ch, tab);
+                            let e3 = bb.bin(BO::Eq, ch, nl);
+                            let e4 = bb.bin(BO::Eq, ch, cr);
+                            let o1 = bb.bin(BO::Or, e1, e2);
+                            let o2 = bb.bin(BO::Or, e3, e4);
+                            let is_sp = bb.bin(BO::Or, o1, o2);
+                            let gt = bb.bin(BO::Gt, i, z);
+                            Ok(bb.bin(BO::And, gt, is_sp))
+                        },
+                        |bb| {
+                            let i = bb.load(&en2).map_err(|e| alloc::format!("{}", e))?;
+                            let i1 = bb.bin(BO::Sub, i, one);
+                            bb.define(&en2, i1);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let en_v = b.load(&iend).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.coll_op_ty(CollOp::Slice, &[recv, z, en_v], Ty::Str)));
+                }
+                "reversed" => {
+                    // Kotlin `String.reversed()` -> reverse the characters.
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let out = b.const_str("");
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    b.define("__srev_i", n);
+                    b.define("__srev_o", out);
+                    b.while_loop(
+                        |bb| { let i = bb.load("__srev_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Gt, i, z)) },
+                        |bb| {
+                            let i = bb.load("__srev_i").map_err(|e| alloc::format!("{}", e))?;
+                            let i1 = bb.bin(BO::Sub, i, one);
+                            let ch = bb.coll_op_ty(CollOp::Slice, &[recv, i1, i], Ty::Str);
+                            let cur = bb.load("__srev_o").map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.bin(BO::Add, cur, ch);
+                            bb.define("__srev_o", nx);
+                            bb.define("__srev_i", i1);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load("__srev_o").map_err(|e| alloc::format!("{}", e))?));
+                }
+                "first" | "last" => {
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let idx = if name == "first" { z } else { b.bin(BO::Sub, n, one) };
+                    // Kotlin Char is a code point int: return the code unit for `'a' == s.first()`.
+                    return Ok(Some(b.builtin(B::StrCharCodeAt, &[recv, idx], Ty::I64)));
+                }
+                "getOrNull" => {
+                    if av.len() != 1 { return Ok(None); }
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let g = b.bin(BO::Ge, av[0], z);
+                    let l = b.bin(BO::Lt, av[0], n);
+                    let inb = b.bin(BO::And, g, l);
+                    let idx = b.if_else_value(inb, |_| Ok(av[0]), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?;
+                    let end = b.bin(BO::Add, idx, one);
+                    let ch = b.coll_op_ty(CollOp::Slice, &[recv, idx, end], Ty::Str);
+                    // in range -> the one-char string (prints as the char); out of range -> 0 (null).
+                    return Ok(Some(b.if_else_value(inb, |_| Ok(ch), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "toCharArray" | "toList" => {
+                    // A Kotlin String is a Char sequence: toList()/toCharArray() yields the
+                    // characters as a list (each a one-character string, or code point).
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    b.define("__stcl_i", z);
+                    b.define("__stcl_o", out);
+                    b.while_loop(
+                        |bb| { let i = bb.load("__stcl_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__stcl_i").map_err(|e| alloc::format!("{}", e))?;
+                            let i1 = bb.bin(BO::Add, i, one);
+                            let ch = bb.coll_op_ty(CollOp::Slice, &[recv, i, i1], Ty::Str);
+                            let cur = bb.load("__stcl_o").map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.builtin(B::Append, &[cur, ch], Ty::Unit);
+                            bb.define("__stcl_o", nx);
+                            bb.define("__stcl_i", i1);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load("__stcl_o").map_err(|e| alloc::format!("{}", e))?));
                 }
                 "removePrefix" | "removeSuffix" => {
                     if av.len() != 1 { return Ok(None); }
@@ -10047,6 +10191,19 @@ fn emit_builtin_method(
                         return Ok(Some(b.const_i64(0)));
                     }
                     if av.len() != 1 { return Ok(None); }
+                    if em.kotlin && name == "add" {
+                        // Kotlin MutableSet.add: deduplicate when the receiver variable came from
+                        // setOf/mutableSetOf (a list-backed set in the demo value model).
+                        let is_set = matches!(recv_expr, Expr::Var(v) if em.kt_set_vars.borrow().contains(v));
+                        if is_set {
+                            let has = b.builtin(B::Contains, &[recv, av[0]], Ty::Bool);
+                            let z = b.const_i64(0);
+                            let absent = b.bin(BO::Eq, has, z);
+                            let out = b.if_else_value(absent, |bb2| Ok(bb2.builtin(B::Append, &[recv, av[0]], Ty::Unit)), |_| Ok(recv)).map_err(|e| alloc::format!("{}", e))?;
+                            if let Expr::Var(v) = recv_expr { b.define(v, out); }
+                            return Ok(Some(b.bin(BO::Ne, has, z)));
+                        }
+                    }
                     if em.host_clr && matches!(name, "Add" | "add") {
                         // C# HashSet<T>.Add deduplicates (list-backed set); List<T>.Add pushes.
                         let is_set = matches!(recv_expr, Expr::Var(v) if em.var_types.borrow().get(v).map(|c| c.starts_with("HashSet")).unwrap_or(false))
@@ -11911,6 +12068,30 @@ fn emit_builtin_method(
                     return Ok(Some(o));
                 }
                 "reversed" | "asReversed" => return Ok(Some(b.builtin(B::Reversed, &[recv], Ty::Unit))),
+                "withIndex" if av.is_empty() && em.kotlin => {
+                    // Kotlin `xs.withIndex()` -> list of [index, value] pairs (as lists).
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    b.define("__wix_i", z);
+                    b.define("__wix_o", out);
+                    b.while_loop(
+                        |bb| { let i = bb.load("__wix_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__wix_i").map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[recv, i]);
+                            let pair = bb.coll_op(CollOp::NewList, &[i, x]);
+                            let cur = bb.load("__wix_o").map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.builtin(B::Append, &[cur, pair], Ty::Unit);
+                            bb.define("__wix_o", nx);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__wix_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load("__wix_o").map_err(|e| alloc::format!("{}", e))?));
+                }
                 "any" => {
                     if av.len() == 1 {
                         let f = av[0];
@@ -27532,6 +27713,92 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 }
                 return Ok(b.new_obj(&[]));
             }
+            // Kotlin `buildString { append("a"); append(1) }`: a StringBuilder seeded with the
+            // lambda body emitted against a fresh builder, then stringified.
+            if name == "buildString" && args.len() == 1 && em.kotlin {
+                if let Expr::Lambda(_, body) = &args[0] {
+                    let sbv = b.call_extern(&jvm_sym_new("java/lang/StringBuilder", "()V"), &[], Ty::I64);
+                    b.define("__bstr_sb", sbv);
+                    em.var_kinds.borrow_mut().insert(String::from("__bstr_sb"), RecvKind::StrBuilder);
+                    // Inline the lambda body with `this` bound to the builder variable.
+                    fn strip_returns(sts: &[Stmt]) -> Vec<Stmt> {
+                        sts.iter().map(|s| match s {
+                            Stmt::Return(e) => Stmt::ExprStmt(e.clone()),
+                            Stmt::Block(bb) => Stmt::Block(strip_returns(bb)),
+                            Stmt::If(c, t, e) => Stmt::If(c.clone(), strip_returns(t), strip_returns(e)),
+                            Stmt::While(c, bb) => Stmt::While(c.clone(), strip_returns(bb)),
+                            other => other.clone(),
+                        }).collect()
+                    }
+                    // Rewrite bare `append(...)` calls to `__bstr_sb.append(...)`.
+                    fn rewrite(e: &mut Expr) {
+                        match e {
+                            Expr::Call(n, a) => {
+                                for x in a.iter_mut() { rewrite(x); }
+                                if n == "append" {
+                                    let old = core::mem::replace(e, Expr::Int(0));
+                                    if let Expr::Call(nm, a) = old {
+                                        *e = Expr::Method(Box::new(Expr::Var(String::from("__bstr_sb"))), nm, a);
+                                    }
+                                }
+                            }
+                            Expr::Method(r, _, a) => { rewrite(r); for x in a { rewrite(x); } }
+                            Expr::Bin(_, x, y) => { rewrite(x); rewrite(y); }
+                            Expr::Neg(x) | Expr::Not(x) => rewrite(x),
+                            Expr::Index(x, y) => { rewrite(x); rewrite(y); }
+                            Expr::Field(x, _) => rewrite(x),
+                            Expr::List(xs) => for x in xs { rewrite(x); },
+                            _ => {}
+                        }
+                    }
+                    fn rewrite_s(st: &mut Stmt) {
+                        match st {
+                            Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => rewrite(e),
+                            Stmt::If(c, t, e) => { rewrite(c); for x in t.iter_mut() { rewrite_s(x); } for x in e.iter_mut() { rewrite_s(x); } }
+                            Stmt::While(c, bb) | Stmt::ForEach(_, c, bb) => { rewrite(c); for x in bb.iter_mut() { rewrite_s(x); } }
+                            Stmt::Block(bb) => for x in bb.iter_mut() { rewrite_s(x); },
+                            _ => {}
+                        }
+                    }
+                    let mut inlined = strip_returns(body);
+                    for st in inlined.iter_mut() { rewrite_s(st); }
+                    emit_block(em, b, &inlined)?;
+                    let sb2 = b.load("__bstr_sb").map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(b.call_extern(&jvm_sym_obj("java/lang/StringBuilder", "toString", "()Ljava/lang/String;"), &[sb2], Ty::Str));
+                }
+            }
+            // Kotlin `setOf(...)` / `mutableSetOf(...)` -> deduplicated list (SetNew).
+            if em.kotlin && matches!(name.as_ref(), "setOf" | "mutableSetOf" | "hashSetOf" | "linkedSetOf") {
+                let mut vals = Vec::new();
+                for a in args { vals.push(emit_expr(em, b, a)?); }
+                let l = b.coll_op(easy_lang_ir::CollOp::NewList, &vals);
+                return Ok(b.builtin(easy_lang_ir::B::SetNew, &[l], Ty::Unit));
+            }
+            // Kotlin `xs.withIndex()` -> list of [index, value] pairs.
+            if name == "withIndex" && args.len() == 1 && em.kotlin {
+                let xs = emit_expr(em, b, &args[0])?;
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[xs]);
+                let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                let z = b.const_i64(0);
+                let one = b.const_i64(1);
+                b.define("__wi_i", z);
+                b.define("__wi_o", out);
+                b.while_loop(
+                    |bb| { let i = bb.load("__wi_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(easy_lang_ir::BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__wi_i").map_err(|e| alloc::format!("{}", e))?;
+                        let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[xs, i]);
+                        let pair = bb.coll_op(easy_lang_ir::CollOp::NewList, &[i, x]);
+                        let cur = bb.load("__wi_o").map_err(|e| alloc::format!("{}", e))?;
+                        let nx = bb.builtin(easy_lang_ir::B::Append, &[cur, pair], Ty::Unit);
+                        bb.define("__wi_o", nx);
+                        let i2 = bb.bin(easy_lang_ir::BinOp::Add, i, one);
+                        bb.define("__wi_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(b.load("__wi_o").map_err(|e| alloc::format!("{}", e))?);
+            }
             // Kotlin inline scope block `__scope_inline(recv, Lambda([], body))`: emit body inline
             // in the current function (so assignments/append rebind the receiver variable).
             if name == "__scope_inline" && args.len() == 2 {
@@ -31071,6 +31338,32 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
             // Kotlin coroutine extras: flow operators, channel send/receive, Mutex.withLock,
             // List<Deferred>.awaitAll(), withContext/supervisorScope/withTimeout builders.
+            // Kotlin `String.toList()`: a String is a Char sequence, so this yields the list of
+            // characters (before the generic list `toList` identity path, which would return the
+            // string itself). Only when the receiver is statically a string.
+            if em.kotlin && mname == "toList" && margs.is_empty() && matches!(recv_kind_of(em, recv), RecvKind::Str) {
+                let rv = emit_expr(em, b, recv)?;
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[rv]);
+                let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                let z = b.const_i64(0);
+                let one = b.const_i64(1);
+                b.define("__stl_i", z);
+                b.define("__stl_o", out);
+                b.while_loop(
+                    |bb| { let i = bb.load("__stl_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(easy_lang_ir::BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__stl_i").map_err(|e| alloc::format!("{}", e))?;
+                        let i1 = bb.bin(easy_lang_ir::BinOp::Add, i, one);
+                        let ch = bb.coll_op_ty(easy_lang_ir::CollOp::Slice, &[rv, i, i1], Ty::Str);
+                        let cur = bb.load("__stl_o").map_err(|e| alloc::format!("{}", e))?;
+                        let nx = bb.builtin(easy_lang_ir::B::Append, &[cur, ch], Ty::Unit);
+                        bb.define("__stl_o", nx);
+                        bb.define("__stl_i", i1);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(b.load("__stl_o").map_err(|e| alloc::format!("{}", e))?);
+            }
             if em.kotlin {
                 match mname.as_str() {
                     "withLock" if margs.len() == 1 => {
@@ -32520,6 +32813,19 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // static class is a JDK library type (Optional / Set / Deque / ...) dispatches to real
             // JDK calls first.
             if kind == RecvKind::Unknown {
+                // Kotlin: a String-typed value whose static kind is unknown (e.g. a lambda
+                // parameter `it` inside `map { it.uppercase() }`, or an untyped expression) still
+                // dispatches String-only methods by name. Only names that are unambiguously
+                // String methods (never List/Dict builtins) are routed here.
+                if em.kotlin && matches!(mname.as_str(), "uppercase" | "lowercase" | "toUpperCase" | "toLowerCase"
+                    | "toCharArray" | "trim" | "trimStart" | "trimEnd" | "padStart" | "padEnd"
+                    | "removePrefix" | "removeSuffix" | "repeat" | "toInt" | "toDouble" | "substring")
+                {
+                    let rv = emit_expr(em, b, recv)?;
+                    let mut av = Vec::new();
+                    for a in margs { av.push(emit_expr(em, b, a)?); }
+                    if let Some(v) = emit_builtin_method(em, b, RecvKind::Str, mname, rv, recv, &av, margs)? { return Ok(v); }
+                }
                 let is_class_recv = matches!(&**recv, Expr::Var(v) if em.structs.contains_key(v) || is_lib_class(v));
                 if em.host_jvm && !is_class_recv {
                     let rv = emit_expr(em, b, recv)?;

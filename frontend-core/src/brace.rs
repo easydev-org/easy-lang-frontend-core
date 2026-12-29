@@ -3688,6 +3688,47 @@ impl P {
             && matches!(self.peek_n(1), Tk::Op("[") | Tk::Op("{")) {
             self.i += 1;
         }
+        // Kotlin destructuring for-each: `for ((i, v) in xs.withIndex())` — bind via a hidden
+        // loop var and prepend component lets (`__dtor` yields the components) to the body.
+        if self.syn.kotlin && self.at_op("(") && matches!(self.peek_n(1), Tk::Id(_)) {
+            // Only when the next tokens look like `(a, b) in` (not a parenthesised expression).
+            let mut j = self.i + 1;
+            let mut is_pat = false;
+            while let Some(t) = self.t.get(j) {
+                match t {
+                    Tk::Id(_) => { j += 1; }
+                    Tk::Op(",") => { j += 1; is_pat = true; }
+                    Tk::Op(")") => { j += 1; break; }
+                    _ => { is_pat = false; break; }
+                }
+            }
+            if is_pat && matches!(self.t.get(j), Some(Tk::Id(w)) if w == "in") {
+                self.i += 1; // (
+                let mut names: Vec<String> = Vec::new();
+                while !self.at_op(")") && !matches!(self.peek(), Tk::Eof) {
+                    names.push(self.ident()?);
+                    if self.at_op(",") { self.i += 1; } else { break; }
+                }
+                self.eat_op(")")?;
+                self.i += 1; // in
+                self.no_brace_lit = true;
+                let coll = self.expr();
+                self.no_brace_lit = false;
+                let coll = coll?;
+                self.eat_op(")")?;
+                let mut body = self.parse_block_as_stmts()?;
+                let tmp = alloc::format!("__forv_{}", self.i);
+                let mut binds: Vec<Stmt> = Vec::new();
+                let comps = Expr::Call(alloc::string::String::from("__dtor"), alloc::vec![Expr::Var(tmp.clone())]);
+                binds.push(Stmt::Let(alloc::format!("{tmp}__c"), None, comps));
+                for (k, n) in names.iter().enumerate() {
+                    let v = Expr::Index(Box::new(Expr::Var(alloc::format!("{tmp}__c"))), Box::new(Expr::Int(k as i64)));
+                    binds.push(Stmt::Let(n.clone(), None, v));
+                }
+                binds.extend(body);
+                return Ok(Stmt::ForEach(tmp, coll, binds));
+            }
+        }
         // Destructuring for-each: `for (const [a, b] of ps)` — bind via a hidden loop var and
         // prepend destructuring lets to the body.
         if matches!(self.peek(), Tk::Op("[") | Tk::Op("{")) {
