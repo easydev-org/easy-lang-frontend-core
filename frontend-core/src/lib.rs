@@ -3329,7 +3329,7 @@ fn rewrite_dict_map_lambdas_expr(em: &Emitter, e: &mut Expr, map_vars: &alloc::c
         Expr::Method(r, m, a) => {
             rewrite_dict_map_lambdas_expr(em, r, map_vars);
             for x in a.iter_mut() { rewrite_dict_map_lambdas_expr(em, x, map_vars); }
-            if m == "map" && a.len() == 1 && is_map_recv(em, r, map_vars) {
+            if (m == "map" || m == "filter") && a.len() == 1 && is_map_recv(em, r, map_vars) {
                 match &mut a[0] {
                     Expr::Lambda(ps, body) => {
                         if let Some(p) = ps.first().cloned() {
@@ -11257,7 +11257,11 @@ fn emit_builtin_method(
                     let res2 = b.load("__ob_out").map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(res2));
                 }
-                "stream" | "toList" | "asReversed" => return Ok(Some(recv)),
+                "stream" | "toList" => return Ok(Some(recv)),
+                "asReversed" => {
+                    // Kotlin `asReversed()` returns the elements in reverse order in the eager model.
+                    return Ok(Some(b.builtin(B::Reversed, &[recv], Ty::Unit)));
+                }
                 "max" | "maxOrNull" if av.is_empty() && em.kotlin => {
                     let z = b.const_i64(0);
                     let n = b.coll_op(CollOp::Len, &[recv]);
@@ -11272,22 +11276,45 @@ fn emit_builtin_method(
                     let mn = b.builtin(B::MinList, &[recv], Ty::I64);
                     return Ok(Some(b.if_else_value(has, |_| Ok(mn), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?));
                 }
-                "windowed" if (av.len() == 1 || av.len() == 2) && em.kotlin => {
-                    // Kotlin `xs.windowed(size[, step])`: sliding windows as nested lists.
+                "windowed" if (av.len() == 1 || av.len() == 2 || av.len() == 3) && em.kotlin => {
+                    // Kotlin `xs.windowed(size[, step][, partialWindows])`: sliding windows as
+                    // nested lists; `partialWindows = true` keeps the trailing shorter window.
                     let size = av[0];
-                    let step = if av.len() == 2 { av[1] } else { b.const_i64(1) };
+                    let step = if av.len() >= 2 { av[1] } else { b.const_i64(1) };
+                    let partial = if av.len() == 3 { av[2] } else { b.const_i64(0) };
                     let n = b.coll_op(CollOp::Len, &[recv]);
                     let out = b.coll_op(CollOp::NewList, &[]);
                     let zero = b.const_i64(0);
-                    let one = b.const_i64(1);
+                    let one = b.const_i64(0);
+                    let _ = one;
+                    let onev = b.const_i64(1);
+                    let sn = alloc::format!("__wd_s_{}", b.block_count());
+                    let pn = alloc::format!("__wd_p_{}", b.block_count());
                     b.define("__wd_i", zero);
                     b.define("__wd_out", out);
+                    b.define(&sn, size);
+                    b.define(&pn, partial);
+                    let sc = sn.clone(); let pc = pn.clone();
                     b.while_loop(
-                        |bb| { let i = bb.load("__wd_i").map_err(|e| alloc::format!("{}", e))?; let end = bb.bin(BO::Add, i, size); Ok(bb.bin(BO::Le, end, n)) },
                         |bb| {
                             let i = bb.load("__wd_i").map_err(|e| alloc::format!("{}", e))?;
-                            let end = bb.bin(BO::Add, i, size);
-                            let win = bb.coll_op(CollOp::Slice, &[recv, i, end]);
+                            let sz = bb.load(&sc).map_err(|e| alloc::format!("{}", e))?;
+                            let pt = bb.load(&pc).map_err(|e| alloc::format!("{}", e))?;
+                            let endi = bb.bin(BO::Add, i, sz);
+                            let full = bb.bin(BO::Le, endi, n);
+                            let less = bb.bin(BO::Lt, i, n);
+                            let zero = bb.const_i64(0);
+                            let ptz = bb.bin(BO::Ne, pt, zero);
+                            let pl = bb.bin(BO::And, less, ptz);
+                            Ok(bb.bin(BO::Or, full, pl))
+                        },
+                        |bb| {
+                            let i = bb.load("__wd_i").map_err(|e| alloc::format!("{}", e))?;
+                            let sz = bb.load(&sc).map_err(|e| alloc::format!("{}", e))?;
+                            let end = bb.bin(BO::Add, i, sz);
+                            let lt_end = bb.bin(BO::Lt, end, n);
+                            let endc = bb.if_else_value(lt_end, |_| Ok(end), |_| Ok(n)).map_err(|e| alloc::format!("{}", e))?;
+                            let win = bb.coll_op(CollOp::Slice, &[recv, i, endc]);
                             let cur = bb.load("__wd_out").map_err(|e| alloc::format!("{}", e))?;
                             let nx = bb.builtin(B::Append, &[cur, win], Ty::Unit);
                             bb.define("__wd_out", nx);
@@ -11399,7 +11426,7 @@ fn emit_builtin_method(
                     }
                     return Ok(None);
                 }
-                "retainAll" if av.len() == 1 && em.kotlin => {
+                "retainAll" if av.len() == 1 && em.kotlin && matches!(margs.first(), Some(Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_))) => {
                     // Kotlin `MutableList.retainAll { pred }`: keep only elements matching pred.
                     let n = b.coll_op(CollOp::Len, &[recv]);
                     let out = b.coll_op(CollOp::NewList, &[]);
@@ -11425,6 +11452,37 @@ fn emit_builtin_method(
                             bb.define(&onc, nx);
                             let i2 = bb.bin(BO::Add, i, one);
                             bb.define("__kret_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let res = b.load(&on).map_err(|e| alloc::format!("{}", e))?;
+                    if let Expr::Var(vn) = recv_expr { b.define(vn, res); }
+                    return Ok(Some(res));
+                }
+                "retainAll" if av.len() == 1 && em.kotlin => {
+                    // Kotlin `MutableList.retainAll(collection)`: keep elements contained in it.
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let rn = alloc::format!("__krc_r_{}", b.block_count());
+                    let cn = alloc::format!("__krc_c_{}", b.block_count());
+                    let on = alloc::format!("__krc_o_{}", b.block_count());
+                    b.define(&rn, recv); b.define(&cn, av[0]); b.define(&on, out); b.define("__krc_i", zero);
+                    let rnc = rn.clone(); let cnc = cn.clone(); let onc = on.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__krc_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__krc_i").map_err(|e| alloc::format!("{}", e))?;
+                            let src = bb.load(&rnc).map_err(|e| alloc::format!("{}", e))?;
+                            let col = bb.load(&cnc).map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[src, i]);
+                            let keep = bb.builtin(easy_lang_ir::B::Contains, &[col, x], Ty::Bool);
+                            let cur = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.if_else_value(keep, |b2| Ok(b2.builtin(B::Append, &[cur, x], Ty::Unit)), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&onc, nx);
+                            let i1 = bb.bin(BO::Add, i, one);
+                            bb.define("__krc_i", i1);
                             Ok(())
                         },
                     ).map_err(|e| alloc::format!("{}", e))?;
@@ -12764,7 +12822,11 @@ fn emit_builtin_method(
                     }
                     return Ok(Some(o));
                 }
-                "reversed" | "asReversed" => return Ok(Some(b.builtin(B::Reversed, &[recv], Ty::Unit))),
+                "reversed" | "asReversed" => {
+                    // Kotlin `reversed()` / `asReversed()` both yield the elements in reverse order
+                    // in the eager demo model.
+                    return Ok(Some(b.builtin(B::Reversed, &[recv], Ty::Unit)));
+                }
                 "withIndex" if av.is_empty() && em.kotlin => {
                     // Kotlin `xs.withIndex()` -> list of [index, value] pairs (as lists).
                     let n = b.coll_op(CollOp::Len, &[recv]);
@@ -12846,6 +12908,55 @@ fn emit_builtin_method(
                     let out = b.coll_op(CollOp::Concat, &[t, suf]);
                     if let Expr::Var(v) = recv_expr { b.define(v, out); }
                     return Ok(Some(mid));
+                }
+                "subList" if em.kotlin && av.len() == 2 => {
+                    // Kotlin `List.subList(from, to)`: view as slice (eager copy here).
+                    return Ok(Some(b.coll_op(easy_lang_ir::CollOp::Slice, &[recv, av[0], av[1]])));
+                }
+                "slice" if em.kotlin && av.len() == 1 && matches!(margs.first(), Some(Expr::Call(n, _)) if matches!(n.as_str(), "__range" | "__range_step" | "__down_to" | "__until")) => {
+                    // Kotlin `xs.slice(1..2)`: range argument selects a contiguous slice.
+                    let range = emit_expr(em, b, &margs[0])?;
+                    let rn = b.coll_op(CollOp::Len, &[range]);
+                    let z = b.const_i64(0);
+                    let has = b.bin(BO::Gt, rn, z);
+                    let one = b.const_i64(1);
+                    let last_i = b.bin(BO::Sub, rn, one);
+                    let start = b.coll_op(CollOp::ListGet, &[range, z]);
+                    let endv = b.coll_op(CollOp::ListGet, &[range, last_i]);
+                    let end1 = b.bin(BO::Add, endv, one);
+                    let empty = b.coll_op(CollOp::NewList, &[]);
+                    let sl = b.coll_op(CollOp::Slice, &[recv, start, end1]);
+                    return Ok(Some(b.if_else_value(has, |_| Ok(sl), |_| Ok(empty)).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "slice" if em.kotlin && av.len() == 1 && match margs.first() { Some(Expr::List(..)) => true, Some(Expr::Call(n, _)) => matches!(n.as_str(), "listOf" | "mutableListOf" | "arrayListOf" | "__typed_list"), _ => false } => {
+                    // Kotlin `xs.slice(listOf(0, 2))`: pick the listed indices.
+                    let idxs = av[0];
+                    let k = b.coll_op(CollOp::Len, &[idxs]);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let in_ = alloc::format!("__ksl_i_{}", b.block_count());
+                    let oi = alloc::format!("__ksl_o_{}", b.block_count());
+                    let xi = alloc::format!("__ksl_x_{}", b.block_count());
+                    b.define(&in_, idxs); b.define(&oi, out); b.define(&xi, recv); b.define("__ksl_k", z);
+                    let ic = in_.clone(); let oc = oi.clone(); let xc = xi.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__ksl_k").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, k)) },
+                        |bb| {
+                            let i = bb.load("__ksl_k").map_err(|e| alloc::format!("{}", e))?;
+                            let ids = bb.load(&ic).map_err(|e| alloc::format!("{}", e))?;
+                            let xs = bb.load(&xc).map_err(|e| alloc::format!("{}", e))?;
+                            let idx = bb.coll_op(CollOp::ListGet, &[ids, i]);
+                            let x = bb.coll_op(CollOp::ListGet, &[xs, idx]);
+                            let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.builtin(B::Append, &[cur, x], Ty::Unit);
+                            bb.define(&oc, nx);
+                            let i1 = bb.bin(BO::Add, i, one);
+                            bb.define("__ksl_k", i1);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&oi).map_err(|e| alloc::format!("{}", e))?));
                 }
                 "slice" => {
                     // Array/Object slice: `xs.slice(start)` / `xs.slice(start, end)` (negative
@@ -13153,6 +13264,74 @@ fn emit_builtin_method(
                     }
                     return Ok(Some(b.coll_op(CollOp::Len, &[recv])));
                 }
+                "reduceOrNull" if av.len() == 1 && em.kotlin => {
+                    // Kotlin `reduceOrNull { acc, x -> ... }`: like reduce, 0 when empty.
+                    let f = av[0];
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let has = b.bin(BO::Gt, n, zero);
+                    let first = b.coll_op(CollOp::ListGet, &[recv, zero]);
+                    let accn = alloc::format!("__ron_a_{}", b.block_count());
+                    b.define(&accn, first);
+                    b.define("__ron_i", one);
+                    let recv_n = alloc::format!("__ron_r_{}", b.block_count());
+                    b.define(&recv_n, recv);
+                    let ac = accn.clone(); let rn_c = recv_n.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__ron_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__ron_i").map_err(|e| alloc::format!("{}", e))?;
+                            let xs = bb.load(&rn_c).map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[xs, i]);
+                            let acc = bb.load(&ac).map_err(|e| alloc::format!("{}", e))?;
+                            let r = bb.call_ind2(f, acc, x);
+                            bb.define(&ac, r);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__ron_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let res = b.load(&ac).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.if_else_value(has, |_| Ok(res), |_| Ok(zero)).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "sumBy" | "sumByDouble" if av.len() == 1 && em.kotlin => {
+                    // Kotlin `sumBy { selector }` (Int) / `sumByDouble { selector }` (Double).
+                    let f = av[0];
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let accn = alloc::format!("__sby_a_{}", b.block_count());
+                    let recv_n = alloc::format!("__sby_r_{}", b.block_count());
+                    let init = if name == "sumByDouble" { b.const_f64(0.0) } else { zero };
+                    b.define(&accn, init);
+                    b.define(&recv_n, recv);
+                    b.define("__sby_i", zero);
+                    let ac = accn.clone(); let rn_c = recv_n.clone();
+                    let is_dbl = name == "sumByDouble";
+                    b.while_loop(
+                        |bb| { let i = bb.load("__sby_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__sby_i").map_err(|e| alloc::format!("{}", e))?;
+                            let xs = bb.load(&rn_c).map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[xs, i]);
+                            let v = bb.call_ind(f, x);
+                            let acc = bb.load(&ac).map_err(|e| alloc::format!("{}", e))?;
+                            let r = if is_dbl {
+                                let vf = if matches!(bb.ty_of(v), Ty::F64 | Ty::F32) { v } else { bb.builtin(B::ToDouble, &[v], Ty::F64) };
+                                let af = if matches!(bb.ty_of(acc), Ty::F64 | Ty::F32) { acc } else { bb.builtin(B::ToDouble, &[acc], Ty::F64) };
+                                bb.bin(BO::Add, af, vf)
+                            } else {
+                                bb.bin(BO::Add, acc, v)
+                            };
+                            bb.define(&ac, r);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__sby_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&ac).map_err(|e| alloc::format!("{}", e))?));
+                }
                 "reduce" => {
                     if av.len() == 1 {
                         // Dart reduce(fn): fold starting from the first element.
@@ -13366,6 +13545,178 @@ fn emit_builtin_method(
                             bb.define(&onc, nx);
                             let i1 = bb.bin(BO::Add, i, one);
                             bb.define("__mm_i", i1);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "filter" if av.len() == 1 && em.kotlin => {
+                    // Kotlin `Map.filter { (k, v) -> bool }`: new map with matching entries.
+                    let f = av[0];
+                    if let Some(Expr::ClosureRef(fname, _)) = margs.first() {
+                        if let Some(lf) = em.funcs.iter().find(|ff| &ff.name == fname) {
+                            for (pn, _) in lf.params.iter() {
+                                em.var_kinds.borrow_mut().insert(pn.clone(), RecvKind::List);
+                            }
+                        }
+                    }
+                    let ks = b.builtin(B::Keys, &[recv], Ty::Unit);
+                    let n = b.coll_op(CollOp::Len, &[ks]);
+                    let out = b.coll_op(CollOp::NewDict, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let kn = alloc::format!("__mf_k_{}", b.block_count());
+                    let mn = alloc::format!("__mf_m_{}", b.block_count());
+                    let on = alloc::format!("__mf_o_{}", b.block_count());
+                    b.define(&kn, ks); b.define(&mn, recv); b.define(&on, out); b.define("__mf_i", zero);
+                    let knc = kn.clone(); let mnc = mn.clone(); let onc = on.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__mf_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__mf_i").map_err(|e| alloc::format!("{}", e))?;
+                            let kv = bb.load(&knc).map_err(|e| alloc::format!("{}", e))?;
+                            let k = bb.coll_op(CollOp::ListGet, &[kv, i]);
+                            let mv = bb.load(&mnc).map_err(|e| alloc::format!("{}", e))?;
+                            let v = bb.coll_op(CollOp::DictGet, &[mv, k]);
+                            let pair = bb.coll_op(CollOp::NewList, &[k, v]);
+                            let r = bb.call_ind(f, pair);
+                            let z = bb.const_i64(0);
+                            let keep = bb.bin(BO::Ne, r, z);
+                            let cur = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.if_else_value(keep, |b2| Ok(b2.coll_op(CollOp::DictSet, &[cur, k, v])), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&onc, nx);
+                            let i1 = bb.bin(BO::Add, i, one);
+                            bb.define("__mf_i", i1);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "toList" | "toMutableMap" | "toMap" if av.is_empty() && em.kotlin => {
+                    if name != "toList" { return Ok(Some(recv)); }
+                    // Kotlin `Map.toList()` -> list of `[key, value]` pairs (same as entries).
+                    let ks = b.builtin(B::Keys, &[recv], Ty::Unit);
+                    let n = b.coll_op(CollOp::Len, &[ks]);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let kn = alloc::format!("__mtl_k_{}", b.block_count());
+                    let mn = alloc::format!("__mtl_m_{}", b.block_count());
+                    let on = alloc::format!("__mtl_o_{}", b.block_count());
+                    b.define(&kn, ks); b.define(&mn, recv); b.define(&on, out); b.define("__mtl_i", zero);
+                    let knc = kn.clone(); let mnc = mn.clone(); let onc = on.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__mtl_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__mtl_i").map_err(|e| alloc::format!("{}", e))?;
+                            let kv = bb.load(&knc).map_err(|e| alloc::format!("{}", e))?;
+                            let k = bb.coll_op(CollOp::ListGet, &[kv, i]);
+                            let mv = bb.load(&mnc).map_err(|e| alloc::format!("{}", e))?;
+                            let v = bb.coll_op(CollOp::DictGet, &[mv, k]);
+                            let pair = bb.coll_op(CollOp::NewList, &[k, v]);
+                            let cur = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.builtin(easy_lang_ir::B::Append, &[cur, pair], Ty::Unit);
+                            bb.define(&onc, nx);
+                            let i1 = bb.bin(BO::Add, i, one);
+                            bb.define("__mtl_i", i1);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "plus" if av.len() == 1 && em.kotlin => {
+                    // Kotlin `map + other`: merge entries of `other` (a map or a [k, v] pair).
+                    let other = av[0];
+                    let tk = b.builtin(easy_lang_ir::B::TypeOf, &[other], Ty::Str);
+                    let dk = b.const_str("dict");
+                    let is_d = b.bin(BO::Eq, tk, dk);
+                    let src = b.if_else_value(is_d, |_| Ok(other), |bb2| Ok(bb2.coll_op(CollOp::NewList, &[other]))).map_err(|e| alloc::format!("{}", e))?;
+                    let ks = b.builtin(B::Keys, &[recv], Ty::Unit);
+                    let n = b.coll_op(CollOp::Len, &[ks]);
+                    let out = b.coll_op(CollOp::NewDict, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let kn = alloc::format!("__mp_k_{}", b.block_count());
+                    let mn = alloc::format!("__mp_m_{}", b.block_count());
+                    let on = alloc::format!("__mp_o_{}", b.block_count());
+                    b.define(&kn, ks); b.define(&mn, recv); b.define(&on, out); b.define("__mp_i", zero);
+                    let knc = kn.clone(); let mnc = mn.clone(); let onc = on.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__mp_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__mp_i").map_err(|e| alloc::format!("{}", e))?;
+                            let kv = bb.load(&knc).map_err(|e| alloc::format!("{}", e))?;
+                            let k = bb.coll_op(CollOp::ListGet, &[kv, i]);
+                            let mv = bb.load(&mnc).map_err(|e| alloc::format!("{}", e))?;
+                            let v = bb.coll_op(CollOp::DictGet, &[mv, k]);
+                            let cur = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.coll_op(CollOp::DictSet, &[cur, k, v]);
+                            bb.define(&onc, nx);
+                            let i1 = bb.bin(BO::Add, i, one);
+                            bb.define("__mp_i", i1);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    // merge other into out
+                    let out0 = b.load(&on).map_err(|e| alloc::format!("{}", e))?;
+                    let oks = b.builtin(B::Keys, &[src], Ty::Unit);
+                    let on2 = b.coll_op(CollOp::Len, &[oks]);
+                    let oksn = alloc::format!("__mp_ok_{}", b.block_count());
+                    let srcn = alloc::format!("__mp_src_{}", b.block_count());
+                    b.define(&oksn, oks); b.define(&srcn, src); b.define(&on, out0); b.define("__mp_j", zero);
+                    let okc = oksn.clone(); let srcc = srcn.clone(); let onc2 = on.clone();
+                    b.while_loop(
+                        |bb| { let j = bb.load("__mp_j").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, j, on2)) },
+                        |bb| {
+                            let j = bb.load("__mp_j").map_err(|e| alloc::format!("{}", e))?;
+                            let okv = bb.load(&okc).map_err(|e| alloc::format!("{}", e))?;
+                            let k = bb.coll_op(CollOp::ListGet, &[okv, j]);
+                            let sv = bb.load(&srcc).map_err(|e| alloc::format!("{}", e))?;
+                            let v = bb.coll_op(CollOp::DictGet, &[sv, k]);
+                            let cur = bb.load(&onc2).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.coll_op(CollOp::DictSet, &[cur, k, v]);
+                            bb.define(&onc2, nx);
+                            let j1 = bb.bin(BO::Add, j, one);
+                            bb.define("__mp_j", j1);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "minus" if av.len() == 1 && em.kotlin => {
+                    // Kotlin `map - key` / `map - listOf(key, ...)`: copy without the removed keys.
+                    let key = av[0];
+                    let tk = b.builtin(easy_lang_ir::B::TypeOf, &[key], Ty::Str);
+                    let lk = b.const_str("list");
+                    let is_l = b.bin(BO::Eq, tk, lk);
+                    let rem = b.if_else_value(is_l, |_| Ok(key), |bb2| Ok(bb2.coll_op(CollOp::NewList, &[key]))).map_err(|e| alloc::format!("{}", e))?;
+                    let ks = b.builtin(B::Keys, &[recv], Ty::Unit);
+                    let n = b.coll_op(CollOp::Len, &[ks]);
+                    let out = b.coll_op(CollOp::NewDict, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let kn = alloc::format!("__mmk_k_{}", b.block_count());
+                    let mn = alloc::format!("__mmk_m_{}", b.block_count());
+                    let rn = alloc::format!("__mmk_r_{}", b.block_count());
+                    let on = alloc::format!("__mmk_o_{}", b.block_count());
+                    b.define(&kn, ks); b.define(&mn, recv); b.define(&rn, rem); b.define(&on, out); b.define("__mmk_i", zero);
+                    let knc = kn.clone(); let mnc = mn.clone(); let rnc = rn.clone(); let onc = on.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__mmk_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__mmk_i").map_err(|e| alloc::format!("{}", e))?;
+                            let kv = bb.load(&knc).map_err(|e| alloc::format!("{}", e))?;
+                            let k = bb.coll_op(CollOp::ListGet, &[kv, i]);
+                            let rv = bb.load(&rnc).map_err(|e| alloc::format!("{}", e))?;
+                            let drop = bb.builtin(easy_lang_ir::B::Contains, &[rv, k], Ty::Bool);
+                            let keep = bb.not(drop);
+                            let mv = bb.load(&mnc).map_err(|e| alloc::format!("{}", e))?;
+                            let v = bb.coll_op(CollOp::DictGet, &[mv, k]);
+                            let cur = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.if_else_value(keep, |b2| Ok(b2.coll_op(CollOp::DictSet, &[cur, k, v])), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&onc, nx);
+                            let i1 = bb.bin(BO::Add, i, one);
+                            bb.define("__mmk_i", i1);
                             Ok(())
                         },
                     ).map_err(|e| alloc::format!("{}", e))?;
@@ -32960,6 +33311,38 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     "limitedParallelism" if margs.len() == 1 => {
                         // Dispatchers.*.limitedParallelism(n): cooperative model -> same dispatcher.
                         return emit_expr(em, b, recv);
+                    }
+                    "toList" if margs.is_empty() && matches!(recv_kind_of(em, recv), RecvKind::Dict) => {
+                        // Kotlin `Map.toList()` -> list of `[key, value]` pairs.
+                        let mv = emit_expr(em, b, recv)?;
+                        let ks = b.builtin(easy_lang_ir::B::Keys, &[mv], Ty::Unit);
+                        let n = b.coll_op(easy_lang_ir::CollOp::Len, &[ks]);
+                        let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                        let zero = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        let kn = alloc::format!("__mtl2_k_{}", b.block_count());
+                        let mn = alloc::format!("__mtl2_m_{}", b.block_count());
+                        let on = alloc::format!("__mtl2_o_{}", b.block_count());
+                        b.define(&kn, ks); b.define(&mn, mv); b.define(&on, out); b.define("__mtl2_i", zero);
+                        let knc = kn.clone(); let mnc = mn.clone(); let onc = on.clone();
+                        b.while_loop(
+                            |bb| { let i = bb.load("__mtl2_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                            |bb| {
+                                let i = bb.load("__mtl2_i").map_err(|e| alloc::format!("{}", e))?;
+                                let kv = bb.load(&knc).map_err(|e| alloc::format!("{}", e))?;
+                                let k = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[kv, i]);
+                                let mvv = bb.load(&mnc).map_err(|e| alloc::format!("{}", e))?;
+                                let v = bb.coll_op(easy_lang_ir::CollOp::DictGet, &[mvv, k]);
+                                let pair = bb.coll_op(easy_lang_ir::CollOp::NewList, &[k, v]);
+                                let cur = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                                let nx = bb.builtin(easy_lang_ir::B::Append, &[cur, pair], Ty::Unit);
+                                bb.define(&onc, nx);
+                                let i1 = bb.bin(BinOp::Add, i, one);
+                                bb.define("__mtl2_i", i1);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(b.load(&on).map_err(|e| alloc::format!("{}", e))?);
                     }
                     "toList" if margs.is_empty() => {
                         // Flow.toList(): materialize lazy layers (`onStart`/`onEmpty`/`onEach`/
