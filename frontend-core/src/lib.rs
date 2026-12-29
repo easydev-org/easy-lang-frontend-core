@@ -11677,6 +11677,55 @@ fn emit_builtin_method(
                     ).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(b.load(&resn).map_err(|e| alloc::format!("{}", e))?));
                 }
+                "lastOrNull" if em.kotlin && av.len() <= 1 => {
+                    // Kotlin `lastOrNull()` / `lastOrNull { pred }`: last element (or last
+                    // matching), else null(0).
+                    let xs = recv;
+                    let n = b.coll_op(CollOp::Len, &[xs]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let resn = alloc::format!("__lon_r_{}", b.block_count());
+                    let foundn = alloc::format!("__lon_f_{}", b.block_count());
+                    b.define(&resn, zero);
+                    b.define(&foundn, zero);
+                    let xn = alloc::format!("__lon_x_{}", b.block_count());
+                    b.define(&xn, xs);
+                    // walk backwards: idx = n - 1 - i, stop once found
+                    b.define("__lon_i", zero);
+                    let rc = resn.clone(); let fc = foundn.clone(); let xc = xn.clone();
+                    let pred = if av.len() == 1 { Some(av[0]) } else { None };
+                    b.while_loop(
+                        |bb| {
+                            let i = bb.load("__lon_i").map_err(|e| alloc::format!("{}", e))?;
+                            let f = bb.load(&fc).map_err(|e| alloc::format!("{}", e))?;
+                            let go = bb.bin(BO::Eq, f, zero);
+                            let lt = bb.bin(BO::Lt, i, n);
+                            Ok(bb.bin(BO::And, lt, go))
+                        },
+                        |bb| {
+                            let i = bb.load("__lon_i").map_err(|e| alloc::format!("{}", e))?;
+                            let n1 = bb.bin(BO::Sub, n, one);
+                            let idx = bb.bin(BO::Sub, n1, i);
+                            let src = bb.load(&xc).map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[src, idx]);
+                            let ok = match pred {
+                                Some(p) => { let r = bb.call_ind(p, x); let z = bb.const_i64(0); bb.bin(BO::Ne, r, z) }
+                                None => bb.const_bool(true),
+                            };
+                            let old = bb.load(&rc).map_err(|e| alloc::format!("{}", e))?;
+                            let nv = bb.if_else_value(ok, |_| Ok(x), |_| Ok(old)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&rc, nv);
+                            let onev = bb.const_i64(1);
+                            let zz = bb.const_i64(0);
+                            let nf = bb.if_else_value(ok, |_| Ok(onev), |_| Ok(zz)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&fc, nf);
+                            let i1 = bb.bin(BO::Add, i, one);
+                            bb.define("__lon_i", i1);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&resn).map_err(|e| alloc::format!("{}", e))?));
+                }
                 "none" if em.kotlin && av.len() == 1 => {
                     // Kotlin `xs.none { pred }`: true when no element matches.
                     let xs = recv;
@@ -28512,6 +28561,24 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 if em.dart && tyname.contains('<') {
                     return emit_dart_generic_type_test(em, b, v, &tyname, &args[0]);
                 }
+                // Kotlin primitive `is` tests (`x is Int` / `is String` / `is Double` / `is Boolean` /
+                // `is Long` / `is Number` / `is Any`): decided from the value's static register type
+                // (literals, typed vars, typed collections). Class/interface tests use the tag path
+                // below.
+                if em.kotlin && matches!(tyname.as_str(), "Int" | "Long" | "Short" | "Byte" | "Char" | "Double" | "Float" | "Boolean" | "String" | "Number" | "Any") {
+                    // Decided at runtime from the value's dynamic type (`TypeOf` -> int/float/
+                    // bool/str/list/dict/...): `Any`-typed variables hold values of any shape.
+                    if tyname == "Any" { return Ok(b.const_bool(true)); }
+                    let tk = b.builtin(easy_lang_ir::B::TypeOf, &[v], Ty::Str);
+                    let ok = match tyname.as_str() {
+                        "String" => { let k = b.const_str("str"); b.bin(BinOp::Eq, tk, k) }
+                        "Boolean" => { let k = b.const_str("bool"); b.bin(BinOp::Eq, tk, k) }
+                        "Double" | "Float" => { let k = b.const_str("float"); b.bin(BinOp::Eq, tk, k) }
+                        "Number" => { let ki = b.const_str("int"); let kf = b.const_str("float"); let a = b.bin(BinOp::Eq, tk, ki); let c = b.bin(BinOp::Eq, tk, kf); b.bin(BinOp::Or, a, c) }
+                        _ => { let k = b.const_str("int"); b.bin(BinOp::Eq, tk, k) }
+                    };
+                    return Ok(ok);
+                }
                 if em.dart && matches!(tyname.as_str(), "int" | "double" | "num" | "bool" | "String" | "Object" | "dynamic" | "void") {
                     // Dart primitive `is` tests: decided from the expression's static type when
                     // known (literals, typed variables, typed collections); otherwise any non-null
@@ -32050,6 +32117,17 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         let rv = emit_expr(em, b, recv)?;
                         let radix = emit_expr(em, b, &margs[0])?;
                         return Ok(b.builtin(easy_lang_ir::B::NumToStringRadix, &[rv, radix], Ty::Str));
+                    }
+                    // Kotlin `Int.toLong()` / `toShort()` / `toByte()`: identity numeric value.
+                    "toLong" | "toShort" | "toByte" | "toInt" if margs.is_empty() && !matches!(recv_kind_of(em, recv), RecvKind::Str | RecvKind::List | RecvKind::Dict) && !expr_is_str(em, recv) => {
+                        // Only when the receiver is NOT a string (String.toInt/toLong handled in
+                        // RecvKind::Str): numeric conversions are value-preserving in the demo model.
+                        let rv = emit_expr(em, b, recv)?;
+                        let is_f = matches!(b.ty_of(rv), Ty::F64 | Ty::F32);
+                        if is_f {
+                            return Ok(b.builtin(easy_lang_ir::B::NumTrunc, &[rv], Ty::I64));
+                        }
+                        return Ok(rv);
                     }
                     // Kotlin `Char.digitToInt()`: digit value of a char (code point int or 1-char str).
                     "digitToInt" if margs.is_empty() => {

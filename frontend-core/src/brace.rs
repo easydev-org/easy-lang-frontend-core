@@ -1047,8 +1047,8 @@ impl P {
                     "str"|"string"|"String" => Ty::Str,
                     "char" => Ty::I32,
                     "void"|"unit"|"()" => Ty::Unit,
-                    // `java.lang.Object` is an untyped reference: any reference/value assignable.
-                    "Object" => Ty::Unit,
+                    // `java.lang.Object` / Kotlin `Any` is an untyped reference: any value assignable.
+                    "Object" | "Any" | "any" => Ty::Unit,
                     _ => Ty::I64, // user type / type param / unknown -> i64 handle
                 };
                 // Dart nullable type `T?`.
@@ -4387,8 +4387,20 @@ impl P {
                     continue;
                 }
             }
-            if self.at_kw("as") && matches!(self.peek_n(1), Tk::Id(_)) && !self.syn.kotlin {
-                self.i += 2;
+            if self.at_kw("as") && matches!(self.peek_n(1), Tk::Id(_)) {
+                // Kotlin `x as T` / `x as? T`: type test + identity cast at runtime; the verifier
+                // in the demo subset keeps the operand value (nullable `as?` yields null on mismatch
+                // handled at emit). Skip the type name and any generic args.
+                self.i += 1;
+                let _ = self.ident();
+                if self.at_op("<") {
+                    let mut depth = 0i32;
+                    while !matches!(self.peek(), Tk::Eof) {
+                        if self.at_op("<") { depth += 1; } else if self.at_op(">") { depth -= 1; if depth == 0 { self.i += 1; break; } }
+                        self.i += 1;
+                    }
+                }
+                if self.at_op("?") { self.i += 1; }
                 continue;
             }
             // Java `x instanceof T` / pattern matching `x instanceof T s`.
