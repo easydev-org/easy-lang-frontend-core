@@ -4623,6 +4623,17 @@ fn receiver_class_of(em: &Emitter, recv: &Expr) -> Option<String> {
             Some(raw.to_string())
         }
         Expr::Call(n, _) if em.structs.contains_key(n) => Some(n.clone()),
+        // `Color.RED` parses to `__new_Color(ord)` and `Color.valueOf("GREEN")` to
+        // `Call("Color.valueOf", ..)`: both denote an enum instance of `Color`.
+        Expr::Call(n, _) if n.starts_with("__new_") => {
+            let raw = &n["__new_".len()..];
+            let base = raw.split('<').next().unwrap_or(raw);
+            if em.enums.iter().any(|(e, _)| e == base) { Some(base.to_string()) } else { None }
+        }
+        Expr::Call(n, _) if n.ends_with(".valueOf") => {
+            let base = n.trim_end_matches(".valueOf");
+            if em.enums.iter().any(|(e, _)| e == base) { Some(base.to_string()) } else { None }
+        }
         Expr::Field(base, fname) => {
             let bcls = receiver_class_of(em, base)?;
             let fcls = em.struct_field_classes.get(&bcls).and_then(|m| m.get(fname)).cloned()?;
@@ -5677,6 +5688,19 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
 }
 
 fn record_var_class_inner(em: &Emitter, var: &str, rhs: &Expr) {
+    // Kotlin `val q = p.copy(...)` (data class copy): the result keeps the receiver's class.
+    if em.kotlin {
+        if let Expr::Method(r, m, _) = rhs {
+            if m == "copy" {
+                if let Some(cls) = receiver_class_of(em, r) {
+                    if em.structs.contains_key(&cls) {
+                        em.var_types.borrow_mut().insert(var.to_string(), cls);
+                        return;
+                    }
+                }
+            }
+        }
+    }
     if em.host_jvm {
         if matches!(rhs, Expr::ClosureRef(..) | Expr::FnRef(_) | Expr::Lambda(..) | Expr::NamedLambda(..)) {
             em.jamo_closure_vars.borrow_mut().insert(var.to_string());
@@ -21024,6 +21048,37 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 ).map_err(|e| alloc::format!("{}", e))?;
                 return b.load(&on).map_err(|e| alloc::format!("{}", e));
             }
+            // Kotlin enum equality: `Color.RED == Color.valueOf("RED")` — enum instances compare by
+            // ordinal (the enum has no user equals method). Applies when either side's static class
+            // is an enum type.
+            if em.kotlin && (*op == BinOp::Eq || *op == BinOp::Ne) {
+                let is_enum_expr = |e: &Expr| -> bool {
+                    if let Some(cls) = receiver_class_of(em, e) {
+                        if em.enums.iter().any(|(n, _)| *n == cls) { return true; }
+                    }
+                    false
+                };
+                if is_enum_expr(l) || is_enum_expr(r) {
+                    let lv = emit_expr(em, b, l)?;
+                    let rv = emit_expr(em, b, r)?;
+                    let lo = b.obj_get(lv, "ord");
+                    let ro = b.obj_get(rv, "ord");
+                    let eq = b.bin(BinOp::Eq, lo, ro);
+                    return Ok(if *op == BinOp::Ne { b.not(eq) } else { eq });
+                }
+            }
+            // Kotlin `a == b` where `a`'s class declares `equals(other)`: structural equality.
+            if em.kotlin && (*op == BinOp::Eq || *op == BinOp::Ne) {
+                if let Some(cls) = receiver_class_of(em, l) {
+                    if let Some(owner) = resolve_method_owner(em, &cls, "equals") {
+                        let lv = emit_expr(em, b, l)?;
+                        let rv = emit_expr(em, b, r)?;
+                        if let Some(res) = emit_user_method(em, b, &owner, "equals", lv, &[rv], &[(**r).clone()])? {
+                            return Ok(if *op == BinOp::Ne { b.not(res) } else { res });
+                        }
+                    }
+                }
+            }
             // Kotlin operator overloading: `a + b` where a's class declares `operator fun plus`.
             if *op == BinOp::Add && em.kotlin {
                 if let Some(cls) = receiver_class_of(em, l) {
@@ -34601,6 +34656,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 cargs.extend(margs.iter().cloned());
                 return emit_expr(em, b, &Expr::Call(String::from("String.format"), cargs));
             }
+            // Kotlin enum `Color.valueOf("GREEN")` / `Color.values()` written as methods on the
+            // enum type name -> the Call path (target `Color.valueOf`).
+            if em.kotlin && matches!(mname.as_str(), "valueOf" | "values") && margs.len() <= 1 {
+                if let Expr::Var(ename) = &**recv {
+                    if em.enums.iter().any(|(n, _)| n == ename) {
+                        return emit_expr(em, b, &Expr::Call(alloc::format!("{}.{}", ename, mname), margs.to_vec()));
+                    }
+                }
+            }
             // Java enum `Color.valueOf("GREEN")` written as a method on the enum type name.
             if em.host_jvm && !em.kotlin && mname == "valueOf" && margs.len() == 1 {
                 if let Expr::Var(ename) = &**recv {
@@ -35018,6 +35082,39 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                                 return Ok(r);
                             }
                         }
+                    }
+                }
+                // Dynamic receiver (element of a `Color.values()` list, `map { it.ordinal }`, ...):
+                // dispatch by the object's runtime class tag once the expression type is unknown.
+                if receiver_class_of(em, a).is_none() && !matches!(recv_kind_of(em, a), RecvKind::Str) {
+                    if let Ok(rv) = emit_expr(em, b, a) {
+                        let tag = b.obj_get(rv, CLASS_TAG_FIELD);
+                        let z = b.const_i64(0);
+                        let ord = b.obj_get(rv, "ord");
+                        let mut res = ord;
+                        for (ename, consts) in em.enums.iter().rev() {
+                            let cid = b.const_i64(em.class_ids.get(ename).copied().unwrap_or(0));
+                            let is_e = b.bin(BinOp::Eq, tag, cid);
+                            let mut val = if fname == "ordinal" {
+                                ord
+                            } else {
+                                // name by ordinal value
+                                let mut acc: Option<u32> = None;
+                                for (k, c) in consts.iter().enumerate().rev() {
+                                    let cs = b.const_str(c);
+                                    let ki = b.const_i64(k as i64);
+                                    let eq = b.bin(BinOp::Eq, ord, ki);
+                                    acc = Some(match acc {
+                                        None => b.if_else_value(eq, |_| Ok(cs), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?,
+                                        Some(prev) => b.if_else_value(eq, |_| Ok(cs), |_| Ok(prev)).map_err(|e| alloc::format!("{}", e))?,
+                                    });
+                                }
+                                acc.unwrap_or(z)
+                            };
+                            res = b.if_else_value(is_e, |_| Ok(val), |_| Ok(res)).map_err(|e| alloc::format!("{}", e))?;
+                            let _ = &mut val;
+                        }
+                        return Ok(res);
                     }
                 }
             }

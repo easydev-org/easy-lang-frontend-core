@@ -24,7 +24,7 @@ fn type_of_keyword(w: &str) -> Option<Ty> {
         "int"|"i32"|"Integer"|"Int" => Ty::I32,
         "i64"|"long"|"uint"|"byte"|"short"|"isize"|"usize"|"num"|"number" => Ty::I64,
         "float"|"double"|"f32"|"f64"|"real"|"Float"|"Double" => Ty::F64,
-        "bool"|"boolean"|"Bool" => Ty::Bool,
+        "bool"|"boolean"|"Bool"|"Boolean" => Ty::Bool,
         "str"|"string"|"String" => Ty::Str,
         "char" => Ty::I32,
         _ => return None,
@@ -1055,7 +1055,7 @@ impl P {
                 let t = match w.as_str() {
                     "int"|"i64"|"long"|"i32"|"uint"|"number"|"num"|"Integer"|"Int"|"i"|"isize"|"usize"|"byte"|"short" | "let" => Ty::I64,
                     "float"|"double"|"f64"|"f32"|"real"|"Float"|"Double" => Ty::F64,
-                    "bool"|"boolean"|"Bool" => Ty::Bool,
+                    "bool"|"boolean"|"Bool"|"Boolean" => Ty::Bool,
                     "str"|"string"|"String" => Ty::Str,
                     "char" => Ty::I32,
                     "void"|"unit"|"()" => Ty::Unit,
@@ -1576,7 +1576,8 @@ impl P {
 
     /// Kotlin `data class X(val a: T, val b: T)` — primary constructor becomes fields.
     fn parse_kotlin_data_class(&mut self) -> Result<StructDecl, String> {
-        if self.at_kw("data") { self.i += 1; }
+        let mut is_data = false;
+        if self.at_kw("data") { self.i += 1; is_data = true; }
         self.i += 1; // class
         let name = self.ident()?;
         // Optional superclass `: Base()` (Kotlin) — after the primary ctor or before the body.
@@ -1675,6 +1676,41 @@ impl P {
             }
             methods.push(Func { name: String::from("__copy"), tparams: Vec::new(), params: Vec::new(), ret: Ty::Unit,
                 body: alloc::vec![Stmt::Return(Expr::Call(alloc::format!("__new_{}", name), cargs))], is_static: false, is_export: false, defaults: Vec::new() });
+        }
+        // Kotlin `data class` auto-generates `toString()` ("P(x=1, y=2)") and `equals(other)`
+        // (same class and all primary-constructor fields equal).
+        if is_data && !fields.is_empty() {
+            let has_to_string = methods.iter().any(|m| m.name == "toString");
+            let has_equals = methods.iter().any(|m| m.name == "equals");
+            if !has_to_string {
+                // build "Name(f1=v1, f2=v2)" by string concatenation
+                let mut e = Expr::Str(alloc::format!("{}(", name));
+                for (k, (fnm, _)) in fields.iter().enumerate() {
+                    if k > 0 { e = Expr::Bin(BinOp::Add, Box::new(e), Box::new(Expr::Str(String::from(", ")))); }
+                    e = Expr::Bin(BinOp::Add, Box::new(e), Box::new(Expr::Str(alloc::format!("{}=", fnm))));
+                    e = Expr::Bin(BinOp::Add, Box::new(e), Box::new(Expr::Field(Box::new(Expr::Var(String::from("this"))), fnm.clone())));
+                }
+                e = Expr::Bin(BinOp::Add, Box::new(e), Box::new(Expr::Str(String::from(")"))));
+                methods.push(Func { name: String::from("toString"), tparams: Vec::new(), params: Vec::new(), ret: Ty::Str, body: alloc::vec![Stmt::Return(e)], is_static: false, is_export: false, defaults: Vec::new() });
+            }
+            if !has_equals {
+                let me = || Expr::Var(String::from("this"));
+                let oth = || Expr::Var(String::from("other"));
+                let mut cond = Expr::Call(String::from("__is_type"), alloc::vec![oth(), Expr::Str(name.clone())]);
+                for (fnm, _) in fields.iter() {
+                    let a = Expr::Field(Box::new(me()), fnm.clone());
+                    let b = Expr::Field(Box::new(oth()), fnm.clone());
+                    let eq = Expr::Bin(BinOp::Eq, Box::new(a), Box::new(b));
+                    cond = Expr::Bin(BinOp::And, Box::new(cond), Box::new(eq));
+                }
+                methods.push(Func { name: String::from("equals"), tparams: Vec::new(), params: alloc::vec![(String::from("other"), Ty::I64)], ret: Ty::Bool, body: alloc::vec![Stmt::Return(cond)], is_static: false, is_export: false, defaults: Vec::new() });
+                // hashCode: combine field values (sum * 31 + f).
+                let mut h = Expr::Int(1);
+                for (fnm, _) in fields.iter() {
+                    h = Expr::Bin(BinOp::Add, Box::new(Expr::Bin(BinOp::Mul, Box::new(h), Box::new(Expr::Int(31)))), Box::new(Expr::Field(Box::new(Expr::Var(String::from("this"))), fnm.clone())));
+                }
+                methods.push(Func { name: String::from("hashCode"), tparams: Vec::new(), params: Vec::new(), ret: Ty::I64, body: alloc::vec![Stmt::Return(h)], is_static: false, is_export: false, defaults: Vec::new() });
+            }
         }
         // Kotlin also allows the superclass after the body-less header, handled above.
         Ok(StructDecl { name, tparams: Vec::new(), base, ifaces: Vec::new(), fields, methods })
