@@ -11122,16 +11122,41 @@ fn emit_builtin_method(
                     return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
                 }
                 "joinToString" => {
-                    // Kotlin `joinToString([separator][, transform])`: separator defaults to ",";
-                    // an optional transform lambda is applied to each element.
-                    let sep = if av.len() >= 1 { av[0] } else { b.const_str(",") };
-                    let xform: Option<u32> = if margs.len() >= 2 && matches!(margs[1], Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_)) {
-                        Some(emit_expr(em, b, &margs[1])?)
-                    } else { None };
+                    // Kotlin `joinToString([separator][, prefix][, postfix][, transform])`:
+                    // separator defaults to ", "; named arguments `separator = ...`,
+                    // `prefix = ...`, `postfix = ...`, `transform = ...` are supported.
+                    let mut sep = b.const_str(", ");
+                    let mut prefix = b.const_str("");
+                    let mut postfix = b.const_str("");
+                    let mut xform: Option<u32> = None;
+                    let mut pos = 0usize;
+                    let is_fn = |e: &Expr| matches!(e, Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_));
+                    for (k, a) in margs.iter().enumerate() {
+                        if let Expr::Call(n2, a2) = a {
+                            if n2 == "__named" && a2.len() == 2 {
+                                if let Expr::Str(key) = &a2[0] {
+                                    let v = emit_expr(em, b, &a2[1])?;
+                                    match key.as_str() {
+                                        "separator" => sep = v,
+                                        "prefix" => prefix = v,
+                                        "postfix" => postfix = v,
+                                        "transform" => xform = Some(v),
+                                        _ => {}
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        if is_fn(a) { xform = Some(emit_expr(em, b, a)?); continue; }
+                        if pos == 0 { sep = av.get(k).copied().unwrap_or(sep); }
+                        pos += 1;
+                    }
                     let elems = if let Some(f) = xform {
                         emit_array_method(em, b, "map", recv, f)?
                     } else { recv };
-                    return Ok(Some(b.builtin(B::Join, &[sep, elems], Ty::Str)));
+                    let joined = b.builtin(B::Join, &[sep, elems], Ty::Str);
+                    let with_pre = b.bin(BO::Add, prefix, joined);
+                    return Ok(Some(b.bin(BO::Add, with_pre, postfix)));
                 }
                 "sortBy" if av.len() == 1 && em.kotlin => {
                     // Kotlin `MutableList.sortBy { key }`: in-place sort by key, rebind receiver.
@@ -12168,14 +12193,15 @@ fn emit_builtin_method(
                     return Ok(Some(bestv));
                 }
                 "sortedWith" if av.len() == 1 && em.kotlin => {
-                    // Kotlin `xs.sortedWith(comparator)`: default ascending sort for the common
-                    // `compareBy { key }` / `naturalOrder()` forms.
+                    // Kotlin `xs.sortedWith(comparator)`: `compareBy { key }` ascending /
+                    // `compareByDescending { key }` descending (selection sort by key lambda).
+                    let mut desc = false;
                     let keyf: Option<u32> = match margs.first() {
                         Some(Expr::Call(n2, a2)) if n2 == "compareBy" && a2.len() == 1 => Some(emit_expr(em, b, &a2[0])?),
+                        Some(Expr::Call(n2, a2)) if n2 == "compareByDescending" && a2.len() == 1 => { desc = true; Some(emit_expr(em, b, &a2[0])?) },
                         _ => None,
                     };
                     if let Some(f) = keyf {
-                        // Reuse selection sort by key lambda.
                         let n = b.coll_op(CollOp::Len, &[recv]);
                         let zero = b.const_i64(0);
                         let one = b.const_i64(1);
@@ -12208,7 +12234,7 @@ fn emit_builtin_method(
                                         let ck = bbb.call_ind(f, cur);
                                         let best = bbb.load(&bnc).map_err(|e| alloc::format!("{}", e))?;
                                         let bk = bbb.call_ind(f, best);
-                                        let less = bbb.bin(BO::Lt, ck, bk);
+                                        let less = if desc { bbb.bin(BO::Gt, ck, bk) } else { bbb.bin(BO::Lt, ck, bk) };
                                         let oldi = bbb.load(&binc).map_err(|e| alloc::format!("{}", e))?;
                                         let nb = bbb.if_else_value(less, |_| Ok(cur), |_| Ok(best)).map_err(|e| alloc::format!("{}", e))?;
                                         let nbi = bbb.if_else_value(less, |_| Ok(j), |_| Ok(oldi)).map_err(|e| alloc::format!("{}", e))?;
@@ -13069,6 +13095,19 @@ fn emit_builtin_method(
                     let has = b.builtin(B::Contains, &[ks, av[0]], Ty::Bool);
                     let cur = b.coll_op(CollOp::DictGet, &[recv, av[0]]);
                     return b.if_else_value(has, |_| Ok(cur), |_| Ok(av[1])).map_err(|e| alloc::format!("{}", e)).map(Some);
+                }
+                "getValue" if av.len() == 1 && em.kotlin => {
+                    // Kotlin Map.getValue(key): value for the key (0/null when absent in the demo
+                    // model).
+                    return Ok(Some(b.coll_op(CollOp::DictGet, &[recv, av[0]])));
+                }
+                "getOrElse" if av.len() == 2 && em.kotlin => {
+                    // Kotlin Map.getOrElse(key) { default }: existing value or lambda result.
+                    let ks = b.builtin(B::Keys, &[recv], Ty::Unit);
+                    let has = b.builtin(B::Contains, &[ks, av[0]], Ty::Bool);
+                    let cur = b.coll_op(CollOp::DictGet, &[recv, av[0]]);
+                    let dflt = b.call_ind(av[1], av[0]);
+                    return b.if_else_value(has, |_| Ok(cur), |_| Ok(dflt)).map_err(|e| alloc::format!("{}", e)).map(Some);
                 }
                 "putAll" if av.len() == 1 && em.kotlin => {
                     // Kotlin MutableMap.putAll(other): copy every key/value of `other` into recv.
@@ -18256,6 +18295,77 @@ fn emit_dart_method(em: &Emitter, b: &mut FnBuilder, recv: &Expr, mname: &str, m
             },
         ).map_err(|e| alloc::format!("{}", e))?;
         return Ok(Some(b.const_i64(0)));
+    }
+    // Kotlin Set operations over list-backed sets: union / intersect / subtract.
+    if em.kotlin && matches!(mname, "union" | "intersect" | "subtract") && margs.len() == 1 && matches!(recv_kind_of(em, recv), RecvKind::List | RecvKind::Unknown) {
+        let a = emit_expr(em, b, recv)?;
+        let c = emit_expr(em, b, &margs[0])?;
+        match mname {
+            "union" => {
+                let all = b.coll_op(CollOp::Concat, &[a, c]);
+                return Ok(Some(b.builtin(easy_lang_ir::B::SetNew, &[all], Ty::Unit)));
+            }
+            "intersect" => {
+                let n = b.coll_op(CollOp::Len, &[a]);
+                let out = b.coll_op(CollOp::NewList, &[]);
+                let z = b.const_i64(0);
+                let one = b.const_i64(1);
+                let an = alloc::format!("__ki_a_{}", b.block_count());
+                let cn = alloc::format!("__ki_c_{}", b.block_count());
+                let on = alloc::format!("__ki_o_{}", b.block_count());
+                b.define(&an, a); b.define(&cn, c); b.define(&on, out); b.define("__ki_i", z);
+                let ac = an.clone(); let cc = cn.clone(); let oc = on.clone();
+                b.while_loop(
+                    |bb| { let i = bb.load("__ki_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__ki_i").map_err(|e| alloc::format!("{}", e))?;
+                        let av = bb.load(&ac).map_err(|e| alloc::format!("{}", e))?;
+                        let cv = bb.load(&cc).map_err(|e| alloc::format!("{}", e))?;
+                        let x = bb.coll_op(CollOp::ListGet, &[av, i]);
+                        let has = bb.builtin(easy_lang_ir::B::Contains, &[cv, x], Ty::Bool);
+                        let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                        let nx = bb.if_else_value(has, |b2| Ok(b2.builtin(easy_lang_ir::B::Append, &[cur, x], Ty::Unit)), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                        bb.define(&oc, nx);
+                        let i1 = bb.bin(BO::Add, i, one);
+                        bb.define("__ki_i", i1);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                let res = b.load(&on).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(Some(b.builtin(easy_lang_ir::B::SetNew, &[res], Ty::Unit)));
+            }
+            _ => {
+                // subtract: elements of a not contained in c (deduplicated)
+                let n = b.coll_op(CollOp::Len, &[a]);
+                let out = b.coll_op(CollOp::NewList, &[]);
+                let z = b.const_i64(0);
+                let one = b.const_i64(1);
+                let an = alloc::format!("__ks_a_{}", b.block_count());
+                let cn = alloc::format!("__ks_c_{}", b.block_count());
+                let on = alloc::format!("__ks_o_{}", b.block_count());
+                b.define(&an, a); b.define(&cn, c); b.define(&on, out); b.define("__ks_i", z);
+                let ac = an.clone(); let cc = cn.clone(); let oc = on.clone();
+                b.while_loop(
+                    |bb| { let i = bb.load("__ks_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__ks_i").map_err(|e| alloc::format!("{}", e))?;
+                        let av = bb.load(&ac).map_err(|e| alloc::format!("{}", e))?;
+                        let cv = bb.load(&cc).map_err(|e| alloc::format!("{}", e))?;
+                        let x = bb.coll_op(CollOp::ListGet, &[av, i]);
+                        let has = bb.builtin(easy_lang_ir::B::Contains, &[cv, x], Ty::Bool);
+                        let keep = bb.not(has);
+                        let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                        let nx = bb.if_else_value(keep, |b2| Ok(b2.builtin(easy_lang_ir::B::Append, &[cur, x], Ty::Unit)), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                        bb.define(&oc, nx);
+                        let i1 = bb.bin(BO::Add, i, one);
+                        bb.define("__ks_i", i1);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                let res = b.load(&on).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(Some(b.builtin(easy_lang_ir::B::SetNew, &[res], Ty::Unit)));
+            }
+        }
     }
     // Dart Set operations over list-backed sets (Dart `Set` is deduplicated list): union,
     // intersection, difference; `removeAll`/`retainAll` mutate in place.
@@ -27171,7 +27281,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
             // Kotlin `compareBy { key }` -> the key-selector lambda itself (our sortedWith/sortedBy
             // implementation consumes the key lambda directly).
-            if em.kotlin && name == "compareBy" && args.len() == 1 {
+            if em.kotlin && (name == "compareBy" || name == "compareByDescending") && args.len() == 1 {
                 return emit_expr(em, b, &args[0]);
             }
             // Dart `MapEntry(k, v)` -> two-element list `[k, v]` (same shape as map entries).
@@ -32876,6 +32986,42 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         ).map_err(|e| alloc::format!("{}", e))?;
                         return Ok(b.load("__zip_out").map_err(|e| alloc::format!("{}", e))?);
                     }
+                    "chunked" if margs.len() == 2 => {
+                        // Kotlin `List.chunked(size) { transform }`: chunk then map the transform.
+                        let xs = emit_expr(em, b, recv)?;
+                        let chunk = emit_expr(em, b, &margs[0])?;
+                        let f = emit_expr(em, b, &margs[1])?;
+                        let n = b.coll_op(easy_lang_ir::CollOp::Len, &[xs]);
+                        let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                        let zero = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        let xs_n = alloc::format!("__ck2_xs_{}", b.block_count());
+                        let ch_n = alloc::format!("__ck2_ch_{}", b.block_count());
+                        b.define("__ck2_i", zero);
+                        b.define("__ck2_out", out);
+                        b.define(&xs_n, xs);
+                        b.define(&ch_n, chunk);
+                        let xc = xs_n.clone(); let cc = ch_n.clone();
+                        b.while_loop(
+                            |bb| { let i = bb.load("__ck2_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                            |bb| {
+                                let i = bb.load("__ck2_i").map_err(|e| alloc::format!("{}", e))?;
+                                let src = bb.load(&xc).map_err(|e| alloc::format!("{}", e))?;
+                                let chv = bb.load(&cc).map_err(|e| alloc::format!("{}", e))?;
+                                let end = bb.bin(BinOp::Add, i, chv);
+                                let lt_en = bb.bin(BinOp::Lt, end, n);
+                                let clamped = bb.if_else_value(lt_en, |_| Ok(end), |_| Ok(n)).map_err(|e| alloc::format!("{}", e))?;
+                                let piece = bb.coll_op(easy_lang_ir::CollOp::Slice, &[src, i, clamped]);
+                                let r = bb.call_ind(f, piece);
+                                let cur = bb.load("__ck2_out").map_err(|e| alloc::format!("{}", e))?;
+                                let o2 = bb.builtin(easy_lang_ir::B::Append, &[cur, r], Ty::Unit);
+                                bb.define("__ck2_out", o2);
+                                bb.define("__ck2_i", clamped);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(b.load("__ck2_out").map_err(|e| alloc::format!("{}", e))?);
+                    }
                     "chunked" if margs.len() == 1 => {
                         let xs = emit_expr(em, b, recv)?;
                         let chunk = emit_expr(em, b, &margs[0])?;
@@ -33208,7 +33354,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // Dart `dart:` library methods (dart:math Random, dart:convert encoders, DateTime,
             // Duration, StringBuffer, Uri, RegExp, StreamController/Stream/Subscription,
             // Completer/Future, List/Map/Set helpers, Queue, HashSet, Iterable HOFs).
+            // Kotlin reuses the same list-backed Set ops (`union`/`intersect`/`subtract`).
             if em.dart {
+                if let Some(v) = emit_dart_method(em, b, recv, mname, margs)? { return Ok(v); }
+            }
+            if em.kotlin && matches!(mname.as_str(), "union" | "intersect" | "subtract") && margs.len() == 1
+                && matches!(recv_kind_of(em, recv), RecvKind::List | RecvKind::Unknown | RecvKind::Dict) {
                 if let Some(v) = emit_dart_method(em, b, recv, mname, margs)? { return Ok(v); }
             }
             // Kotlin Char methods on a char value (represented as its code point integer):
