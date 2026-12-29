@@ -13711,6 +13711,9 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             // A universal base (`Exception`/`Throwable`/`Error`, when classes extend it) naturally
             // captures every such subclass because they appear in its closure.
             let tags: Vec<u32> = match &cty {
+                // "__str" is an internal marker (Erlang string throw payload), not a class tag:
+                // keep the Erlang catch-all semantics (empty tag set matches any throw).
+                Some(t) if t == "__str" => Vec::new(),
                 Some(t) => subtype_closure(em, t).iter().map(|n| b.const_str(n)).collect(),
                 None => Vec::new(),
             };
