@@ -14366,6 +14366,12 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
                             let cls = cty.clone().unwrap_or_else(|| String::from("Exception"));
                             em.var_types.borrow_mut().insert(n.clone(), cls);
                         }
+                        if em.kotlin {
+                            // The caught variable is an exception object: `e.toString()` and
+                            // `print(e)` read its `__tostr` field ("java.lang.Class: message").
+                            let cls = cty.clone().unwrap_or_else(|| String::from("Exception"));
+                            em.var_types.borrow_mut().insert(n.clone(), cls);
+                        }
                         // The thrown payload/message (a string for `new Exception("msg")`) is
                         // exposed as `e.Message` (C#), `e.message` (JS) or `e.getMessage()`
                         // (Java). The payload itself is the exception value for message-only
@@ -14978,6 +14984,25 @@ fn emit_type_test(em: &Emitter, b: &mut FnBuilder, x: u32, tyname: &str) -> Resu
         .map(|(c, _)| c.clone())
         .collect();
     cands.sort();
+    if cands.is_empty() && STD_EXC_PARENT.iter().any(|(c, p)| *c == tyname || *p == tyname)
+        && matches!(tyname, "Exception" | "RuntimeException" | "Throwable" | "Error" | "IllegalArgumentException"
+            | "IllegalStateException" | "NullPointerException" | "NumberFormatException"
+            | "IndexOutOfBoundsException" | "ArithmeticException" | "ClassCastException"
+            | "UnsupportedOperationException" | "NoSuchElementException" | "ConcurrentModificationException"
+            | "IOException" | "FileNotFoundException" | "InterruptedException" | "SecurityException"
+            | "SQLException" | "CancellationException" | "TimeoutCancellationException")
+    {
+        // Standard exception hierarchy: compare the object's runtime class tag against the
+        // subtype closure of the tested type.
+        let tag = b.obj_get_typed(x, CLASS_TAG_FIELD, Ty::Str);
+        let mut acc: Option<u32> = None;
+        for t in subtype_closure(em, tyname) {
+            let k = b.const_str(&t);
+            let eq = b.bin(BinOp::Eq, tag, k);
+            acc = Some(match acc { None => eq, Some(prev) => b.bin(BinOp::Or, prev, eq) });
+        }
+        return Ok(acc.unwrap_or_else(|| b.const_bool(false)));
+    }
     if cands.is_empty() {
         // `String` / standard or unknown type: receiver is non-null.
         if tyname == "String" {
@@ -30705,6 +30730,17 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         return Ok(b.obj_get_typed(ov, "__tostr", Ty::Str));
                     }
                 }
+                if em.kotlin {
+                    // Kotlin `exception.toString()` -> "java.lang.ClassName: message" (the
+                    // `__tostr` field set when the exception object was constructed).
+                    let a0 = &args[0];
+                    let is_exc = matches!(a0, Expr::Var(v) if matches!(em.var_types.borrow().get(v).map(|c| c.as_str()), Some(c) if is_std_class(c)))
+                        || matches!(a0, Expr::Call(n, _) if is_std_class(n.strip_prefix("__new_").unwrap_or(n)));
+                    if is_exc {
+                        let ov = emit_expr(em, b, a0)?;
+                        return Ok(b.obj_get_typed(ov, "__tostr", Ty::Str));
+                    }
+                }
                 return Ok(b.builtin(easy_lang_ir::B::Str, &[av[0]], Ty::Str));
             }
             if em.host_jvm && target == "String.valueOf" && args.len() == 1 {
@@ -31159,12 +31195,28 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 // `Exception("msg")` stores the first positional argument in `__msg` (also exposed
                 // as `message`). Named args (`cause = ...`) do not carry the message.
                 let msg_expr = args.iter().find(|a| !matches!(a, Expr::Call(n, _) if n == "__named")).cloned();
-                let cls_for_to_str = if em.dart { dart_exc_prefix(&target) } else { "" };
+                let kt_prefix = {
+                    let full = match target.as_str() {
+                        "Exception" | "RuntimeException" | "Throwable" | "Error" | "IllegalArgumentException"
+                        | "IllegalStateException" | "NullPointerException" | "NumberFormatException"
+                        | "IndexOutOfBoundsException" | "ArithmeticException" | "ClassCastException"
+                        | "UnsupportedOperationException" | "ConcurrentModificationException"
+                        | "SecurityException" | "IOException" | "InterruptedException" | "OutOfMemoryError"
+                        | "StackOverflowError" | "ArrayIndexOutOfBoundsException" => alloc::format!("java.lang.{}: ", target),
+                        // java.util exceptions in the JDK hierarchy
+                        "NoSuchElementException" => String::from("java.util.NoSuchElementException: "),
+                        _ => alloc::format!("{}: ", target),
+                    };
+                    full
+                };
+                let cls_for_to_str = if em.dart { dart_exc_prefix(&target) } else if em.kotlin { kt_prefix.as_str() } else { "" };
+                let cls_name = b.const_str(&target);
                 if let Some(m) = msg_expr {
                     let mv = emit_expr(em, b, &m)?;
-                    let obj = b.new_obj(&["__msg", "message", "__tostr"]);
+                    let obj = b.new_obj(&["__msg", "message", "__tostr", CLASS_TAG_FIELD]);
                     b.obj_set(obj, "__msg", mv);
                     b.obj_set(obj, "message", mv);
+                    b.obj_set(obj, CLASS_TAG_FIELD, cls_name);
                     let ts = if cls_for_to_str.is_empty() {
                         let z = b.const_str("");
                         b.bin(BinOp::Add, z, mv)
@@ -31175,9 +31227,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     b.obj_set(obj, "__tostr", ts);
                     return Ok(obj);
                 }
-                let obj = b.new_obj(&["__tostr", "__msg"]);
+                let obj = b.new_obj(&["__tostr", "__msg", CLASS_TAG_FIELD]);
                 let ts = if cls_for_to_str.is_empty() { b.const_str("") } else { b.const_str(cls_for_to_str) };
                 b.obj_set(obj, "__tostr", ts);
+                b.obj_set(obj, CLASS_TAG_FIELD, cls_name);
                 let z = b.const_str("");
                 b.obj_set(obj, "__msg", z);
                 return Ok(obj);
@@ -31250,6 +31303,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                             }
                             if jamo_stream_optional_expr(em, arg_e) || jamo_net_expr(em, arg_e) {
                                 v = b.call_extern("ext/jvm/obj-to-str(J)J", &[v], Ty::Str);
+                            }
+                        }
+                    }
+                    if em.kotlin {
+                        if let Some(arg_e) = args.get(k) {
+                            let is_exc = matches!(arg_e, Expr::Var(v) if matches!(em.var_types.borrow().get(v).map(|c| c.as_str()), Some(c) if is_std_class(c)))
+                                || matches!(arg_e, Expr::Call(n, _) if is_std_class(n.strip_prefix("__new_").unwrap_or(n)));
+                            if is_exc {
+                                v = b.obj_get_typed(v, "__tostr", Ty::Str);
                             }
                         }
                     }
