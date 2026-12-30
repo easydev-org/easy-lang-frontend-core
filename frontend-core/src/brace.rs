@@ -2950,6 +2950,7 @@ impl P {
                 return Ok(Stmt::Labeled(lbl, Box::new(inner)));
             }
         }
+
         // declaration: <decl_keyword> name = expr;   OR  <decl_keyword> name  (uninit)
         let w0 = if let Tk::Id(w) = self.peek().clone() { Some(w) } else { None };
         if let Some(w) = &w0 {
@@ -3025,7 +3026,8 @@ impl P {
                     }
                     // remember the raw type name for sealed `when` exhaustiveness checking
                     if matches!(self.peek(), Tk::Id(_)) { if let Tk::Id(tn) = self.peek().clone() { self.declared_var_types.insert(name.clone(), tn); } }
-                    // Kotlin qualified type annotation `val k: CoroutineContext.Key<*> = ...`.
+                    // Kotlin qualified/generic type annotation `val k: CoroutineContext.Key<*> = ...`
+                    // / `val xs: List<Int>? = null` / `val m: Map<String, Int>? = ...`.
                     if self.syn.kotlin {
                         let save_q = self.i;
                         if let Tk::Id(head) = self.peek().clone() {
@@ -3034,15 +3036,26 @@ impl P {
                             while self.at_op(".") && matches!(self.peek_n(1), Tk::Id(_)) { self.i += 1; last = self.ident().unwrap_or_default(); }
                             if self.at_op("<") {
                                 if let Some(targs) = self.scan_type_args_text() {
+                                    // nullable suffix after generic args: `List<Int>?`
+                                    while self.at_op("?") { self.i += 1; }
                                     self.declared_var_types.insert(name.clone(), alloc::format!("{}<{}>", last, targs));
-                                    let _ = self.at_op("?");
                                     // parse initializer below
                                     let init = if self.at_op("=") { self.i += 1; self.expr()? } else { Expr::Int(0) };
                                     self.end_stmt()?;
                                     return Ok(Stmt::Let(name, None, init));
                                 }
                             }
+                            // non-generic Kotlin type annotation followed by nullable `?`:
+                            // `val s: String? = ...`
                             self.i = save_q;
+                        }
+                        // Generic type with nested commas/qualified segments handled by ty() when
+                        // it is a simple type name; try `ty()` for the whole annotation.
+                        if matches!(self.peek(), Tk::Id(_)) && matches!(self.peek_n(1), Tk::Op("?")) {
+                            self.i += 2;
+                            let init = if self.at_op("=") { self.i += 1; self.expr()? } else { Expr::Int(0) };
+                            self.end_stmt()?;
+                            return Ok(Stmt::Let(name, None, init));
                         }
                     }
                     Some(self.ty()?)
@@ -5933,6 +5946,52 @@ impl P {
                 Ok(e)
             }
             Tk::Op("{") if self.syn.kotlin && self.is_brace_lambda() => {
+                // Kotlin destructuring lambda parameter `{ (a, b) -> ... }` (e.g.
+                // `map.forEach { (k, v) -> ... }`): the pair argument is unpacked into its
+                // positional components at the top of the lambda body.
+                if self.at_op("(") {
+                    let save_d = self.i;
+                    let mut j = self.i + 1;
+                    let mut names: Vec<String> = Vec::new();
+                    let mut ok = false;
+                    loop {
+                        if let Some(Tk::Id(n)) = self.t.get(j).cloned() {
+                            names.push(n); j += 1;
+                            if matches!(self.t.get(j), Some(Tk::Op(o)) if *o == ":") {
+                                j += 1;
+                                if matches!(self.t.get(j), Some(Tk::Id(_))) { j += 1; }
+                                if matches!(self.t.get(j), Some(Tk::Op(o)) if *o == "?") { j += 1; }
+                            }
+                            if matches!(self.t.get(j), Some(Tk::Op(o)) if *o == "->") { ok = true; j += 1; break; }
+                            if matches!(self.t.get(j), Some(Tk::Op(o)) if *o == ")") {
+                                if matches!(self.t.get(j + 1), Some(Tk::Op(o)) if *o == "->") { ok = true; j += 2; break; }
+                                break;
+                            }
+                            if matches!(self.t.get(j), Some(Tk::Op(o)) if *o == ",") { j += 1; continue; }
+                        }
+                        break;
+                    }
+                    if ok && !names.is_empty() {
+                        self.i = j;
+                        let mut body: Vec<Stmt> = Vec::new();
+                        while !self.at_op("}") && !matches!(self.peek(), Tk::Eof) {
+                            let st = self.parse_stmt()?;
+                            body.push(st);
+                        }
+                        self.eat_op("}")?;
+                        if let Some(last) = body.last_mut() { lambda_tail_to_return(last); }
+                        let mut out: Vec<Stmt> = Vec::new();
+                        for (k, n) in names.iter().enumerate() {
+                            out.push(Stmt::Let(n.clone(), None, Expr::Index(
+                                Box::new(Expr::Var(String::from("__d0"))),
+                                Box::new(Expr::Int(k as i64)),
+                            )));
+                        }
+                        out.extend(body);
+                        return Ok(Expr::Lambda(alloc::vec![String::from("__d0")], out));
+                    }
+                    self.i = save_d;
+                }
                 // Kotlin lambda `{ x -> ... }` / `{ x: Int -> ... }` / `{ it * 2 }` (the `{` is
                 // already consumed by `bump`).
                 let mut params: Vec<String> = Vec::new();

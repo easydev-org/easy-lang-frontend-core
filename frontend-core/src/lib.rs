@@ -15958,7 +15958,12 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             let tag = b.const_str(&tag_name);
             b.throw_tagged(v, tag).map_err(|er| alloc::format!("{}", er))?;
         }
-        Stmt::ForEach(var, coll, body) => emit_foreach(em, b, var, coll, body)?,
+        Stmt::ForEach(var, coll, body) => {
+            em.loop_depth.set(em.loop_depth.get() + 1);
+            let r = emit_foreach(em, b, var, coll, body);
+            em.loop_depth.set(em.loop_depth.get() - 1);
+            r?;
+        }
     }
     Ok(())
 }
@@ -35870,6 +35875,26 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // User class receiver: resolve methods on the class chain FIRST (a user method may
             // legitimately share a name with a container builtin, e.g. `class X { int get() }`).
             let kind = recv_kind_of(em, recv);
+            // Kotlin nullable-string helpers `s.isNullOrEmpty()` / `s.isNullOrBlank()` (receiver
+            // is `String?`, a 0 value when null).
+            if em.kotlin && matches!(mname.as_str(), "isNullOrEmpty" | "isNullOrBlank") && margs.is_empty() {
+                let rv = emit_expr(em, b, recv)?;
+                let z = b.const_i64(0);
+                let is_null = b.bin(BinOp::Eq, rv, z);
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[rv]);
+                let zero_len = b.bin(BinOp::Eq, n, z);
+                let empty = b.bin(BinOp::Or, is_null, zero_len);
+                if mname == "isNullOrEmpty" {
+                    return Ok(empty);
+                }
+                // isNullOrBlank: null or all whitespace (strip equals empty).
+                let t = b.builtin(easy_lang_ir::B::Strip, &[rv], Ty::Str);
+                let tn = b.coll_op(easy_lang_ir::CollOp::Len, &[t]);
+                let blank = b.bin(BinOp::Eq, tn, z);
+                let not_null = b.not(is_null);
+                let blank_only = b.bin(BinOp::And, not_null, blank);
+                return Ok(b.bin(BinOp::Or, is_null, blank_only));
+            }
             // Kotlin `Result` combinators: `r.map { }`, `r.mapCatching { }`, `r.onSuccess { }`,
             // `r.onFailure { }`, `r.fold({ ok }, { err })`, `r.recover { }`, `r.getOrElse { }`
             // on a `[ok(1/0), payload]` result box.
@@ -36040,28 +36065,47 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     // ambiguous names: compute both branch values, select at runtime.
                     let desc = b.coll_op(easy_lang_ir::CollOp::Len, &[rv]);
                     let lst = b.bin(BinOp::Sub, desc, one);
-                    let str_first = b.builtin(easy_lang_ir::B::StrCharCodeAt, &[rv, z0], Ty::I64);
-                    let str_last = b.builtin(easy_lang_ir::B::StrCharCodeAt, &[rv, lst], Ty::I64);
-                    let lst_first = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, z0]);
-                    let lst_last = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, lst]);
                     match mname.as_str() {
                         "first" => {
-                            let sv = b.if_else_value(is_s, |_| Ok(str_first), |_| Ok(lst_first)).map_err(|e| alloc::format!("{}", e))?;
+                            // Only touch the value in the taken branch: StrCharCodeAt/ListGet are
+                            // type-strict at runtime, so eager evaluation would fail on dicts.
+                            let sv = b.if_else_value(is_s,
+                                |bb| Ok(bb.builtin(easy_lang_ir::B::StrCharCodeAt, &[rv, z0], Ty::I64)),
+                                |bb| Ok(bb.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, z0])),
+                            ).map_err(|e| alloc::format!("{}", e))?;
                             return Ok(sv);
                         }
                         "last" => {
-                            let sv = b.if_else_value(is_s, |_| Ok(str_last), |_| Ok(lst_last)).map_err(|e| alloc::format!("{}", e))?;
+                            let sv = b.if_else_value(is_s,
+                                |bb| Ok(bb.builtin(easy_lang_ir::B::StrCharCodeAt, &[rv, lst], Ty::I64)),
+                                |bb| Ok(bb.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, lst])),
+                            ).map_err(|e| alloc::format!("{}", e))?;
                             return Ok(sv);
                         }
                         "get" if av.len() == 1 => {
                             let idx = av[0];
-                            let neg = b.bin(BinOp::Lt, idx, z0);
-                            let safe = b.if_else_value(neg, |_| Ok(z0), |_| Ok(idx)).map_err(|e| alloc::format!("{}", e))?;
-                            let end = b.bin(BinOp::Add, safe, one);
-                            let sc = b.coll_op_ty(easy_lang_ir::CollOp::Slice, &[rv, safe, end], Ty::Str);
-                            let lc = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, idx]);
-                            let sv = b.if_else_value(is_s, |_| Ok(sc), |_| Ok(lc)).map_err(|e| alloc::format!("{}", e))?;
-                            return Ok(sv);
+                            let dk = b.const_str("dict");
+                            let is_d = b.bin(BinOp::Eq, tk, dk);
+                            // Branch first on type: a dict key may be a string (no numeric compare),
+                            // and Slice/ListGet are type-strict at runtime.
+                            let r = b.if_else_value(is_d,
+                                |bb| Ok(bb.coll_op(easy_lang_ir::CollOp::DictGet, &[rv, idx])),
+                                |bb| {
+                                    let sks = bb.const_str("str");
+                                    let is_s2 = bb.bin(BinOp::Eq, tk, sks);
+                                    bb.if_else_value(is_s2,
+                                        |b2| {
+                                            let zz = b2.const_i64(0);
+                                            let neg = b2.bin(BinOp::Lt, idx, zz);
+                                            let safe = b2.if_else_value(neg, |_| Ok(zz), |_| Ok(idx))?;
+                                            let o = b2.const_i64(1);
+                                            Ok(b2.coll_op_ty(easy_lang_ir::CollOp::Slice, &[rv, safe, o], Ty::Str))
+                                        },
+                                        |b2| Ok(b2.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, idx])),
+                                    )
+                                },
+                            ).map_err(|e| alloc::format!("{}", e))?;
+                            return Ok(r);
                         }
                         _ => {}
                     }
