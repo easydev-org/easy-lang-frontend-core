@@ -502,6 +502,8 @@ struct Emitter {
     /// Kotlin variables holding a `Regex` (`val r = Regex(...)`): their find/findAll/... methods
     /// dispatch to the Regex API (a plain list `find { pred }` must not).
     kt_regex_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
+    /// Kotlin variables holding a `Result` box (`runCatching { }` / `Result.success/failure`).
+    kt_result_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
     /// Kotlin lifted-lambda parameter -> captured-variable class (from the enclosing scope's
     /// tracked types), so host-object calls inside lifted lambdas dispatch correctly.
     kt_captured_types: core::cell::RefCell<BTreeMap<String, Vec<String>>>,
@@ -738,6 +740,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         kt_set_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         kt_match_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         kt_regex_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
+        kt_result_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         kt_captured_types: core::cell::RefCell::new(BTreeMap::new()),
         sem_hints: BTreeMap::new(),
         current_fn: core::cell::RefCell::new(String::new()),
@@ -6324,6 +6327,18 @@ fn record_var_kind(em: &Emitter, var: &str, dt: &Option<Ty>, rhs: &Expr) {
     }
     if em.kotlin && matches!(rhs, Expr::Call(n, _) if n == "Regex" || n.starts_with("__new_Regex")) {
         em.kt_regex_vars.borrow_mut().insert(alloc::string::String::from(var));
+    }
+    if em.kotlin && matches!(rhs, Expr::Call(n, _) if matches!(n.as_str(), "runCatching" | "__run_catching" | "Result.success" | "Result.failure")) {
+        em.kt_result_vars.borrow_mut().insert(alloc::string::String::from(var));
+    }
+    if em.kotlin {
+        if let Expr::Method(r, m, _) = rhs {
+            if matches!(m.as_str(), "success" | "failure" | "getOrNull" | "getOrDefault" | "exceptionOrNull" | "getOrElse") {
+                if matches!(&**r, Expr::Var(c) if c == "Result") || matches!(&**r, Expr::Call(n, _) if n == "runCatching") {
+                    em.kt_result_vars.borrow_mut().insert(alloc::string::String::from(var));
+                }
+            }
+        }
     }
     if k != RecvKind::Unknown { em.var_kinds.borrow_mut().insert(alloc::string::String::from(var), k); }
 }
@@ -11959,6 +11974,38 @@ fn emit_builtin_method(
                     let z = b.const_i64(0);
                     return Ok(Some(b.bin(BO::Ne, n, z)));
                 }
+                // Kotlin `Result` box `[ok(1/0), payload]`: isSuccess/isFailure/getOrNull/
+                // getOrDefault/exceptionOrNull.
+                "isSuccess" | "isFailure" if av.is_empty() && em.kotlin => {
+                    let z = b.const_i64(0);
+                    let flag = b.coll_op(CollOp::ListGet, &[recv, z]);
+                    let ok = b.bin(BO::Ne, flag, z);
+                    return Ok(Some(if name == "isSuccess" { ok } else { b.not(ok) }));
+                }
+                "exceptionOrNull" if av.is_empty() && em.kotlin => {
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let flag = b.coll_op(CollOp::ListGet, &[recv, z]);
+                    let payload = b.coll_op(CollOp::ListGet, &[recv, one]);
+                    let ok = b.bin(BO::Ne, flag, z);
+                    return Ok(Some(b.if_else_value(ok, |_| Ok(z), |_| Ok(payload)).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "getOrNull" if av.is_empty() && em.kotlin => {
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let flag = b.coll_op(CollOp::ListGet, &[recv, z]);
+                    let payload = b.coll_op(CollOp::ListGet, &[recv, one]);
+                    let ok = b.bin(BO::Ne, flag, z);
+                    return Ok(Some(b.if_else_value(ok, |_| Ok(payload), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "getOrDefault" if av.len() == 1 && em.kotlin => {
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let flag = b.coll_op(CollOp::ListGet, &[recv, z]);
+                    let payload = b.coll_op(CollOp::ListGet, &[recv, one]);
+                    let ok = b.bin(BO::Ne, flag, z);
+                    return Ok(Some(b.if_else_value(ok, |_| Ok(payload), |_| Ok(av[0])).map_err(|e| alloc::format!("{}", e))?));
+                }
                 "first" | "First" | "Last" | "last" | "Single" | "single" => {
                     let source = if av.len() == 1 { emit_array_method(em, b, "filter", recv, av[0])? } else { recv };
                     let n = b.coll_op(CollOp::Len, &[source]);
@@ -15572,6 +15619,45 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
                 None => Vec::new(),
             };
             let has_catch = !handler.is_empty();
+            // Kotlin `runCatching { body }` (internal marker `__run_catching`): capture the result
+            // in `__rc_out` as [ok(1/0), payload] (value on success, exception object on failure).
+            if cty.as_deref() == Some("__run_catching") {
+                let __rc_res = String::from("__rc_res");
+                let __rc_err = String::from("__rc_err");
+                let rz = b.const_i64(0);
+                let ez = b.const_i64(0);
+                b.define(&__rc_res, rz);
+                b.define(&__rc_err, ez);
+                b.try_catch_finally(
+                    |bb| {
+                        let mut last = bb.const_i64(0);
+                        for st in &tb {
+                            match st {
+                                Stmt::ExprStmt(e) => { last = emit_expr(em, bb, e).map_err(SsaError::Msg)?; }
+                                Stmt::Return(e) => { last = emit_expr(em, bb, e).map_err(SsaError::Msg)?; }
+                                other => emit_stmt(em, bb, other).map_err(SsaError::Msg)?,
+                            }
+                        }
+                        bb.define(&__rc_res, last);
+                        Ok(())
+                    },
+                    &[],
+                    true,
+                    |bb, exc| { bb.define(&__rc_err, exc); Ok(()) },
+                    |_bb| Ok(()),
+                ).map_err(|e| alloc::format!("{}", e))?;
+                let resv = b.load(&__rc_res).map_err(|e| alloc::format!("{}", e))?;
+                let errv = b.load(&__rc_err).map_err(|e| alloc::format!("{}", e))?;
+                let one = b.const_i64(1);
+                let zero = b.const_i64(0);
+                let ok_box = b.coll_op(easy_lang_ir::CollOp::NewList, &[one, resv]);
+                let fail_box = b.coll_op(easy_lang_ir::CollOp::NewList, &[zero, errv]);
+                let ez0 = b.const_i64(0);
+                let raised = b.bin(BinOp::Ne, errv, ez0);
+                let out = b.if_else_value(raised, |_| Ok(fail_box), |_| Ok(ok_box)).map_err(|e| alloc::format!("{}", e))?;
+                b.define("__rc_out", out);
+                return Ok(());
+            }
             b.try_catch_finally(
                 |bb| emit_block(em, bb, &tb).map_err(SsaError::Msg),
                 &tags,
@@ -30273,6 +30359,42 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let nz = b.bin(BinOp::Ne, neg, zero);
                 return b.if_else_value(nz, |bb| Ok(bb.not(c)), |_| Ok(c)).map_err(|e| alloc::format!("{}", e));
             }
+            // Kotlin `runCatching { body }`: a Result box `[ok(1/0), payload]`.
+            if em.kotlin && (name == "runCatching" || name == "__run_catching") && args.len() == 1 {
+                let body_opt: Option<Vec<Stmt>> = match &args[0] {
+                    Expr::Lambda(_, body) => Some(body.clone()),
+                    Expr::NamedLambda(_, _, body) => Some(body.clone()),
+                    Expr::ClosureRef(fname, _) => em.funcs.iter().find(|f| &f.name == fname).map(|f| f.body.clone()),
+                    _ => None,
+                };
+                if let Some(body) = body_opt {
+                    let mut stmts: Vec<Stmt> = body.iter().map(|st| match st {
+                        Stmt::Return(e) => Stmt::ExprStmt(e.clone()),
+                        other => other.clone(),
+                    }).collect();
+                    // A trailing expression becomes the result value.
+                    if let Some(Stmt::ExprStmt(e)) = stmts.last().cloned() { let n = stmts.len(); stmts[n - 1] = Stmt::Return(e); }
+                    let trys = Stmt::Try(stmts, None, Some(String::from("__run_catching")), Vec::new(), Vec::new());
+                    emit_stmt(em, b, &trys)?;
+                    return b.load("__rc_out").map_err(|e| alloc::format!("{}", e));
+                }
+                let f = emit_expr(em, b, &args[0])?;
+                let z = b.const_i64(0);
+                let r = b.call_ind(f, z);
+                let one = b.const_i64(1);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[one, r]));
+            }
+            // Kotlin `Result.success(v)` / `Result.failure(e)`.
+            if em.kotlin && (name == "Result.success" || name == "__Result_success") && args.len() == 1 {
+                let v = emit_expr(em, b, &args[0])?;
+                let one = b.const_i64(1);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[one, v]));
+            }
+            if em.kotlin && (name == "Result.failure" || name == "__Result_failure") && args.len() == 1 {
+                let v = emit_expr(em, b, &args[0])?;
+                let z = b.const_i64(0);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[z, v]));
+            }
             // Kotlin `try { ... } catch (e) { ... }` as an expression: evaluate the try body.
             if name == "__try_expr" && args.len() == 2 {
                 let f = emit_expr(em, b, &args[0])?;
@@ -30349,6 +30471,19 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
             // Kotlin `s.getOrElse(index) { default }` routed here from the String receiver: char in
             // range, else lambda(index).
+            // Kotlin `Result.getOrElse { default }`: payload on success, else lambda result
+            // (the lambda receives the exception payload).
+            if em.kotlin && name == "getOrElse" && args.len() == 2 {
+                let box_v = emit_expr(em, b, &args[0])?;
+                let f = emit_expr(em, b, &args[1])?;
+                let z = b.const_i64(0);
+                let one = b.const_i64(1);
+                let flag = b.coll_op(easy_lang_ir::CollOp::ListGet, &[box_v, z]);
+                let payload = b.coll_op(easy_lang_ir::CollOp::ListGet, &[box_v, one]);
+                let ok = b.bin(BinOp::Ne, flag, z);
+                let dflt = b.call_ind(f, payload);
+                return b.if_else_value(ok, |_| Ok(payload), |_| Ok(dflt)).map_err(|e| alloc::format!("{}", e));
+            }
             if em.kotlin && name == "getOrElse" && args.len() == 3 {
                 let srecv = emit_expr(em, b, &args[0])?;
                 let idx = emit_expr(em, b, &args[1])?;
@@ -35326,6 +35461,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 cargs.extend(margs.iter().cloned());
                 return emit_expr(em, b, &Expr::Call(String::from("String.format"), cargs));
             }
+            // Kotlin `Result.success(v)` / `Result.failure(e)` parsed as methods on `Result`.
+            if em.kotlin && matches!(mname.as_str(), "success" | "failure") {
+                if let Expr::Var(cls) = &**recv {
+                    if cls == "Result" {
+                        return emit_expr(em, b, &Expr::Call(alloc::format!("Result.{}", mname), margs.to_vec()));
+                    }
+                }
+            }
             // Kotlin enum `Color.valueOf("GREEN")` / `Color.values()` written as methods on the
             // enum type name -> the Call path (target `Color.valueOf`).
             if em.kotlin && matches!(mname.as_str(), "valueOf" | "values") && margs.len() <= 1 {
@@ -35455,7 +35598,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 // dispatches by its runtime type: String-only methods go to the Str builtins,
                 // and the ambiguous `first`/`last`/`get` pick Str for string values, List
                 // otherwise.
-                if em.kotlin && matches!(mname.as_str(), "first" | "last" | "get" | "slice" | "windowed" | "zipWithNext" | "findLast" | "find" | "indexOf" | "lastIndexOf") {
+                if em.kotlin && matches!(mname.as_str(), "first" | "last" | "get" | "slice" | "windowed" | "zipWithNext" | "findLast" | "find" | "indexOf" | "lastIndexOf" | "isSuccess" | "isFailure" | "getOrNull" | "getOrDefault" | "exceptionOrNull") {
                     let rv = emit_expr(em, b, recv)?;
                     let mut av = Vec::new();
                     for a in margs { av.push(emit_expr(em, b, a)?); }
@@ -35789,6 +35932,21 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let z = b.const_i64(0);
                 let is_even = b.bin(BinOp::Eq, r, z);
                 return Ok(if fname == "isEven" { is_even } else { b.not(is_even) });
+            }
+            // Kotlin `Result.isSuccess` / `Result.isFailure` property reads (box `[ok, payload]`):
+            // `r.isSuccess` is truthy iff ok != 0.
+            if em.kotlin && matches!(fname.as_str(), "isSuccess" | "isFailure") {
+                let acls = receiver_class_of(em, a);
+                let is_res_var = matches!(&**a, Expr::Var(v) if em.kt_result_vars.borrow().contains(v))
+                    || matches!(&**a, Expr::Call(n, _) if matches!(n.as_str(), "runCatching" | "__run_catching"))
+                    || matches!(&**a, Expr::Method(r, m, _) if matches!(m.as_str(), "success" | "failure") && matches!(&**r, Expr::Var(c) if c == "Result"));
+                if is_res_var && acls.is_none() {
+                    let rv = emit_expr(em, b, a)?;
+                    let z = b.const_i64(0);
+                    let flag = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, z]);
+                    let ok = b.bin(BinOp::Ne, flag, z);
+                    return Ok(if fname == "isSuccess" { ok } else { b.not(ok) });
+                }
             }
             // Kotlin `String.lastIndex` / `List.lastIndex` / `.indices` (0..lastIndex).
             if em.kotlin && matches!(fname.as_str(), "lastIndex" | "indices") {

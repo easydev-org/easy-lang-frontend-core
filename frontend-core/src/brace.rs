@@ -4806,6 +4806,21 @@ impl P {
             // `emptyList<Int>()`, `listOf<Int>(1)` — skip `<...>` type arguments when an
             // argument list or trailing brace block follows.
             if self.syn.kotlin && self.at_op("<") {
+                // `Result.failure<Int>(...)`: generic arguments after a qualified static call
+                // target are erased too.
+                if let Expr::Field(base, fname) = &e {
+                    let full = match &**base { Expr::Var(c) => alloc::format!("{}.{}", c, fname), _ => String::new() };
+                    if !full.is_empty() {
+                        let save_t = self.i;
+                        if self.scan_type_args_text().is_some() && self.at_op("(") {
+                            self.i += 1;
+                            let args = self.parse_call_args()?;
+                            e = Expr::Call(full, args);
+                            continue;
+                        }
+                        self.i = save_t;
+                    }
+                }
                 if let Expr::Var(nm) = &e {
                     let nmc = nm.clone();
                     let save_t = self.i;
