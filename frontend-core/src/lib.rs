@@ -9397,6 +9397,19 @@ fn emit_host_jvm_method(
         RecvKind::StrBuilder => {
             let owner = "java/lang/StringBuilder";
             match name {
+                "appendLine" if av.len() <= 1 => {
+                    // Kotlin/JDK `StringBuilder.appendLine(x)`: append x then '\n'.
+                    let nl = b.const_i64(10);
+                    let _ = nl;
+                    let mut cur = recv;
+                    if av.len() == 1 {
+                        let sym = jvm_sym_obj(owner, "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;");
+                        cur = b.call_extern(&sym, &[cur, av[0]], Ty::I64);
+                    }
+                    let nls = b.const_str("\n");
+                    let sym2 = jvm_sym_obj(owner, "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;");
+                    return Ok(Some(b.call_extern(&sym2, &[cur, nls], Ty::I64)));
+                }
                 "append" => {
                     if av.len() != 1 { return Ok(None); }
                     // Pick the overload from the argument's static shape: String, int, long, etc.
@@ -10063,6 +10076,12 @@ fn emit_builtin_method(
                     let z = b.const_i64(0);
                     return Ok(Some(b.bin(BO::Eq, n, z)));
                 }
+                "isNotBlank" => {
+                    let t = b.builtin(B::Strip, &[recv], Ty::Str);
+                    let n = b.coll_op(CollOp::Len, &[t]);
+                    let z = b.const_i64(0);
+                    return Ok(Some(b.bin(BO::Ne, n, z)));
+                }
                 "stripLeading" => {
                     // Remove leading ASCII whitespace: advance while the current char is a space.
                     let n = b.coll_op(CollOp::Len, &[recv]);
@@ -10142,7 +10161,11 @@ fn emit_builtin_method(
                 }
                 "lastIndexOf" => {
                     if av.len() != 1 { return Ok(None); }
-                    return Ok(Some(b.builtin(B::LastIndex, &[recv, av[0]], Ty::I64)));
+                    // Kotlin/Java `s.lastIndexOf('c')`: a Char argument is a code point int.
+                    let needle = if em.kotlin && !expr_is_str(em, &margs[0]) && matches!(margs[0], Expr::Int(_)) {
+                        b.builtin(B::StrFromCharCode, &[av[0]], Ty::Str)
+                    } else { av[0] };
+                    return Ok(Some(b.builtin(B::LastIndex, &[recv, needle], Ty::I64)));
                 }
                 "repeat" => {
                     if av.len() != 1 { return Ok(None); }
@@ -10560,6 +10583,144 @@ fn emit_builtin_method(
                         },
                     ).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(b.load(&oname).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "last" if av.len() == 1 => {
+                    // Kotlin `String.last { pred }`: code point of the last matching char.
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let out = b.const_i64(0);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let sname = alloc::format!("__sla_s_{}", b.block_count());
+                    let oname = alloc::format!("__sla_o_{}", b.block_count());
+                    let done = alloc::format!("__sla_d_{}", b.block_count());
+                    b.define(&sname, recv); b.define(&oname, out); b.define(&done, z);
+                    b.define("__sla_i", z);
+                    let sc = sname.clone(); let oc = oname.clone(); let dc = done.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__sla_i").map_err(|e| alloc::format!("{}", e))?; let d = bb.load(&dc).map_err(|e| alloc::format!("{}", e))?; let lt = bb.bin(BO::Lt, i, n); let nd = bb.bin(BO::Eq, d, z); Ok(bb.bin(BO::And, lt, nd)) },
+                        |bb| {
+                            let i = bb.load("__sla_i").map_err(|e| alloc::format!("{}", e))?;
+                            let i1 = bb.bin(BO::Add, i, one);
+                            let n1 = bb.bin(BO::Sub, n, one);
+                            let idx = bb.bin(BO::Sub, n1, i);
+                            let sv = bb.load(&sc).map_err(|e| alloc::format!("{}", e))?;
+                            let ch = bb.builtin(B::StrCharCodeAt, &[sv, idx], Ty::I64);
+                            let r = bb.call_ind(av[0], ch);
+                            let zz = bb.const_i64(0);
+                            let hit = bb.bin(BO::Ne, r, zz);
+                            let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.if_else_value(hit, |_| Ok(ch), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&oc, nx);
+                            let onev = bb.const_i64(1);
+                            let dn = bb.if_else_value(hit, |_| Ok(onev), |_| Ok(zz)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&dc, dn);
+                            bb.define("__sla_i", i1);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&oname).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "findLast" if av.len() == 1 => {
+                    // Kotlin `String.findLast { pred }`: last matching char (code point), 0 if none.
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let out = b.const_i64(0);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let sname = alloc::format!("__sfl_s_{}", b.block_count());
+                    let oname = alloc::format!("__sfl_o_{}", b.block_count());
+                    let done = alloc::format!("__sfl_d_{}", b.block_count());
+                    b.define(&sname, recv); b.define(&oname, out); b.define(&done, z);
+                    b.define("__sfl_i", z);
+                    let sc = sname.clone(); let oc = oname.clone(); let dc = done.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__sfl_i").map_err(|e| alloc::format!("{}", e))?; let d = bb.load(&dc).map_err(|e| alloc::format!("{}", e))?; let lt = bb.bin(BO::Lt, i, n); let nd = bb.bin(BO::Eq, d, z); Ok(bb.bin(BO::And, lt, nd)) },
+                        |bb| {
+                            let i = bb.load("__sfl_i").map_err(|e| alloc::format!("{}", e))?;
+                            let i1 = bb.bin(BO::Add, i, one);
+                            let n1 = bb.bin(BO::Sub, n, one);
+                            let idx = bb.bin(BO::Sub, n1, i);
+                            let sv = bb.load(&sc).map_err(|e| alloc::format!("{}", e))?;
+                            let ch = bb.builtin(B::StrCharCodeAt, &[sv, idx], Ty::I64);
+                            let r = bb.call_ind(av[0], ch);
+                            let zz = bb.const_i64(0);
+                            let hit = bb.bin(BO::Ne, r, zz);
+                            let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.if_else_value(hit, |_| Ok(ch), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&oc, nx);
+                            let onev = bb.const_i64(1);
+                            let dn = bb.if_else_value(hit, |_| Ok(onev), |_| Ok(zz)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&dc, dn);
+                            bb.define("__sfl_i", i1);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&oname).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "windowed" if av.len() == 1 => {
+                    // Kotlin `String.windowed(n)`: list of length-n substrings.
+                    let size = av[0];
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let on = alloc::format!("__swd_o_{}", b.block_count());
+                    let sn = alloc::format!("__swd_s_{}", b.block_count());
+                    b.define(&on, out); b.define(&sn, size); b.define("__swd_i", z);
+                    let sc = sn.clone(); let oc = on.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__swd_i").map_err(|e| alloc::format!("{}", e))?; let sz = bb.load(&sc).map_err(|e| alloc::format!("{}", e))?; let end = bb.bin(BO::Add, i, sz); Ok(bb.bin(BO::Le, end, n)) },
+                        |bb| {
+                            let i = bb.load("__swd_i").map_err(|e| alloc::format!("{}", e))?;
+                            let sz = bb.load(&sc).map_err(|e| alloc::format!("{}", e))?;
+                            let end = bb.bin(BO::Add, i, sz);
+                            let w = bb.coll_op_ty(CollOp::Slice, &[recv, i, end], Ty::Str);
+                            let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.builtin(B::Append, &[cur, w], Ty::Unit);
+                            bb.define(&oc, nx);
+                            let i1 = bb.bin(BO::Add, i, one);
+                            bb.define("__swd_i", i1);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "zipWithNext" if av.len() <= 1 => {
+                    // Kotlin `String.zipWithNext()`: adjacent [c1, c2] code point pairs (or their
+                    // transform when a lambda is supplied).
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let c1 = b.const_i64(1);
+                    let n1 = b.bin(BO::Sub, n, c1);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let on = alloc::format!("__szw_o_{}", b.block_count());
+                    b.define(&on, out); b.define("__szw_i", z);
+                    let oc = on.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__szw_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n1)) },
+                        |bb| {
+                            let i = bb.load("__szw_i").map_err(|e| alloc::format!("{}", e))?;
+                            let i1 = bb.bin(BO::Add, i, one);
+                            let val = if av.len() == 1 {
+                                // Kotlin lambda receives Chars: pass 1-char strings so `a + b`
+                                // concatenates (consistent with `String.map`/`filter`).
+                                let sa = bb.coll_op_ty(CollOp::Slice, &[recv, i, i1], Ty::Str);
+                                let i2 = bb.bin(BO::Add, i1, one);
+                                let sb2 = bb.coll_op_ty(CollOp::Slice, &[recv, i1, i2], Ty::Str);
+                                bb.call_ind2(av[0], sa, sb2)
+                            } else {
+                                let a = bb.builtin(B::StrCharCodeAt, &[recv, i], Ty::I64);
+                                let bch = bb.builtin(B::StrCharCodeAt, &[recv, i1], Ty::I64);
+                                bb.coll_op(CollOp::NewList, &[a, bch])
+                            };
+                            let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.builtin(B::Append, &[cur, val], Ty::Unit);
+                            bb.define(&oc, nx);
+                            bb.define("__szw_i", i1);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
                 }
                 "zip" if av.len() == 1 => {
                     let other = av[0];
@@ -13913,6 +14074,18 @@ fn emit_builtin_method(
                         return Ok(Some(joined));
                     }
                     return Ok(Some(b.bin(BO::Add, recv, av[0])));
+                }
+                "appendLine" if av.len() <= 1 => {
+                    // Kotlin `StringBuilder.appendLine(x)`: append x (or nothing) then "\n".
+                    let nl = b.const_str("\n");
+                    let mut cur = recv;
+                    if av.len() == 1 {
+                        let sv = b.builtin(B::Str, &[av[0]], Ty::Str);
+                        cur = b.bin(BO::Add, cur, sv);
+                    }
+                    let line = b.bin(BO::Add, cur, nl);
+                    if let Expr::Var(v) = recv_expr { b.define(v, line); }
+                    return Ok(Some(line));
                 }
                 "toString" | "ToString" => return Ok(Some(b.builtin(B::Str, &[recv], Ty::Str))),
                 "length" | "Length" | "len" | "size" => return Ok(Some(b.coll_op(CollOp::Len, &[recv]))),
@@ -29687,6 +29860,18 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // here it is the identity on the value produced by the iterator expression.
             if name == "__deref" && args.len() == 1 {
                 return emit_expr(em, b, &args[0]);
+            }
+            // Kotlin `x in coll` / `x !in coll` -> Contains (or its negation). Range/list/dict/str
+            // receivers all support `Contains` in the runtime.
+            if name == "__contains" && args.len() == 3 {
+                // `__contains(value, container, negated)`: the parser emits `l in r` as this call.
+                let val = emit_expr(em, b, &args[0])?;
+                let coll = emit_expr(em, b, &args[1])?;
+                let c = b.builtin(easy_lang_ir::B::Contains, &[coll, val], Ty::Bool);
+                let neg = emit_expr(em, b, &args[2])?;
+                let zero = b.const_i64(0);
+                let nz = b.bin(BinOp::Ne, neg, zero);
+                return b.if_else_value(nz, |bb| Ok(bb.not(c)), |_| Ok(c)).map_err(|e| alloc::format!("{}", e));
             }
             // Kotlin `try { ... } catch (e) { ... }` as an expression: evaluate the try body.
             if name == "__try_expr" && args.len() == 2 {

@@ -4443,6 +4443,15 @@ impl P {
                     continue;
                 }
             }
+            // Kotlin containment: `x in coll` / `x !in coll` (not for-headers — those are
+            // consumed by the statement parser; here the left operand is already parsed).
+            if self.syn.kotlin && (self.at_kw("in") || (self.at_op("!") && matches!(self.peek_n(1), Tk::Id(w) if w == "in"))) {
+                let neg = self.at_op("!");
+                if neg { self.i += 1; self.i += 1; } else { self.i += 1; }
+                let r = self.add()?;
+                l = Expr::Call(alloc::string::String::from("__contains"), alloc::vec![l, r, Expr::Bool(neg)]);
+                continue;
+            }
             if self.at_kw("as") && matches!(self.peek_n(1), Tk::Id(_)) {
                 // Kotlin `x as T` / `x as? T`: type test + identity cast at runtime; the verifier
                 // in the demo subset keeps the operand value (nullable `as?` yields null on mismatch
