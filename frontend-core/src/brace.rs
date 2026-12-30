@@ -176,6 +176,14 @@ fn tokenize_with(src: &str, interp: bool, dart_single: bool) -> Result<Vec<Tk>, 
         }
         if c.is_ascii_digit() {
             // `0x`/`0X` hexadecimal integer literal (C/Dart/JS).
+            if c == b'0' && i + 1 < b.len() && (b[i + 1] == b'b' || b[i + 1] == b'B') && i + 2 < b.len() && matches!(b[i + 2], b'0' | b'1') {
+                i += 2;
+                let bs = i;
+                while i < b.len() && (b[i] == b'0' || b[i] == b'1' || b[i] == b'_') { i += 1; }
+                let btxt = core::str::from_utf8(&b[bs..i]).map_err(|_| "utf8")?.replace('_', "");
+                out.push(Tk::Num(i64::from_str_radix(&btxt, 2).map_err(|_| "bin int")?));
+                continue;
+            }
             if c == b'0' && i + 1 < b.len() && (b[i + 1] == b'x' || b[i + 1] == b'X') {
                 i += 2;
                 let hs = i;
@@ -185,9 +193,9 @@ fn tokenize_with(src: &str, interp: bool, dart_single: bool) -> Result<Vec<Tk>, 
                 continue;
             }
             let s = i;
-            while i < b.len() && b[i].is_ascii_digit() { i += 1; }
+            while i < b.len() && (b[i].is_ascii_digit() || (b[i] == b'_' && i + 1 < b.len() && b[i + 1].is_ascii_digit())) { i += 1; }
             let mut real = false;
-            if i < b.len() && b[i] == b'.' && i + 1 < b.len() && b[i + 1].is_ascii_digit() { real = true; i += 1; while i < b.len() && b[i].is_ascii_digit() { i += 1; } }
+            if i < b.len() && b[i] == b'.' && i + 1 < b.len() && b[i + 1].is_ascii_digit() { real = true; i += 1; while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'_') { i += 1; } }
             // Scientific notation: `1.5e-3`, `2E10`, `1e+5` (Java/C#/Dart/JS literals).
             if i < b.len() && matches!(b[i], b'e' | b'E') {
                 let mut j = i + 1;
@@ -199,7 +207,8 @@ fn tokenize_with(src: &str, interp: bool, dart_single: bool) -> Result<Vec<Tk>, 
                     i = j;
                 }
             }
-            let txt = core::str::from_utf8(&b[s..i]).map_err(|_| "utf8")?;
+            let txt_raw = core::str::from_utf8(&b[s..i]).map_err(|_| "utf8")?;
+            let txt = &txt_raw.replace('_', "")[..];
             // Java/C# numeric suffixes: long `L`/`l`, float `f`/`F`, double `d`/`D`.
             if i < b.len() && matches!(b[i], b'L' | b'l' | b'f' | b'F' | b'd' | b'D') && !real {
                 if matches!(b[i], b'f' | b'F' | b'd' | b'D') {
@@ -4535,6 +4544,33 @@ impl P {
     fn add(&mut self) -> Result<Expr, String> {
         let mut l = self.mul()?;
         loop {
+            // Kotlin infix bitwise/shift operators: `a and b`, `a or b`, `a xor b`, `a shl n`,
+            // `a shr n`, `a ushr n` (word forms, not calls: `and(...)` is a function call).
+            if self.syn.kotlin && !matches!(self.peek_n(1), Tk::Op("(")) {
+                let bop = match &self.peek() {
+                    Tk::Id(w) if w == "and" => Some(BinOp::BitAnd),
+                    Tk::Id(w) if w == "or" => Some(BinOp::BitOr),
+                    Tk::Id(w) if w == "xor" => Some(BinOp::BitXor),
+                    Tk::Id(w) if w == "shl" => Some(BinOp::Shl),
+                    Tk::Id(w) if w == "shr" || w == "ushr" => Some(BinOp::Shr),
+                    _ => None,
+                };
+                if let Some(op) = bop {
+                    let w = if let Tk::Id(w) = self.peek().clone() { w } else { String::new() };
+                    self.i += 1;
+                    let r = self.mul()?;
+                    l = if w == "ushr" {
+                        // logical shift right: mask the value to unsigned 32-bit, then Shr.
+                        let mask = Expr::Int(0xffff_ffff);
+                        let masked = Expr::Bin(BinOp::BitAnd, Box::new(l), Box::new(mask.clone()));
+                        let _ = mask;
+                        Expr::Bin(BinOp::Shr, Box::new(masked), Box::new(r))
+                    } else {
+                        Expr::Bin(op, Box::new(l), Box::new(r))
+                    };
+                    continue;
+                }
+            }
             if self.syn.kotlin && self.at_op("..") {
                 self.i += 1;
                 let r = self.mul()?;

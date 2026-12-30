@@ -10169,6 +10169,11 @@ fn emit_builtin_method(
                     let z = b.const_i64(0);
                     return Ok(Some(b.bin(BO::Eq, n, z)));
                 }
+                "isNotEmpty" if av.is_empty() => {
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    return Ok(Some(b.bin(BO::Ne, n, z)));
+                }
                 "split" | "Split" => {
                     if av.len() != 1 { return Ok(None); }
                     // C# `s.Split(',')` passes a char literal (encoded as its code point): rebuild
@@ -10648,6 +10653,41 @@ fn emit_builtin_method(
                         },
                     ).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(b.load(&oname).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "indexOfFirst" | "indexOfLast" if av.len() == 1 => {
+                    // Kotlin `String.indexOfFirst/Last { pred }`: index of first/last matching
+                    // character, or -1.
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let neg1 = b.const_i64(-1);
+                    let resn = alloc::format!("__sif_r_{}", b.block_count());
+                    let done = alloc::format!("__sif_d_{}", b.block_count());
+                    let sname = alloc::format!("__sif_s_{}", b.block_count());
+                    b.define(&resn, neg1); b.define(&done, z); b.define(&sname, recv); b.define("__sif_i", z);
+                    let rc = resn.clone(); let dc = done.clone(); let sc = sname.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__sif_i").map_err(|e| alloc::format!("{}", e))?; let d = bb.load(&dc).map_err(|e| alloc::format!("{}", e))?; let lt = bb.bin(BO::Lt, i, n); let nd = bb.bin(BO::Eq, d, z); Ok(bb.bin(BO::And, lt, nd)) },
+                        |bb| {
+                            let i = bb.load("__sif_i").map_err(|e| alloc::format!("{}", e))?;
+                            let i1 = bb.bin(BO::Add, i, one);
+                            let idx = if name == "indexOfLast" { let n1 = bb.bin(BO::Sub, n, one); bb.bin(BO::Sub, n1, i) } else { i };
+                            let sv = bb.load(&sc).map_err(|e| alloc::format!("{}", e))?;
+                            let ch = bb.builtin(B::StrCharCodeAt, &[sv, idx], Ty::I64);
+                            let r = bb.call_ind(av[0], ch);
+                            let zz = bb.const_i64(0);
+                            let hit = bb.bin(BO::Ne, r, zz);
+                            let cur = bb.load(&rc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.if_else_value(hit, |_| Ok(idx), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&rc, nx);
+                            let onev = bb.const_i64(1);
+                            let dn = bb.if_else_value(hit, |_| Ok(onev), |_| Ok(zz)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&dc, dn);
+                            bb.define("__sif_i", i1);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&resn).map_err(|e| alloc::format!("{}", e))?));
                 }
                 "findLast" if av.len() == 1 => {
                     // Kotlin `String.findLast { pred }`: last matching char (code point), 0 if none.
