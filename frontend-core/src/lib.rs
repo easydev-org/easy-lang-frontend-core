@@ -6303,6 +6303,8 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
         },
         Expr::Method(r, m, _) if matches!(m.as_str(), "reverse" | "append" | "insert" | "delete" | "setLength") => recv_kind_of(em, r),
         Expr::Method(_, m, _) if matches!(m.as_str(), "onReceive" | "onAwait") => RecvKind::Unknown,
+        // `asIterable()` / `asSequence()` keep the receiver kind (String stays a Char sequence).
+        Expr::Method(r, m, _) if matches!(m.as_str(), "asIterable" | "asSequence") => recv_kind_of(em, r),
         // `reversed()` on a String returns a String; on a list it returns a list.
         Expr::Method(r, m, _) if m == "reversed" => match recv_kind_of(em, r) {
             RecvKind::Str => RecvKind::Str,
@@ -9921,6 +9923,40 @@ fn emit_builtin_method(
     match kind {
         RecvKind::Str => {
             match name {
+                "count" | "size" | "length" | "Length" | "len" if av.is_empty() => {
+                    return Ok(Some(b.coll_op(CollOp::Len, &[recv])));
+                }
+                "count" if av.len() == 1 => {
+                    // Kotlin `"abc".count { pred }`: number of chars matching the predicate.
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let sn = alloc::format!("__scc_s_{}", b.block_count());
+                    let on = alloc::format!("__scc_o_{}", b.block_count());
+                    b.define(&sn, recv); b.define(&on, out); b.define("__scc_i", z);
+                    let sc = sn.clone(); let oc = on.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__scc_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__scc_i").map_err(|e| alloc::format!("{}", e))?;
+                            let sv = bb.load(&sc).map_err(|e| alloc::format!("{}", e))?;
+                            let ch = bb.builtin(B::StrCharCodeAt, &[sv, i], Ty::I64);
+                            let r = bb.call_ind(av[0], ch);
+                            let zz = bb.const_i64(0);
+                            let keep = bb.bin(BinOp::Ne, r, zz);
+                            let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.if_else_value(keep, |b2| Ok(b2.builtin(B::Append, &[cur, ch], Ty::Unit)), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&oc, nx);
+                            let o = bb.const_i64(1);
+                            let i1 = bb.bin(BinOp::Add, i, o);
+                            bb.define("__scc_i", i1);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let res = b.load(&on).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.coll_op(CollOp::Len, &[res])));
+                }
                 "upper" | "toUpperCase" | "ToUpper" | "uppercase" => return Ok(Some(b.builtin(B::Upper, &[recv], Ty::Str))),
                 "lower" | "toLowerCase" | "ToLower" | "lowercase" => return Ok(Some(b.builtin(B::Lower, &[recv], Ty::Str))),
                 "uppercaseChar" => {
@@ -10113,7 +10149,7 @@ fn emit_builtin_method(
                     if av.len() != 1 { return Ok(None); }
                     // Kotlin `s.indexOf('c')`: a Char argument is a code point int; search its
                     // one-character string form.
-                    let needle = if em.kotlin && !expr_is_str(em, &margs[0]) && matches!(margs[0], Expr::Int(_)) {
+                    let needle = if em.kotlin && !expr_is_str(em, &margs[0]) {
                         b.builtin(B::StrFromCharCode, &[av[0]], Ty::Str)
                     } else { av[0] };
                     let has = b.builtin(B::Contains, &[recv, needle], Ty::Bool);
@@ -10128,7 +10164,15 @@ fn emit_builtin_method(
                         "endsWith" | "EndsWith" | "hasSuffix" => B::EndsWith,
                         _ => B::Contains,
                     };
-                    return Ok(Some(b.builtin(op, &[recv, av[0]], Ty::Bool)));
+                    // Kotlin/Java `"abc".contains('b')`: a Char argument is a code point int, so
+                    // search its 1-character string form (same as indexOf/lastIndexOf).
+                    let needle = if em.kotlin
+                        && !expr_is_str(em, &margs[0])
+                        && !matches!(op, B::StartsWith | B::EndsWith)
+                    {
+                        b.builtin(B::StrFromCharCode, &[av[0]], Ty::Str)
+                    } else { av[0] };
+                    return Ok(Some(b.builtin(op, &[recv, needle], Ty::Bool)));
                 }
                 "charCodeAt" => {
                     if av.len() != 1 { return Ok(None); }
@@ -10260,7 +10304,7 @@ fn emit_builtin_method(
                 "lastIndexOf" => {
                     if av.len() != 1 { return Ok(None); }
                     // Kotlin/Java `s.lastIndexOf('c')`: a Char argument is a code point int.
-                    let needle = if em.kotlin && !expr_is_str(em, &margs[0]) && matches!(margs[0], Expr::Int(_)) {
+                    let needle = if em.kotlin && !expr_is_str(em, &margs[0]) {
                         b.builtin(B::StrFromCharCode, &[av[0]], Ty::Str)
                     } else { av[0] };
                     return Ok(Some(b.builtin(B::LastIndex, &[recv, needle], Ty::I64)));
@@ -10923,6 +10967,94 @@ fn emit_builtin_method(
                         },
                     ).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "removeSurrounding" if av.len() == 1 || av.len() == 2 => {
+                    // Kotlin `s.removeSurrounding(delim)` / `(prefix, suffix)`: strip the
+                    // delimiters when both are present at the start and the end.
+                    let has_pre = b.builtin(B::StartsWith, &[recv, av[0]], Ty::Bool);
+                    let suf = if av.len() == 2 { av[1] } else { av[0] };
+                    let has_suf = b.builtin(B::EndsWith, &[recv, suf], Ty::Bool);
+                    let both = b.bin(BO::And, has_pre, has_suf);
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let pl = b.coll_op(CollOp::Len, &[av[0]]);
+                    let sl = b.coll_op(CollOp::Len, &[suf]);
+                    let z = b.const_i64(0);
+                    let end = b.bin(BO::Sub, n, sl);
+                    let stripped = b.coll_op_ty(CollOp::Slice, &[recv, pl, end], Ty::Str);
+                    let _ = z;
+                    return Ok(Some(b.if_else_value(both, |_| Ok(stripped), |_| Ok(recv)).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "commonPrefixWith" | "commonSuffixWith" if av.len() == 1 => {
+                    // Kotlin `s.commonPrefixWith(other)` / `commonSuffixWith(other)`: longest
+                    // shared prefix/suffix.
+                    let other = av[0];
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let m = b.coll_op(CollOp::Len, &[other]);
+                    let lt_nm = b.bin(BO::Lt, n, m);
+                    let mn = b.if_else_value(lt_nm, |_| Ok(n), |_| Ok(m)).map_err(|e| alloc::format!("{}", e))?;
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let mut i = z;
+                    let mut acc = b.const_str("");
+                    let is_prefix = name == "commonPrefixWith";
+                    // loop while i < mn and slice(i, i+1) equal on both
+                    let sn = alloc::format!("__cp_s_{}", b.block_count());
+                    let on = alloc::format!("__cp_o_{}", b.block_count());
+                    let mnn = alloc::format!("__cp_n_{}", b.block_count());
+                    let inn = alloc::format!("__cp_i_{}", b.block_count());
+                    b.define(&sn, recv); b.define(&on, other); b.define(&mnn, mn); b.define(&inn, z);
+                    let sc = sn.clone(); let oc = on.clone(); let mc = mnn.clone(); let ic = inn.clone();
+                    let acn = alloc::format!("__cp_a_{}", b.block_count());
+                    b.define(&acn, acc);
+                    let acnc = acn.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load(&ic).map_err(|e| alloc::format!("{}", e))?; let mm = bb.load(&mc).map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, mm)) },
+                        |bb| {
+                            let i = bb.load(&ic).map_err(|e| alloc::format!("{}", e))?;
+                            let s = bb.load(&sc).map_err(|e| alloc::format!("{}", e))?;
+                            let o = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                            let i1 = bb.bin(BO::Add, i, one);
+                            let c1 = if is_prefix { bb.coll_op_ty(CollOp::Slice, &[s, i, i1], Ty::Str) } else { let n1 = bb.bin(BO::Sub, n, i1); let e1 = bb.bin(BO::Sub, n, i); bb.coll_op_ty(CollOp::Slice, &[s, n1, e1], Ty::Str) };
+                            let c2 = if is_prefix { bb.coll_op_ty(CollOp::Slice, &[o, i, i1], Ty::Str) } else { let m1 = bb.bin(BO::Sub, m, i1); let e2 = bb.bin(BO::Sub, m, i); bb.coll_op_ty(CollOp::Slice, &[o, m1, e2], Ty::Str) };
+                            let eq = bb.bin(BO::Eq, c1, c2);
+                            let cur = bb.load(&acnc).map_err(|e| alloc::format!("{}", e))?;
+                            let nxt = bb.if_else_value(eq, |b2| { let o2 = b2.const_i64(1); let i2 = b2.load(&ic).map_err(|e| alloc::format!("{}", e))?; let i3 = b2.bin(BO::Add, i2, o2); b2.define(&ic, i3); Ok(b2.bin(BO::Add, cur, c1)) }, |b2| { let mm = b2.load(&mc).map_err(|e| alloc::format!("{}", e))?; b2.define(&ic, mm); Ok(cur) }).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&acnc, nxt);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let res = b.load(&acn).map_err(|e| alloc::format!("{}", e))?;
+                    // for commonSuffixWith, the accumulator is built in reverse: reverse it.
+                    if !is_prefix {
+                        let empty = b.const_str("");
+                        let n2 = b.coll_op(CollOp::Len, &[res]);
+                        let z2 = b.const_i64(0);
+                        let o2 = b.const_i64(1);
+                        let rn = alloc::format!("__cpr_r_{}", b.block_count());
+                        let rnn = alloc::format!("__cpr_n_{}", b.block_count());
+                        b.define(&rn, empty); b.define(&rnn, z2);
+                        let rc2 = rn.clone(); let rnnc = rnn.clone();
+                        b.while_loop(
+                            |bb| { let i = bb.load(&rnnc).map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n2)) },
+                            |bb| {
+                                let i = bb.load(&rnnc).map_err(|e| alloc::format!("{}", e))?;
+                                let i1 = bb.bin(BO::Add, i, o2);
+                                let n1 = bb.bin(BO::Sub, n2, i1);
+                                let n0 = bb.bin(BO::Sub, n2, i);
+                                let c = bb.coll_op_ty(CollOp::Slice, &[res, n1, n0], Ty::Str);
+                                let cur = bb.load(&rc2).map_err(|e| alloc::format!("{}", e))?;
+                                let nx = bb.bin(BO::Add, cur, c);
+                                bb.define(&rc2, nx);
+                                bb.define(&rnnc, i1);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(Some(b.load(&rn).map_err(|e| alloc::format!("{}", e))?));
+                    }
+                    return Ok(Some(res));
+                }
+                "asIterable" if av.is_empty() => {
+                    return Ok(Some(recv));
                 }
                 "substringBefore" | "substringAfter" | "substringBeforeLast" | "substringAfterLast" if av.len() == 1 || av.len() == 2 => {
                     let d = av[0];
@@ -12841,6 +12973,36 @@ fn emit_builtin_method(
                 "toTypedArray" | "toIntArray" | "toLongArray" | "toDoubleArray" | "toFloatArray" | "toBooleanArray" | "toCharArray" if av.is_empty() && em.kotlin => {
                     let empty = b.coll_op(CollOp::NewList, &[]);
                     return Ok(Some(b.coll_op(CollOp::Concat, &[empty, recv])));
+                }
+                "count" | "size" if av.is_empty() && em.kotlin && matches!(recv_expr, Expr::Method(_, m2, _) if m2 == "asIterable") => {
+                    // Kotlin `"abc".asIterable().count()`: CharSequence length.
+                    let rv = b.coll_op(CollOp::Len, &[recv]);
+                    let _ = b.coll_op(CollOp::NewList, &[]);
+                    return Ok(Some(rv));
+                }
+                "toList" if av.is_empty() && em.kotlin && matches!(recv_expr, Expr::Method(_, m2, _) if m2 == "toCharArray") => {
+                    // Kotlin `"abc".toCharArray().toList()`: list of 1-char strings.
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let on = alloc::format!("__tcl_o_{}", b.block_count());
+                    b.define(&on, out); b.define("__tcl_i", z);
+                    let oc = on.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__tcl_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__tcl_i").map_err(|e| alloc::format!("{}", e))?;
+                            let i1 = bb.bin(BO::Add, i, one);
+                            let ch = bb.coll_op_ty(CollOp::Slice, &[recv, i, i1], Ty::Str);
+                            let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.builtin(B::Append, &[cur, ch], Ty::Unit);
+                            bb.define(&oc, nx);
+                            bb.define("__tcl_i", i1);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
                 }
                 "elementAtOrElse" if av.len() == 2 && em.kotlin => {
                     let n = b.coll_op(CollOp::Len, &[recv]);
@@ -36174,6 +36336,18 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 // dispatches by its runtime type: String-only methods go to the Str builtins,
                 // and the ambiguous `first`/`last`/`get` pick Str for string values, List
                 // otherwise.
+                // Kotlin `xs.any { it.contains(c) }` / `it.contains('b')`: receiver kind is
+                // unknown inside lambdas; a Char (code point int) argument becomes its 1-char
+                // string so `String.contains` works.
+                if em.kotlin && matches!(mname.as_str(), "contains" | "startsWith" | "endsWith") && margs.len() == 1 && !expr_is_str(em, &margs[0])
+                    && !matches!(mname.as_str(), "startsWith" | "endsWith") {
+                    let rv = emit_expr(em, b, recv)?;
+                    let a0 = emit_expr(em, b, &margs[0])?;
+                    // list-of-values receiver: bellongs to List; a list receiver would be
+                    // kind List (not Unknown), so here the receiver is a string-like value.
+                    let ch = b.builtin(easy_lang_ir::B::StrFromCharCode, &[a0], Ty::Str);
+                    return Ok(b.builtin(easy_lang_ir::B::Contains, &[rv, ch], Ty::Bool));
+                }
                 if em.kotlin && matches!(mname.as_str(), "first" | "last" | "get" | "slice" | "windowed" | "zipWithNext" | "findLast" | "find" | "indexOf" | "lastIndexOf" | "isSuccess" | "isFailure" | "getOrNull" | "getOrDefault" | "exceptionOrNull") {
                     let rv = emit_expr(em, b, recv)?;
                     let mut av = Vec::new();
