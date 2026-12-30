@@ -6202,6 +6202,19 @@ fn is_joining_collector(arg: Option<&Expr>) -> bool {
 
 /// Static receiver kind of an expression (declared/constructed type), used to dispatch method
 /// calls by the receiver type instead of by the bare method name.
+/// Is `e` a Kotlin `Result` box expression (`runCatching { }`, `Result.success/failure`,
+/// tracked result variable, or a combinator chain on one)?
+fn is_kt_result_expr(em: &Emitter, e: &Expr) -> bool {
+    match e {
+        Expr::Var(v) => em.kt_result_vars.borrow().contains(v),
+        Expr::Call(n, _) => matches!(n.as_str(), "runCatching" | "__run_catching" | "Result.success" | "Result.failure"),
+        Expr::Method(r, m, _) if matches!(m.as_str(), "success" | "failure" | "map" | "mapCatching" | "recover" | "onSuccess" | "onFailure") => {
+            matches!(&**r, Expr::Var(c) if c == "Result") || is_kt_result_expr(em, r)
+        }
+        _ => false,
+    }
+}
+
 fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
     match e {
         Expr::Str(_) => RecvKind::Str,
@@ -6333,8 +6346,12 @@ fn record_var_kind(em: &Emitter, var: &str, dt: &Option<Ty>, rhs: &Expr) {
     }
     if em.kotlin {
         if let Expr::Method(r, m, _) = rhs {
-            if matches!(m.as_str(), "success" | "failure" | "getOrNull" | "getOrDefault" | "exceptionOrNull" | "getOrElse") {
-                if matches!(&**r, Expr::Var(c) if c == "Result") || matches!(&**r, Expr::Call(n, _) if n == "runCatching") {
+            if matches!(m.as_str(), "success" | "failure" | "getOrNull" | "getOrDefault" | "exceptionOrNull" | "getOrElse" | "map" | "mapCatching" | "recover" | "onSuccess" | "onFailure") {
+                let r_is_res = matches!(&**r, Expr::Var(c) if c == "Result")
+                    || matches!(&**r, Expr::Call(n, _) if matches!(n.as_str(), "runCatching" | "__run_catching" | "Result.success" | "Result.failure"))
+                    || matches!(&**r, Expr::Var(v2) if em.kt_result_vars.borrow().contains(v2))
+                    || matches!(&**r, Expr::Method(_, m2, _) if matches!(m2.as_str(), "success" | "failure" | "map" | "mapCatching" | "recover" | "onSuccess" | "onFailure"));
+                if r_is_res {
                     em.kt_result_vars.borrow_mut().insert(alloc::string::String::from(var));
                 }
             }
@@ -34606,7 +34623,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     }
                     "onEach" | "onStart" | "onCompletion" | "filter" | "map"
                     | "dropWhile" | "distinctUntilChanged" | "takeWhile"
-                    if !matches!(recv_kind_of(em, recv), RecvKind::Str | RecvKind::Dict) => {
+                    if !matches!(recv_kind_of(em, recv), RecvKind::Str | RecvKind::Dict) && !is_kt_result_expr(em, recv) => {
                         // Flow intermediate operators operate on the element list and, when given a
                         // lambda, invoke it per element. take/drop are list ops already implemented
                         // in RecvKind::List, so they fall through below.
@@ -34810,9 +34827,25 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         return Ok(b.const_i64(0));
                     }
                     "map" if margs.len() == 1 && !matches!(recv_kind_of(em, recv), RecvKind::List | RecvKind::Str | RecvKind::Dict) => {
-                        // Flow.map { f }: map over the flow's element list.
+                        // Flow.map { f }: map over the flow's element list. A `Result` receiver
+                        // (`Result.success(v).map { }`) maps its payload instead.
+                        let is_res = matches!(&**recv, Expr::Var(v) if em.kt_result_vars.borrow().contains(v))
+                            || matches!(&**recv, Expr::Call(n, _) if matches!(n.as_str(), "runCatching" | "__run_catching" | "Result.success" | "Result.failure"))
+                            || matches!(&**recv, Expr::Method(r0, m0, _) if matches!(m0.as_str(), "success" | "failure" | "map" | "mapCatching" | "recover" | "onSuccess" | "onFailure") && (matches!(&**r0, Expr::Var(c) if c == "Result") || matches!(&**r0, Expr::Call(n, _) if matches!(n.as_str(), "runCatching" | "__run_catching" | "Result.success" | "Result.failure")) || matches!(&**r0, Expr::Var(v) if em.kt_result_vars.borrow().contains(v))));
                         let xs = emit_expr(em, b, recv)?;
                         let f = emit_expr(em, b, &margs[0])?;
+                        if is_res {
+                            let z = b.const_i64(0);
+                            let one = b.const_i64(1);
+                            let flag = b.coll_op(easy_lang_ir::CollOp::ListGet, &[xs, z]);
+                            let payload = b.coll_op(easy_lang_ir::CollOp::ListGet, &[xs, one]);
+                            let ok = b.bin(BinOp::Ne, flag, z);
+                            return b.if_else_value(ok, |bb| {
+                                let nv = bb.call_ind(f, payload);
+                                let o = bb.const_i64(1);
+                                Ok(bb.coll_op(easy_lang_ir::CollOp::NewList, &[o, nv]))
+                            }, |_| Ok(xs)).map_err(|e| alloc::format!("{}", e));
+                        }
                         return emit_array_method(em, b, "map", xs, f);
                     }
                     "filter" if margs.len() == 1 && !matches!(recv_kind_of(em, recv), RecvKind::List | RecvKind::Str | RecvKind::Dict) => {
@@ -35520,6 +35553,86 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // User class receiver: resolve methods on the class chain FIRST (a user method may
             // legitimately share a name with a container builtin, e.g. `class X { int get() }`).
             let kind = recv_kind_of(em, recv);
+            // Kotlin `Result` combinators: `r.map { }`, `r.mapCatching { }`, `r.onSuccess { }`,
+            // `r.onFailure { }`, `r.fold({ ok }, { err })`, `r.recover { }`, `r.getOrElse { }`
+            // on a `[ok(1/0), payload]` result box.
+            if em.kotlin && matches!(mname.as_str(), "map" | "mapCatching" | "onSuccess" | "onFailure" | "fold" | "recover" | "getOrElse") {
+                let is_res_recv = matches!(&**recv, Expr::Var(v) if em.kt_result_vars.borrow().contains(v))
+                    || matches!(&**recv, Expr::Call(n, _) if matches!(n.as_str(), "runCatching" | "__run_catching" | "Result.success" | "Result.failure"))
+                    || matches!(&**recv, Expr::Method(r0, m0, _) if matches!(m0.as_str(), "success" | "failure" | "map" | "mapCatching" | "recover" | "onSuccess" | "onFailure") && (matches!(&**r0, Expr::Var(c) if c == "Result") || matches!(&**r0, Expr::Call(n, _) if matches!(n.as_str(), "runCatching" | "__run_catching" | "Result.success" | "Result.failure")) || matches!(&**r0, Expr::Method(r1, _, _) if matches!(&**r1, Expr::Var(c) if c == "Result")) || matches!(&**r0, Expr::Var(v) if em.kt_result_vars.borrow().contains(v))));
+                // also accept any receiver when the method is a Result-only name and args match the Result shape
+                let res_only = matches!(mname.as_str(), "mapCatching" | "recover" | "onSuccess" | "onFailure")
+                    || (mname == "fold" && margs.len() == 2 && margs.iter().all(|e| matches!(e, Expr::Call(n, _) if n == "Pair") || matches!(e, Expr::List(_)) || matches!(e, Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_))));
+                if is_res_recv || (res_only && !matches!(recv_kind_of(em, recv), RecvKind::Str)) {
+                    let rv = emit_expr(em, b, recv)?;
+                    let mut av = Vec::new();
+                    for a in margs { av.push(emit_expr(em, b, a)?); }
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let flag = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, z]);
+                    let payload = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, one]);
+                    let ok = b.bin(BinOp::Ne, flag, z);
+                    match mname.as_str() {
+                        "map" if av.len() == 1 => {
+                            // only call the lambda on success (lazy branch)
+                            return b.if_else_value(ok, |bb| {
+                                let nv = bb.call_ind(av[0], payload);
+                                let o = bb.const_i64(1);
+                                Ok(bb.coll_op(easy_lang_ir::CollOp::NewList, &[o, nv]))
+                            }, |_| Ok(rv)).map_err(|e| alloc::format!("{}", e));
+                        }
+                        "mapCatching" if av.len() == 1 => {
+                            // map the value; a throw inside the lambda yields a failure box.
+                            // Emit a try around the lambda call via the __run_catching try path:
+                            let f = av[0];
+                            let __rc_res = String::from("__rc_res");
+                            let __rc_err = String::from("__rc_err");
+                            let rz = b.const_i64(0);
+                            let ez = b.const_i64(0);
+                            b.define(&__rc_res, rz);
+                            b.define(&__rc_err, ez);
+                            b.try_catch_finally(
+                                |bb| { let _ = ok; if let Ok(_) = Ok::<(), ()>(()) {} let mut v = 0u32; bb.if_else(ok, |b2| { let nv = b2.call_ind(f, payload); b2.define(&__rc_res, nv); Ok(()) }, |_| Ok(()))?; v += 0; let _ = v; Ok(()) },
+                                &[],
+                                true,
+                                |bb, exc| { bb.define(&__rc_err, exc); Ok(()) },
+                                |_bb| Ok(()),
+                            ).map_err(|e| alloc::format!("{}", e))?;
+                            let resv = b.load(&__rc_res).map_err(|e| alloc::format!("{}", e))?;
+                            let errv = b.load(&__rc_err).map_err(|e| alloc::format!("{}", e))?;
+                            let o1 = b.const_i64(1);
+                            let o0 = b.const_i64(0);
+                            let nok = b.bin(BinOp::Ne, errv, o0);
+                            let mapped_ok = b.coll_op(easy_lang_ir::CollOp::NewList, &[o1, resv]);
+                            let mapped_fail = b.coll_op(easy_lang_ir::CollOp::NewList, &[o0, errv]);
+                            let mapped = b.if_else_value(nok, |_| Ok(mapped_fail), |_| Ok(mapped_ok)).map_err(|e| alloc::format!("{}", e))?;
+                            return b.if_else_value(ok, |_| Ok(mapped), |_| Ok(rv)).map_err(|e| alloc::format!("{}", e));
+                        }
+                        "onSuccess" | "onFailure" if av.len() == 1 => {
+                            let call_it = if mname == "onSuccess" { ok } else { b.not(ok) };
+                            let resn = alloc::format!("__ron_r_{}", b.block_count());
+                            let z0 = b.const_i64(0);
+                            b.define(&resn, z0);
+                            b.if_else(call_it, |bb| { let _ = bb.call_ind(av[0], payload); Ok(()) }, |_| Ok(())).map_err(|e| alloc::format!("{}", e))?;
+                            return Ok(rv);
+                        }
+                        "fold" if av.len() == 2 => {
+                            return b.if_else_value(ok, |bb| Ok(bb.call_ind(av[0], payload)), |bb| Ok(bb.call_ind(av[1], payload))).map_err(|e| alloc::format!("{}", e));
+                        }
+                        "recover" if av.len() == 1 => {
+                            return b.if_else_value(ok, |_| Ok(rv), |bb| {
+                                let nv = bb.call_ind(av[0], payload);
+                                let o = bb.const_i64(1);
+                                Ok(bb.coll_op(easy_lang_ir::CollOp::NewList, &[o, nv]))
+                            }).map_err(|e| alloc::format!("{}", e));
+                        }
+                        "getOrElse" if av.len() == 1 => {
+                            return b.if_else_value(ok, |_| Ok(payload), |bb| Ok(bb.call_ind(av[0], payload))).map_err(|e| alloc::format!("{}", e));
+                        }
+                        _ => {}
+                    }
+                }
+            }
             let user_cls = receiver_class_of(em, recv);
             if let Some(cls) = user_cls.clone() {
                 if let Some(owner) = resolve_method_owner(em, &cls, mname) {
@@ -35935,18 +36048,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
             // Kotlin `Result.isSuccess` / `Result.isFailure` property reads (box `[ok, payload]`):
             // `r.isSuccess` is truthy iff ok != 0.
-            if em.kotlin && matches!(fname.as_str(), "isSuccess" | "isFailure") {
-                let acls = receiver_class_of(em, a);
-                let is_res_var = matches!(&**a, Expr::Var(v) if em.kt_result_vars.borrow().contains(v))
-                    || matches!(&**a, Expr::Call(n, _) if matches!(n.as_str(), "runCatching" | "__run_catching"))
-                    || matches!(&**a, Expr::Method(r, m, _) if matches!(m.as_str(), "success" | "failure") && matches!(&**r, Expr::Var(c) if c == "Result"));
-                if is_res_var && acls.is_none() {
-                    let rv = emit_expr(em, b, a)?;
-                    let z = b.const_i64(0);
-                    let flag = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, z]);
-                    let ok = b.bin(BinOp::Ne, flag, z);
-                    return Ok(if fname == "isSuccess" { ok } else { b.not(ok) });
-                }
+            if em.kotlin && matches!(fname.as_str(), "isSuccess" | "isFailure") && is_kt_result_expr(em, a) {
+                let rv = emit_expr(em, b, a)?;
+                let z = b.const_i64(0);
+                let flag = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, z]);
+                let ok = b.bin(BinOp::Ne, flag, z);
+                return Ok(if fname == "isSuccess" { ok } else { b.not(ok) });
             }
             // Kotlin `String.lastIndex` / `List.lastIndex` / `.indices` (0..lastIndex).
             if em.kotlin && matches!(fname.as_str(), "lastIndex" | "indices") {
