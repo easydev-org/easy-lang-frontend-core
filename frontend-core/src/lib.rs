@@ -1186,7 +1186,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     // Note: the coroutine helpers block below also emits `__cur_thread`/`__cur_ctx_name`/
     // `__kt_lazy_get`/`__kt_sched`; any reference to them (even outside a coroutine builder, e.g.
     // `Thread.currentThread().name` or `lazy { }.value`) must pull in the helper block.
-    if ast.kotlin && ordered.iter().any(|f| ["__coro_driver", "__coro_launch", "__coro_launch_opt", "__coro_start_box", "__coro_with_context", "__coro_scope", "__coro_timeout", "__coro_suspend", "__coro_settle", "__delay", "__await", "__promise_make", "__promise_settle", "__promise_coerce", "__kt_ctx_plus", "__kt_ctx_get", "__kt_ctx_apply", "__kt_ctx_restore", "__kt_lazy_get", "__cur_thread", "__cur_ctx_name", "__kt_sched", "__kt_await_all_box", "__kt_stateflow_emit", "__kt_sharedflow_emit", "__kt_select", "__kt_chan_take", "__kt_chan_items", "__kt_chan_take", "__kt_chan_send", "__kt_chan_receive", "__kt_produce", "__kt_mutex_is_locked", "__kt_stateflow_collect", "__kt_sharedflow_collect", "__new_Channel"]
+    if ast.kotlin && ordered.iter().any(|f| ["__coro_driver", "__coro_launch", "__coro_launch_opt", "__coro_start_box", "__coro_with_context", "__coro_scope", "__coro_timeout", "__coro_suspend", "__coro_settle", "__delay", "__await", "__promise_make", "__promise_settle", "__promise_coerce", "__kt_ctx_plus", "__kt_ctx_get", "__kt_ctx_apply", "__kt_ctx_restore", "__kt_lazy_get", "__cur_thread", "__cur_ctx_name", "__kt_sched", "__kt_await_all_box", "__kt_stateflow_emit", "__kt_sharedflow_emit", "__kt_select", "__kt_chan_take", "__kt_chan_items", "__kt_chan_take", "__kt_chan_send", "__kt_chan_receive", "__kt_produce", "__kt_mutex_is_locked", "__kt_stateflow_collect", "__kt_sharedflow_collect", "__new_Channel", "__is_cancelled", "__is_active", "__is_completed"]
         .iter().any(|n| body_has_call(&f.body, n)) || body_has_call(&f.body, "thenBy") || body_has_call(&f.body, "thenByDescending") || body_has_call(&f.body, "compareBy") || body_has_call(&f.body, "compareByDescending")) { has_promise_cb = true; }
     // Kotlin helpers also back `lazy { }.value`, `Thread.currentThread().name` and the
     // coroutine-context accessors, which appear in the AST as stdlib calls/fields rather than
@@ -1490,6 +1490,11 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 Stmt::Return(E::Bin(BinOp::Or,
                     Box::new(eq(idx(v("box"), 0), iv(1))),
                     Box::new(eq(idx(v("box"), 0), iv(0))))),
+            ]));
+            // __is_cancelled(box) -> bool: true when the box was cancelled (state 0).
+            ordered.push(mkfn("__is_cancelled", alloc::vec![("box", Ty::I64)], alloc::vec![
+                Stmt::If(eq(len(v("box")), iv(0)), alloc::vec![Stmt::Return(iv(0))], alloc::vec![]),
+                Stmt::Return(eq(idx(v("box"), 0), iv(0))),
             ]));
             // __kt_wait_box(box) -> box: block the calling OS thread until the box is settled.
             // Used for `join()` on a worker-dispatched job called outside a suspension point
@@ -3357,19 +3362,22 @@ fn rewrite_dict_map_lambdas_expr(em: &Emitter, e: &mut Expr, map_vars: &alloc::c
             // `.second` reads into positional reads.
             let entries_like = matches!(&**r, Expr::Field(base, f) if f == "entries" && is_map_recv(em, base, map_vars))
                 || matches!(&**r, Expr::Method(base, mm, _) if mm == "toList" && is_map_recv(em, base, map_vars));
-            if entries_like && (m == "map" || m == "filter" || m == "forEach" || m == "onEach" || m == "sumOf" || m == "count" || m == "any" || m == "all" || m == "fold") && a.len() == 1 {
-                match &mut a[0] {
-                    Expr::Lambda(ps, body) => {
-                        if let Some(p) = ps.first().cloned() {
-                            for st in body.iter_mut() { rewrite_entry_field_reads_stmt(st, &p); }
+            if entries_like && (m == "map" || m == "filter" || m == "forEach" || m == "onEach" || m == "sumOf" || m == "count" || m == "any" || m == "all" || m == "fold" || m == "associate" || m == "associateBy" || m == "groupBy" || m == "partition" || m == "find" || m == "firstOrNull" || m == "lastOrNull") && a.len() >= 1 {
+                // Rewrite every lambda argument (associateBy(key, value) has two).
+                for arg in a.iter_mut() {
+                    match arg {
+                        Expr::Lambda(ps, body) => {
+                            if let Some(p) = ps.first().cloned() {
+                                for st in body.iter_mut() { rewrite_entry_field_reads_stmt(st, &p); }
+                            }
                         }
-                    }
-                    Expr::NamedLambda(_, ps, body) => {
-                        if let Some(p) = ps.first().cloned() {
-                            for st in body.iter_mut() { rewrite_entry_field_reads_stmt(st, &p); }
+                        Expr::NamedLambda(_, ps, body) => {
+                            if let Some(p) = ps.first().cloned() {
+                                for st in body.iter_mut() { rewrite_entry_field_reads_stmt(st, &p); }
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
             if (m == "map" || m == "filter" || m == "filterNot" || m == "any" || m == "all" || m == "none" || m == "forEach" || m == "count") && a.len() == 1 && is_map_recv(em, r, map_vars) {
@@ -18860,6 +18868,11 @@ fn kotlin_rewrite_coro_expr(e: &mut Expr, suspend_names: &[String], ctr: &mut us
         Expr::Field(recv, fname) if fname == "isCompleted" => {
             let r = (**recv).clone();
             *e = Expr::Call(String::from("__is_completed"), alloc::vec![r]);
+            return;
+        }
+        Expr::Field(recv, fname) if fname == "isCancelled" => {
+            let r = (**recv).clone();
+            *e = Expr::Call(String::from("__is_cancelled"), alloc::vec![r]);
             return;
         }
         Expr::Field(recv, fname) if fname == "isLocked" => {
