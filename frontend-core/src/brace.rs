@@ -222,7 +222,15 @@ fn tokenize_with(src: &str, interp: bool, dart_single: bool) -> Result<Vec<Tk>, 
                 out.push(Tk::Num(t.parse::<i64>().map_err(|_| "int")?));
                 continue;
             }
-            if real { out.push(Tk::Str(alloc::format!("#f{}", txt))); } else { out.push(Tk::Num(txt.parse::<i64>().map_err(|_| "int")?)); }
+            if real {
+                // Kotlin/Java float literal suffix on a decimal: `1.0f`, `2.5F`, `1.5d`.
+                if i < b.len() && matches!(b[i], b'f' | b'F' | b'd' | b'D') { i += 1; }
+                out.push(Tk::Str(alloc::format!("#f{}", txt)));
+            } else {
+                // Kotlin unsigned literal suffix `1u` / `5UL`: value-preserving in the demo model.
+                if i < b.len() && matches!(b[i], b'u' | b'U') { i += 1; if i < b.len() && matches!(b[i], b'L' | b'l') { i += 1; } }
+                out.push(Tk::Num(txt.parse::<i64>().map_err(|_| "int")?));
+            }
             continue;
         }
         if c == b'`' {
@@ -3489,7 +3497,13 @@ impl P {
         if self.at_kw("for") || self.at_kw("foreach") { return self.parse_for(); }
         if self.at_kw("return") {
             self.i += 1;
-            let e = if self.at_op(";") || self.at_op("}") { Expr::Int(0) } else { self.expr()? };
+            // Kotlin labeled return `return@forEach expr`: returns from the enclosing lambda
+            // (which is lifted to a function, so a plain `return` has exactly that semantics).
+            if self.syn.kotlin && self.at_op("@") {
+                self.i += 1;
+                let _ = self.ident()?;
+            }
+            let e = if self.at_op(";") || self.at_op("}") || self.at_op(")") || self.at_op(",") { Expr::Int(0) } else { self.expr()? };
             self.end_stmt()?;
             return Ok(Stmt::Return(e));
         }
@@ -5262,6 +5276,23 @@ impl P {
                     if is_static && !self.syn.dart && txt.chars().count() <= 1 { Ok(Expr::Int(code)) } else { Ok(Expr::Str(txt.to_string())) }
                 }
                 else { Ok(Expr::Str(s)) }
+            }
+            // Kotlin anonymous function `fun(x: Int) = x * 2` / `fun(x: Int): Int { ... }`
+            // (parsed as a lambda; parameter types are consumed by parse_sig).
+            Tk::Id(w) if w == "fun" && self.syn.kotlin && self.at_op("(") => {
+                let (params, _ret) = self.parse_sig()?;
+                let ps: Vec<String> = params.into_iter().map(|(n, _)| n).collect();
+                let body = if self.at_op("=") {
+                    self.i += 1;
+                    let e = self.expr()?;
+                    alloc::vec![Stmt::Return(e)]
+                } else if self.at_op("{") {
+                    self.i += 1;
+                    self.parse_block_body()?
+                } else {
+                    alloc::vec![Stmt::Return(Expr::Int(0))]
+                };
+                Ok(Expr::Lambda(ps, body))
             }
             Tk::Id(w) if w == "object" && self.syn.kotlin && self.at_op(":") => {
                 // Kotlin anonymous object expression `object : Super() { override fun ... }`:
