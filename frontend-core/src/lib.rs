@@ -1187,7 +1187,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     // `__kt_lazy_get`/`__kt_sched`; any reference to them (even outside a coroutine builder, e.g.
     // `Thread.currentThread().name` or `lazy { }.value`) must pull in the helper block.
     if ast.kotlin && ordered.iter().any(|f| ["__coro_driver", "__coro_launch", "__coro_launch_opt", "__coro_start_box", "__coro_with_context", "__coro_scope", "__coro_timeout", "__coro_suspend", "__coro_settle", "__delay", "__await", "__promise_make", "__promise_settle", "__promise_coerce", "__kt_ctx_plus", "__kt_ctx_get", "__kt_ctx_apply", "__kt_ctx_restore", "__kt_lazy_get", "__cur_thread", "__cur_ctx_name", "__kt_sched", "__kt_await_all_box", "__kt_stateflow_emit", "__kt_sharedflow_emit", "__kt_select", "__kt_chan_take", "__kt_chan_items", "__kt_chan_take", "__kt_chan_send", "__kt_chan_receive", "__kt_produce", "__kt_mutex_is_locked", "__kt_stateflow_collect", "__kt_sharedflow_collect", "__new_Channel"]
-        .iter().any(|n| body_has_call(&f.body, n))) { has_promise_cb = true; }
+        .iter().any(|n| body_has_call(&f.body, n)) || body_has_call(&f.body, "thenBy") || body_has_call(&f.body, "thenByDescending") || body_has_call(&f.body, "compareBy") || body_has_call(&f.body, "compareByDescending")) { has_promise_cb = true; }
     // Kotlin helpers also back `lazy { }.value`, `Thread.currentThread().name` and the
     // coroutine-context accessors, which appear in the AST as stdlib calls/fields rather than
     // as helper calls.
@@ -2218,6 +2218,27 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                 letset("__e", E::List(alloc::vec![E::List(alloc::vec![]), v("f"), iv(0), v("cbox")])),
                 set(v("o"), 3, call("__list_push", alloc::vec![idx(v("o"), 3), v("__e")])),
                 Stmt::Return(call("__promise_make", alloc::vec![iv(2), iv(0)])),
+            ]));
+            // __cmp_chain(f1, f2) -> comparator lambda (a, b) -> Int: compare f1(a) vs f1(b);
+            // when equal, compare f2(a) vs f2(b). Used by compareBy(sel1, sel2) and thenBy { }.
+            ordered.push(mkfn("__cmp_chain", alloc::vec![("f1", Ty::I64), ("f2", Ty::I64), ("d1", Ty::I64), ("d2", Ty::I64)], alloc::vec![
+                Stmt::Return(E::Lambda(alloc::vec![String::from("a"), String::from("b")], alloc::vec![
+                    Stmt::Let(String::from("__k1"), None, call("__apply", alloc::vec![v("f1"), v("a")])),
+                    Stmt::Let(String::from("__k2"), None, call("__apply", alloc::vec![v("f1"), v("b")])),
+                    // Kotlin comparator: negative when a < b, positive when a > b (flipped when
+                    // the key is descending).
+                    Stmt::Let(String::from("__c1"), None, call("__cmp_vals_order", alloc::vec![v("__k1"), v("__k2"), v("d1")])),
+                    Stmt::If(E::Bin(BinOp::Ne, Box::new(v("__c1")), Box::new(iv(0))), alloc::vec![Stmt::Return(v("__c1"))], alloc::vec![]),
+                    Stmt::Let(String::from("__m1"), None, call("__apply", alloc::vec![v("f2"), v("a")])),
+                    Stmt::Let(String::from("__m2"), None, call("__apply", alloc::vec![v("f2"), v("b")])),
+                    Stmt::Return(call("__cmp_vals_order", alloc::vec![v("__m1"), v("__m2"), v("d2")])),
+                ])),
+            ]));
+            // __cmp_vals_order(a, b, desc) -> -1/0/1: compare values, flipped when desc != 0.
+            ordered.push(mkfn("__cmp_vals_order", alloc::vec![("a", Ty::I64), ("b", Ty::I64), ("desc", Ty::I64)], alloc::vec![
+                Stmt::If(E::Bin(BinOp::Lt, Box::new(v("a")), Box::new(v("b"))), alloc::vec![Stmt::If(E::Bin(BinOp::Ne, Box::new(v("desc")), Box::new(iv(0))), alloc::vec![Stmt::Return(iv(1))], alloc::vec![]), Stmt::Return(iv(-1))], alloc::vec![]),
+                Stmt::If(E::Bin(BinOp::Gt, Box::new(v("a")), Box::new(v("b"))), alloc::vec![Stmt::If(E::Bin(BinOp::Ne, Box::new(v("desc")), Box::new(iv(0))), alloc::vec![Stmt::Return(iv(-1))], alloc::vec![]), Stmt::Return(iv(1))], alloc::vec![]),
+                Stmt::Return(iv(0)),
             ]));
             // __kt_chan_items(c) -> the item list of a channel wrapper `["channel", items,
             // closed_cell, cap]`, or `c` itself for a plain list / captured value.
@@ -13207,7 +13228,74 @@ fn emit_builtin_method(
                 }
                 "sortedWith" if av.len() == 1 && em.kotlin => {
                     // Kotlin `xs.sortedWith(comparator)`: `compareBy { key }` ascending /
-                    // `compareByDescending { key }` descending (selection sort by key lambda).
+                    // `compareByDescending { key }` descending (selection sort by key lambda);
+                    // chained comparators (`compareBy { }.thenBy { }` / `compareBy(a, b)`) come
+                    // out of `__cmp_chain` as a `(a, b) -> Int` comparator lambda.
+                    let is_cmp_closure = |e: &Expr| matches!(e, Expr::Call(n2, a2) if n2 == "__cmp_chain" || (matches!(n2.as_str(), "compareBy" | "compareByDescending") && a2.len() >= 2))
+                        || matches!(e, Expr::Method(_, m2, _) if matches!(m2.as_str(), "thenBy" | "thenByDescending"));
+                    if margs.first().map(is_cmp_closure).unwrap_or(false) {
+                        let f = emit_expr(em, b, &margs[0])?;
+                        // insertion-sort selection: pick the minimum by comparator f(x, cur) < 0.
+                        let n = b.coll_op(CollOp::Len, &[recv]);
+                        let zero = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        let base = b.block_count();
+                        let rn = alloc::format!("__sc_r_{}", base);
+                        let on = alloc::format!("__sc_o_{}", base);
+                        b.define(&rn, recv);
+                        let eo = b.coll_op(CollOp::NewList, &[]);
+                        b.define(&on, eo);
+                        let rnc = rn.clone(); let onc = on.clone();
+                        b.while_loop(
+                            |bb| { let r = bb.load(&rnc).map_err(|e| alloc::format!("{}", e))?; let rl = bb.coll_op(CollOp::Len, &[r]); let z = bb.const_i64(0); Ok(bb.bin(BO::Gt, rl, z)) },
+                            |bb| {
+                                let r = bb.load(&rnc).map_err(|e| alloc::format!("{}", e))?;
+                                let rl = bb.coll_op(CollOp::Len, &[r]);
+                                let rln = alloc::format!("__sc_rl_{}", base);
+                                let bn = alloc::format!("__sc_best_{}", base);
+                                let bin_ = alloc::format!("__sc_bi_{}", base);
+                                bb.define(&rln, rl);
+                                let first = bb.coll_op(CollOp::ListGet, &[r, zero]);
+                                bb.define(&bn, first);
+                                bb.define(&bin_, zero);
+                                let two = bb.const_i64(1);
+                                bb.define("__sc_j", two);
+                                let rc = r.clone(); let rlnc = rln.clone(); let bnc = bn.clone(); let binc = bin_.clone();
+                                bb.while_loop(
+                                    |bbb| { let j = bbb.load("__sc_j").map_err(|e| alloc::format!("{}", e))?; let nn = bbb.load(&rlnc).map_err(|e| alloc::format!("{}", e))?; Ok(bbb.bin(BO::Lt, j, nn)) },
+                                    |bbb| {
+                                        let j = bbb.load("__sc_j").map_err(|e| alloc::format!("{}", e))?;
+                                        let cur = bbb.coll_op(CollOp::ListGet, &[rc.clone(), j]);
+                                        let best = bbb.load(&bnc).map_err(|e| alloc::format!("{}", e))?;
+                                        let c = bbb.call_ind2(f, cur, best);
+                                        let z = bbb.const_i64(0);
+                                        let less = bbb.bin(BO::Lt, c, z);
+                                        let oldi = bbb.load(&binc).map_err(|e| alloc::format!("{}", e))?;
+                                        let nb = bbb.if_else_value(less, |_| Ok(cur), |_| Ok(best)).map_err(|e| alloc::format!("{}", e))?;
+                                        let nbi = bbb.if_else_value(less, |_| Ok(j), |_| Ok(oldi)).map_err(|e| alloc::format!("{}", e))?;
+                                        bbb.define(&bnc, nb);
+                                        bbb.define(&binc, nbi);
+                                        let j2 = bbb.bin(BO::Add, j, two);
+                                        bbb.define("__sc_j", j2);
+                                        Ok(())
+                                    },
+                                ).map_err(|e| alloc::format!("{}", e))?;
+                                let best = bb.load(&bn).map_err(|e| alloc::format!("{}", e))?;
+                                let o = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                                let no = bb.builtin(B::Append, &[o, best], Ty::Unit);
+                                bb.define(&onc, no);
+                                let bi = bb.load(&bin_).map_err(|e| alloc::format!("{}", e))?;
+                                let nn = bb.load(&rln).map_err(|e| alloc::format!("{}", e))?;
+                                let pre = bb.coll_op(CollOp::Slice, &[rc, zero, bi]);
+                                let bi1 = bb.bin(BO::Add, bi, one);
+                                let suf = bb.coll_op(CollOp::Slice, &[rc, bi1, nn]);
+                                let rest = bb.bin(BO::Add, pre, suf);
+                                bb.define(&rnc, rest);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                    }
                     let mut desc = false;
                     let keyf: Option<u32> = match margs.first() {
                         Some(Expr::Call(n2, a2)) if n2 == "compareBy" && a2.len() == 1 => Some(emit_expr(em, b, &a2[0])?),
@@ -29042,10 +29130,26 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 }
                 return emit_type_test(em, b, x, &tyname);
             }
-            // Kotlin `compareBy { key }` -> the key-selector lambda itself (our sortedWith/sortedBy
-            // implementation consumes the key lambda directly).
-            if em.kotlin && (name == "compareBy" || name == "compareByDescending") && args.len() == 1 {
-                return emit_expr(em, b, &args[0]);
+            // Kotlin `compareBy { key }` / `compareBy(sel1, sel2, ...)` / `compareBy { k }.thenBy { k2 }`:
+            // the key-selector lambda itself (our sortedWith/sortedBy consumes the key lambda
+            // directly). Multi-argument compareBy and `.thenBy { }` compose into a comparator
+            // lambda `(a, b) -> Int` via `__cmp_chain`.
+            if em.kotlin && (name == "compareBy" || name == "compareByDescending") && args.len() >= 1 {
+                if args.len() == 1 {
+                    return emit_expr(em, b, &args[0]);
+                }
+                // compareBy(sel1, sel2, ...): chain comparators with `__cmp_chain` (the first
+                // selector sorts ascending for compareBy and descending for compareByDescending).
+                let d1 = if name == "compareByDescending" { b.const_i64(1) } else { b.const_i64(0) };
+                let mut chain = emit_expr(em, b, &args[0])?;
+                let mut prev_desc = d1;
+                for (idx, a) in args[1..].iter().enumerate() {
+                    let f2 = emit_expr(em, b, a)?;
+                    let d2v = b.const_i64(0);
+                    chain = b.call(helper_index(em, "__cmp_chain"), &[chain, f2, prev_desc, d2v], Ty::I64);
+                    prev_desc = if idx == 0 { b.const_i64(0) } else { prev_desc };
+                }
+                return Ok(chain);
             }
             // Dart `MapEntry(k, v)` -> two-element list `[k, v]` (same shape as map entries).
             if name == "MapEntry" && args.len() == 2 {
@@ -35872,6 +35976,23 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let neg = b.const_i64(-1);
                 return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[rv, start, neg]));
             }
+            // Kotlin comparator chains: `compareBy { k }.thenBy { k2 }` / `.thenByDescending { k2 }`:
+            // compose two key selectors into a comparator lambda via `__cmp_chain`.
+            if em.kotlin && matches!(mname.as_str(), "thenBy" | "thenByDescending") && margs.len() == 1 {
+                let first = emit_expr(em, b, recv)?;
+                let second = emit_expr(em, b, &margs[0])?;
+                // The primary key is descending when the receiver chain starts at
+                // `compareByDescending { }` (a single-selector compareByDescending emits the key
+                // lambda itself, so the flag has to be recovered from the receiver expression).
+                let mut cur = &**recv;
+                let mut d1v = b.const_i64(0);
+                while let Expr::Method(r2, _, _) = cur { cur = r2; }
+                if let Expr::Call(n2, _) = cur {
+                    if n2 == "compareByDescending" { let one = b.const_i64(1); d1v = one; }
+                }
+                let d2 = if mname == "thenByDescending" { b.const_i64(1) } else { b.const_i64(0) };
+                return Ok(b.call(helper_index(em, "__cmp_chain"), &[first, second, d1v, d2], Ty::I64));
+            }
             // User class receiver: resolve methods on the class chain FIRST (a user method may
             // legitimately share a name with a container builtin, e.g. `class X { int get() }`).
             let kind = recv_kind_of(em, recv);
@@ -37136,10 +37257,22 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     _ => return Ok(b.coll_op(easy_lang_ir::CollOp::Len, &[base])),
                 }
             }
-            // Dart list properties: `xs.first`, `xs.last`, `xs.isEmpty` (no parens).
-            // C++ map iteration `for (auto &kv : m)`: kv.first / kv.second are the key/value of the
-            // [key, value] pair list (also Dart-style `.first` already handled below).
+            // Kotlin `Pair`/`Triple` from `a to b` are plain lists; in Kotlin a pair's `.first` /
+            // `.second` is its component (note: `List.first` alone would be the list's first
+            // element, but `first` is the pair key only when `second` is the pair second; the
+            // list here is the pair created by `to`/`Pair`). Treat `first`/`second` on any list as
+            // the pair components (consistent with existing Dart/C++ behavior).
+            // Also `listOf(3 to "c").sortedWith(compareBy { it.first })`: the lambda parameter is
+            // a `[a, b]` pair list, so `.first` → index 0, `.second` → index 1.
             if matches!(fname.as_str(), "first" | "second") && matches!(recv_kind_of(em, a), RecvKind::List) {
+                let base = emit_expr(em, b, a)?;
+                let idx = b.const_i64(if fname == "first" { 0 } else { 1 });
+                return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[base, idx]));
+            }
+            // Kotlin `Pair`/`Triple` field access on an unknown-kind value (lambda parameter `it`
+            // in `compareBy { it.first }`, `map { it.first }`): `.first`/`.second` are the pair
+            // components (index 0/1 of the `[a, b]` pair list).
+            if em.kotlin && matches!(fname.as_str(), "first" | "second") && matches!(recv_kind_of(em, a), RecvKind::Unknown) && !matches!(recv_kind_of(em, a), RecvKind::Str) {
                 let base = emit_expr(em, b, a)?;
                 let idx = b.const_i64(if fname == "first" { 0 } else { 1 });
                 return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[base, idx]));
