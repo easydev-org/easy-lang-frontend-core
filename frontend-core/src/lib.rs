@@ -3329,6 +3329,26 @@ fn rewrite_dict_map_lambdas_expr(em: &Emitter, e: &mut Expr, map_vars: &alloc::c
         Expr::Method(r, m, a) => {
             rewrite_dict_map_lambdas_expr(em, r, map_vars);
             for x in a.iter_mut() { rewrite_dict_map_lambdas_expr(em, x, map_vars); }
+            // `m.entries.map { e -> "${e.key}=${e.value}" }` / `m.toList().map { it.first }`:
+            // the lambda parameter is a `[key, value]` pair; rewrite `.key`/`.value`/`.first`/
+            // `.second` reads into positional reads.
+            let entries_like = matches!(&**r, Expr::Field(base, f) if f == "entries" && is_map_recv(em, base, map_vars))
+                || matches!(&**r, Expr::Method(base, mm, _) if mm == "toList" && is_map_recv(em, base, map_vars));
+            if entries_like && (m == "map" || m == "filter" || m == "forEach" || m == "onEach") && a.len() == 1 {
+                match &mut a[0] {
+                    Expr::Lambda(ps, body) => {
+                        if let Some(p) = ps.first().cloned() {
+                            for st in body.iter_mut() { rewrite_entry_field_reads_stmt(st, &p); }
+                        }
+                    }
+                    Expr::NamedLambda(_, ps, body) => {
+                        if let Some(p) = ps.first().cloned() {
+                            for st in body.iter_mut() { rewrite_entry_field_reads_stmt(st, &p); }
+                        }
+                    }
+                    _ => {}
+                }
+            }
             if (m == "map" || m == "filter") && a.len() == 1 && is_map_recv(em, r, map_vars) {
                 match &mut a[0] {
                     Expr::Lambda(ps, body) => {
@@ -11470,6 +11490,45 @@ fn emit_builtin_method(
                     // Kotlin `asReversed()` returns the elements in reverse order in the eager model.
                     return Ok(Some(b.builtin(B::Reversed, &[recv], Ty::Unit)));
                 }
+                "maxWithOrNull" | "minWithOrNull" if av.len() == 1 && em.kotlin => {
+                    // Kotlin `maxWithOrNull(comparator)`: max/min by comparator lambda (a, b -> Int)
+                    // or compareBy selector.
+                    let f = match margs.first() {
+                        Some(Expr::Call(n2, a2)) if (n2 == "compareBy" || n2 == "compareByDescending") && a2.len() == 1 => emit_expr(em, b, &a2[0])?,
+                        _ => av[0],
+                    };
+                    let is_max = name == "maxWithOrNull";
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let has = b.bin(BO::Gt, n, z);
+                    let rn = alloc::format!("__mw_r_{}", b.block_count());
+                    let first_v = b.coll_op(CollOp::ListGet, &[recv, z]);
+                    b.define(&rn, first_v);
+                    b.define("__mw_i", one);
+                    let rnc = rn.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__mw_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__mw_i").map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[recv, i]);
+                            let cur = bb.load(&rnc).map_err(|e| alloc::format!("{}", e))?;
+                            // Kotlin comparator returns negative when `x` comes BEFORE `cur`.
+                            let c = bb.call_ind2(f, x, cur);
+                            let zz = bb.const_i64(0);
+                            let better = if is_max { bb.bin(BO::Gt, c, zz) } else { bb.bin(BO::Lt, c, zz) };
+                            let nr = bb.if_else_value(better, |_| Ok(x), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&rnc, nr);
+                            let inow = bb.load("__mw_i").map_err(|e| alloc::format!("{}", e))?;
+                            let o = bb.const_i64(1);
+                            let i2 = bb.bin(BO::Add, inow, o);
+                            bb.define("__mw_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let res = b.load(&rn).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.if_else_value(has, |_| Ok(res), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?));
+                }
                 "max" | "maxOrNull" if av.is_empty() && em.kotlin => {
                     let z = b.const_i64(0);
                     let n = b.coll_op(CollOp::Len, &[recv]);
@@ -11630,7 +11689,13 @@ fn emit_builtin_method(
                             }
                         }
                         if is_fn(a) { xform = Some(emit_expr(em, b, a)?); continue; }
-                        if pos == 0 { sep = av.get(k).copied().unwrap_or(sep); }
+                        // positional: separator, prefix, postfix (, transform is a lambda)
+                        match pos {
+                            0 => sep = av.get(k).copied().unwrap_or(sep),
+                            1 => prefix = av.get(k).copied().unwrap_or(prefix),
+                            2 => postfix = av.get(k).copied().unwrap_or(postfix),
+                            _ => {}
+                        }
                         pos += 1;
                     }
                     let elems = if let Some(f) = xform {
@@ -11737,9 +11802,72 @@ fn emit_builtin_method(
                     if let Some(v) = sorted { return Ok(Some(b.builtin(B::Reversed, &[v], Ty::Unit))); }
                     return Ok(None);
                 }
-                "sort" | "Sort" | "sorted" => {
+                "sort" | "Sort" | "sorted" if av.is_empty() || !em.kotlin => {
                     // In-place ascending sort: returns the sorted list value and rebinds the receiver
                     // variable (arrays are passed by reference to the same list cell on most targets).
+                    let sorted = b.builtin(B::Sorted, &[recv], Ty::Unit);
+                    if let Expr::Var(v) = recv_expr { b.define(v, sorted); }
+                    return Ok(Some(sorted));
+                }
+                "binarySearch" if av.len() == 1 && em.kotlin => {
+                    // Kotlin `xs.binarySearch(x)` (sorted list): index of x, or -(insertionPoint) - 1.
+                    let key = av[0];
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let lo = alloc::format!("__bs_lo_{}", b.block_count());
+                    let hi = alloc::format!("__bs_hi_{}", b.block_count());
+                    let resn = alloc::format!("__bs_res_{}", b.block_count());
+                    b.define(&lo, z);
+                    let hi0 = b.bin(BO::Sub, n, one);
+                    b.define(&hi, hi0);
+                    let res0 = b.bin(BO::Sub, z, one);
+                    b.define(&resn, res0);
+                    let loc = lo.clone(); let hic = hi.clone(); let rc = resn.clone();
+                    b.while_loop(
+                        |bb| { let l = bb.load(&loc).map_err(|e| alloc::format!("{}", e))?; let h = bb.load(&hic).map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Le, l, h)) },
+                        |bb| {
+                            let l = bb.load(&loc).map_err(|e| alloc::format!("{}", e))?;
+                            let h = bb.load(&hic).map_err(|e| alloc::format!("{}", e))?;
+                            let two = bb.const_i64(2);
+                            let sum = bb.bin(BO::Add, l, h);
+                            let mid = bb.bin(BO::Div, sum, two);
+                            let x = bb.coll_op(CollOp::ListGet, &[recv, mid]);
+                            let eq = bb.bin(BO::Eq, x, key);
+                            let lt = bb.bin(BO::Lt, x, key);
+                            let gt = bb.bin(BO::Gt, x, key);
+                            let o = bb.const_i64(1);
+                            let zz = bb.const_i64(0);
+                            let mid1 = bb.bin(BO::Add, mid, o);
+                            let midm = bb.bin(BO::Sub, mid, o);
+                            // found -> res = mid, lo = hi+1 (exit)
+                            let h_plus = bb.bin(BO::Add, h, o);
+                            let l_minus = bb.bin(BO::Sub, l, o);
+                            let not_gt = bb.if_else_value(gt, |_| Ok(l), |_| Ok(mid1)).map_err(|e| alloc::format!("{}", e))?;
+                            let l1 = bb.if_else_value(eq, |_| Ok(h_plus), |_| Ok(not_gt)).map_err(|e| alloc::format!("{}", e))?;
+                            let not_lt = bb.if_else_value(lt, |_| Ok(h), |_| Ok(midm)).map_err(|e| alloc::format!("{}", e))?;
+                            let h1 = bb.if_else_value(eq, |_| Ok(l_minus), |_| Ok(not_lt)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&loc, l1);
+                            bb.define(&hic, h1);
+                            let old = bb.load(&rc).map_err(|e| alloc::format!("{}", e))?;
+                            let nr = bb.if_else_value(eq, |_| Ok(mid), |_| Ok(old)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&rc, nr);
+                            let _ = zz;
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let found = b.load(&resn).map_err(|e| alloc::format!("{}", e))?;
+                    let zero = b.const_i64(0);
+                    let neg = b.bin(BO::Lt, found, zero);
+                    let lo_v = b.load(&lo).map_err(|e| alloc::format!("{}", e))?;
+                    let neg_lo = b.bin(BO::Sub, zero, lo_v);
+                    let neg_ins = b.bin(BO::Sub, neg_lo, one);
+                    return Ok(Some(b.if_else_value(neg, |_| Ok(neg_ins), |_| Ok(found)).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "sorted" if em.kotlin && av.len() == 1 => {
+                    // Kotlin `xs.sorted(comparator)`: `compareBy { }` / `compareByDescending { }`.
+                    let sorted = emit_builtin_method(em, b, RecvKind::List, "sortedWith", recv, recv_expr, av, margs)?;
+                    if let Some(v) = sorted { return Ok(Some(v)); }
                     let sorted = b.builtin(B::Sorted, &[recv], Ty::Unit);
                     if let Expr::Var(v) = recv_expr { b.define(v, sorted); }
                     return Ok(Some(sorted));
