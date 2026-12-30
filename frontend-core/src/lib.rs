@@ -3349,7 +3349,7 @@ fn rewrite_dict_map_lambdas_expr(em: &Emitter, e: &mut Expr, map_vars: &alloc::c
                     _ => {}
                 }
             }
-            if (m == "map" || m == "filter") && a.len() == 1 && is_map_recv(em, r, map_vars) {
+            if (m == "map" || m == "filter" || m == "filterNot") && a.len() == 1 && is_map_recv(em, r, map_vars) {
                 match &mut a[0] {
                     Expr::Lambda(ps, body) => {
                         if let Some(p) = ps.first().cloned() {
@@ -14002,8 +14002,9 @@ fn emit_builtin_method(
                     ).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
                 }
-                "filter" if av.len() == 1 && em.kotlin => {
-                    // Kotlin `Map.filter { (k, v) -> bool }`: new map with matching entries.
+                "filter" | "filterNot" if av.len() == 1 && em.kotlin => {
+                    // Kotlin `Map.filter { (k, v) -> bool }` / `filterNot`: new map with matching
+                    // (or non-matching) entries.
                     let f = av[0];
                     if let Some(Expr::ClosureRef(fname, _)) = margs.first() {
                         if let Some(lf) = em.funcs.iter().find(|ff| &ff.name == fname) {
@@ -14033,7 +14034,7 @@ fn emit_builtin_method(
                             let pair = bb.coll_op(CollOp::NewList, &[k, v]);
                             let r = bb.call_ind(f, pair);
                             let z = bb.const_i64(0);
-                            let keep = bb.bin(BO::Ne, r, z);
+                            let keep = if name == "filterNot" { bb.bin(BO::Eq, r, z) } else { bb.bin(BO::Ne, r, z) };
                             let cur = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
                             let nx = bb.if_else_value(keep, |b2| Ok(b2.coll_op(CollOp::DictSet, &[cur, k, v])), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
                             bb.define(&onc, nx);

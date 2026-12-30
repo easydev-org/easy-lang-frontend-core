@@ -1121,7 +1121,7 @@ impl P {
         let mut skipped = true;
         while skipped {
             skipped = false;
-            for m in ["pub", "export", "extern", "static", "inline", "const", "async", "suspend", "unsafe", "public", "private"] {
+            for m in ["pub", "export", "extern", "static", "inline", "const", "async", "suspend", "unsafe", "public", "private", "tailrec", "operator", "infix"] {
                 if m != self.syn.func_keyword && self.at_kw(m) {
                     if m == "export" { is_export = true; }
                     if m == "async" { is_async = true; }
@@ -1480,8 +1480,20 @@ impl P {
                     if self.at_op(",") { self.i += 1; continue; } else { break; }
                 }
                 let (pn, pt) = if self.at_op(":") {
-                    // `name: Type`
-                    self.i += 1; let t = self.ty()?; (first, t)
+                    // `name: Type` — Kotlin function type `f: (Int) -> Int` is a closure value.
+                    self.i += 1;
+                    if self.syn.kotlin && self.at_op("(") {
+                        let mut depth = 0i32;
+                        while !matches!(self.peek(), Tk::Eof) {
+                            if self.at_op("(") { depth += 1; } else if self.at_op(")") { depth -= 1; if depth == 0 { self.i += 1; break; } }
+                            self.i += 1;
+                        }
+                        if self.at_op("->") {
+                            self.i += 1;
+                            let _t = self.ty()?;
+                            (first, Ty::Unit)
+                        } else { self.i -= 0; let t = self.ty()?; (first, t) }
+                    } else { let t = self.ty()?; (first, t) }
                 } else if matches!(self.peek(), Tk::Id(_)) {
                     // Two identifiers with no colon: could be `Type name` (C/Java) or `name Type`
                     // (Go). Disambiguate by whether the FIRST token is a known type keyword.
@@ -2977,6 +2989,23 @@ impl P {
                 }
                 let ann_name = if self.at_op(":") {
                     self.i += 1;
+                    // Kotlin function type annotation `val f: (Int) -> Int = { ... }` /
+                    // `val g: (Int, Int) -> Boolean`: skip the parenthesised param type list and
+                    // the `->` return type; the value is a closure value.
+                    if self.syn.kotlin && self.at_op("(") {
+                        let mut depth = 0i32;
+                        while !matches!(self.peek(), Tk::Eof) {
+                            if self.at_op("(") { depth += 1; } else if self.at_op(")") { depth -= 1; if depth == 0 { self.i += 1; break; } }
+                            self.i += 1;
+                        }
+                        if self.at_op("->") {
+                            self.i += 1;
+                            let _ = self.ty()?;
+                            let init = if self.at_op("=") { self.i += 1; self.expr()? } else { Expr::Int(0) };
+                            self.end_stmt()?;
+                            return Ok(Stmt::Let(name, None, init));
+                        }
+                    }
                     // remember the raw type name for sealed `when` exhaustiveness checking
                     if matches!(self.peek(), Tk::Id(_)) { if let Tk::Id(tn) = self.peek().clone() { self.declared_var_types.insert(name.clone(), tn); } }
                     // Kotlin qualified type annotation `val k: CoroutineContext.Key<*> = ...`.
@@ -3003,9 +3032,20 @@ impl P {
                 } else { None };
                 let ann = ann_name;
                 let dt = ann.or(decl_ty);
-                // First declarator.
+                // First declarator. Kotlin delegated property `val x by lazy { ... }`:
+                // evaluate the delegate initializer (a `lazy { }` wrapper is unwrapped by the
+                // emitter on `.value` access; a plain `by` expression is just its value).
                 let mut decls: Vec<Stmt> = Vec::new();
-                let init0 = if self.at_op("=") { self.i += 1; self.expr()? } else { Expr::Int(0) };
+                let init0 = if self.syn.kotlin && self.at_kw("by") {
+                    // Kotlin delegated property `val x by lazy { ... }`: the delegate's value is
+                    // the property value; lazy delegates evaluate once through `__kt_lazy_get`.
+                    self.i += 1;
+                    let e = self.expr()?;
+                    match &e {
+                        Expr::Call(n, a) if n == "lazy" && a.len() == 1 => Expr::Call(String::from("__kt_lazy_get"), alloc::vec![e]),
+                        _ => e,
+                    }
+                } else if self.at_op("=") { self.i += 1; self.expr()? } else { Expr::Int(0) };
                 decls.push(Stmt::Let(name, dt, init0));
                 // Further declarators after a comma: `, name = expr` / `, name` (C/Java/C# style).
                 while self.at_op(",") {
