@@ -11772,6 +11772,38 @@ fn emit_builtin_method(
                     }
                     return Ok(None);
                 }
+                "removeAll" if av.len() == 1 && em.kotlin && !matches!(margs.first(), Some(Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_))) => {
+                    // Kotlin `MutableList.removeAll(collection)`: remove all elements contained in it.
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let rn = alloc::format!("__kra_r_{}", b.block_count());
+                    let cn = alloc::format!("__kra_c_{}", b.block_count());
+                    let on = alloc::format!("__kra_o_{}", b.block_count());
+                    b.define(&rn, recv); b.define(&cn, av[0]); b.define(&on, out); b.define("__kra_i", zero);
+                    let rnc = rn.clone(); let cnc = cn.clone(); let onc = on.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__kra_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__kra_i").map_err(|e| alloc::format!("{}", e))?;
+                            let src = bb.load(&rnc).map_err(|e| alloc::format!("{}", e))?;
+                            let col = bb.load(&cnc).map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[src, i]);
+                            let hit = bb.builtin(easy_lang_ir::B::Contains, &[col, x], Ty::Bool);
+                            let keep = bb.not(hit);
+                            let cur = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.if_else_value(keep, |b2| Ok(b2.builtin(B::Append, &[cur, x], Ty::Unit)), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&onc, nx);
+                            let i1 = bb.bin(BO::Add, i, one);
+                            bb.define("__kra_i", i1);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let res = b.load(&on).map_err(|e| alloc::format!("{}", e))?;
+                    if let Expr::Var(vn) = recv_expr { b.define(vn, res); }
+                    return Ok(Some(res));
+                }
                 "retainAll" if av.len() == 1 && em.kotlin && matches!(margs.first(), Some(Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_))) => {
                     // Kotlin `MutableList.retainAll { pred }`: keep only elements matching pred.
                     let n = b.coll_op(CollOp::Len, &[recv]);
@@ -30394,6 +30426,32 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
             // Kotlin `Array(n) { i -> ... }` / `IntArray(n) { i -> ... }` / `List(n) { }`:
             // list computed by the lambda.
+            // Kotlin `IntArray(3)` / `Array(3)` / `LongArray(2)` etc. (no initializer): n zeros.
+            if em.kotlin && matches!(name.as_ref(), "Array" | "IntArray" | "LongArray" | "DoubleArray" | "FloatArray" | "BooleanArray" | "CharArray") && args.len() == 1 {
+                let n = emit_expr(em, b, &args[0])?;
+                let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                let z = b.const_i64(0);
+                let one = b.const_i64(1);
+                let on = alloc::format!("__arrz_o_{}", b.block_count());
+                let nn = alloc::format!("__arrz_n_{}", b.block_count());
+                b.define(&on, out); b.define("__arrz_i", z); b.define(&nn, n);
+                let oc = on.clone(); let nc = nn.clone();
+                b.while_loop(
+                    |bb| { let i = bb.load("__arrz_i").map_err(|e| alloc::format!("{}", e))?; let nn = bb.load(&nc).map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, nn)) },
+                    |bb| {
+                        let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                        let zz = bb.const_i64(0);
+                        let nx = bb.builtin(easy_lang_ir::B::Append, &[cur, zz], Ty::Unit);
+                        bb.define(&oc, nx);
+                        let i = bb.load("__arrz_i").map_err(|e| alloc::format!("{}", e))?;
+                        let o = bb.const_i64(1);
+                        let i1 = bb.bin(BinOp::Add, i, o);
+                        bb.define("__arrz_i", i1);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return b.load(&on).map_err(|e| alloc::format!("{}", e));
+            }
             if em.kotlin && matches!(name.as_ref(), "Array" | "IntArray" | "LongArray" | "DoubleArray" | "FloatArray" | "BooleanArray" | "CharArray" | "List" | "MutableList") && args.len() == 2 {
                 let n = emit_expr(em, b, &args[0])?;
                 let f = emit_expr(em, b, &args[1])?;
@@ -33788,8 +33846,9 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         }
                         return Ok(rv);
                     }
-                    // Kotlin `Char.digitToInt()`: digit value of a char (code point int or 1-char str).
-                    "digitToInt" if margs.is_empty() => {
+                    // Kotlin `Char.digitToInt()` / `digitToInt(radix)`: digit value of a char (code
+                    // point int or 1-char str) in the given base (extended: lowercase a-z).
+                    "digitToInt" if margs.len() <= 1 => {
                         let rv = emit_expr(em, b, recv)?;
                         let tk = b.builtin(easy_lang_ir::B::TypeOf, &[rv], Ty::Str);
                         let strk = b.const_str("str");
@@ -33797,17 +33856,24 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         let z0 = b.const_i64(0);
                         let code = b.builtin(easy_lang_ir::B::StrCharCodeAt, &[rv, z0], Ty::I64);
                         let cp = b.if_else_value(is_s, |_| Ok(code), |_| Ok(rv)).map_err(|e| alloc::format!("{}", e))?;
-                        let c48 = b.const_i64(48); let c57 = b.const_i64(57); let c97 = b.const_i64(97); let c122 = b.const_i64(122);
-                        let ten = b.const_i64(10); let ca = b.const_i64(87); // 'a' - 10
+                        let c48 = b.const_i64(48); let c57 = b.const_i64(57);
+                        let c65 = b.const_i64(65); let c90 = b.const_i64(90);
+                        let c97 = b.const_i64(97); let c122 = b.const_i64(122);
+                        let ca = b.const_i64(87); // 'a' - 10
+                        let cA = b.const_i64(55); // 'A' - 10
                         let d_ge = b.bin(BinOp::Ge, cp, c48); let d_le = b.bin(BinOp::Le, cp, c57);
                         let is_dig = b.bin(BinOp::And, d_ge, d_le);
                         let a_ge = b.bin(BinOp::Ge, cp, c97); let a_le = b.bin(BinOp::Le, cp, c122);
                         let is_alpha = b.bin(BinOp::And, a_ge, a_le);
+                        let u_ge = b.bin(BinOp::Ge, cp, c65); let u_le = b.bin(BinOp::Le, cp, c90);
+                        let is_upper = b.bin(BinOp::And, u_ge, u_le);
                         let d = b.bin(BinOp::Sub, cp, c48);
                         let a = b.bin(BinOp::Sub, cp, ca);
+                        let ua = b.bin(BinOp::Sub, cp, cA);
                         let lower = b.if_else_value(is_alpha, |_| Ok(a), |_| Ok(d)).map_err(|e| alloc::format!("{}", e))?;
-                        let res = b.if_else_value(is_dig, |_| Ok(d), |_| Ok(lower)).map_err(|e| alloc::format!("{}", e))?;
-                        let _ = ten;
+                        let with_u = b.if_else_value(is_upper, |_| Ok(ua), |_| Ok(lower)).map_err(|e| alloc::format!("{}", e))?;
+                        let res = b.if_else_value(is_dig, |_| Ok(d), |_| Ok(with_u)).map_err(|e| alloc::format!("{}", e))?;
+                        let _ = margs;
                         return Ok(res);
                     }
                     // Kotlin Regex API on a `[pattern, cs, ml, da, un]` regex value.
