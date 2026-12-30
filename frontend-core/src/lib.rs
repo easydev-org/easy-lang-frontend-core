@@ -6305,6 +6305,14 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
         Expr::Method(_, m, _) if matches!(m.as_str(), "onReceive" | "onAwait") => RecvKind::Unknown,
         // `asIterable()` / `asSequence()` keep the receiver kind (String stays a Char sequence).
         Expr::Method(r, m, _) if matches!(m.as_str(), "asIterable" | "asSequence") => recv_kind_of(em, r),
+        // Kotlin list-returning sorting methods: `sortedWith(compareBy { }).reversed()` still
+        // operates on a list.
+        Expr::Method(_, m, _) if matches!(m.as_str(), "sortedWith" | "sorted" | "sortedBy" | "sortedByDescending" | "sortedDescending" | "orderBy" | "orderByDescending") => RecvKind::List,
+        // Kotlin map-returning helpers: `m.toSortedMap().keys` / `m.mapValues{}.keys`.
+        Expr::Method(_, m, _) if matches!(m.as_str(), "toSortedMap" | "toMutableMap" | "mapValues" | "mapKeys" | "filterKeys" | "filterValues") => RecvKind::Dict,
+        // `filter`/`filterNot` follow the receiver: a map filter stays a map, a flow/list
+        // filter stays as before (Unknown/List).
+        Expr::Method(r, m, _) if matches!(m.as_str(), "filter" | "filterNot") && matches!(recv_kind_of(em, r), RecvKind::Dict) => RecvKind::Dict,
         // `reversed()` on a String returns a String; on a list it returns a list.
         Expr::Method(r, m, _) if m == "reversed" => match recv_kind_of(em, r) {
             RecvKind::Str => RecvKind::Str,
@@ -11982,6 +11990,24 @@ fn emit_builtin_method(
                     ).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
                 }
+                "joinTo" if av.len() >= 1 && av.len() <= 5 && em.kotlin => {
+                    // Kotlin `xs.joinTo(buffer, sep, prefix, postfix, transform)`: build the
+                    // joined text (same rules as joinToString) and append it to the buffer.
+                    let buf = av[0];
+                    let joined = emit_builtin_method(em, b, RecvKind::List, "joinToString", recv, recv_expr, &av[1..], &margs[1..])?
+                        .unwrap_or_else(|| b.const_str(""));
+                    let one = b.const_i64(1);
+                    // Append through the StrBuilder path so host JVM builders mutate in place and
+                    // plain string-backed builders rebind.
+                    // Pass a string-typed margs placeholder so the host JVM StringBuilder.append
+                    // overload resolves to the `(Ljava/lang/String;)` form.
+                    let str_like = Expr::Str(String::new());
+                    if let Some(v) = emit_builtin_method(em, b, RecvKind::StrBuilder, "append", buf, recv_expr, &[joined], &[str_like])? {
+                        let _ = one;
+                        return Ok(Some(v));
+                    }
+                    return Ok(Some(b.bin(BO::Add, buf, joined)));
+                }
                 "joinToString" => {
                     // Kotlin `joinToString([separator][, prefix][, postfix][, transform])`:
                     // separator defaults to ", "; named arguments `separator = ...`,
@@ -13222,6 +13248,53 @@ fn emit_builtin_method(
                             bb.define(&onc, nx);
                             let i2 = bb.bin(BO::Add, i, one);
                             bb.define("__zwn_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "runningFoldIndexed" | "runningReduceIndexed" if em.kotlin && ((name == "runningFoldIndexed" && av.len() == 2) || (name == "runningReduceIndexed" && av.len() == 1)) => {
+                    // Kotlin `runningFoldIndexed(init) { i, acc, x -> }`: running prefix list with
+                    // initial value then each element's accumulation; `runningReduceIndexed` uses
+                    // the first element as the initial accumulator.
+                    let (init_opt, f) = if name == "runningFoldIndexed" { (Some(av[0]), av[1]) } else { (None, av[0]) };
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let rn = alloc::format!("__rfi_r_{}", b.block_count());
+                    let on = alloc::format!("__rfi_o_{}", b.block_count());
+                    let an = alloc::format!("__rfi_a_{}", b.block_count());
+                    let inn = alloc::format!("__rfi_i_{}", b.block_count());
+                    b.define(&rn, recv);
+                    let (out0, acc0, start0) = match init_opt {
+                        Some(iv) => {
+                            let o = b.coll_op(CollOp::NewList, &[iv]);
+                            (o, iv, zero)
+                        }
+                        None => {
+                            let first = b.coll_op(CollOp::ListGet, &[recv, zero]);
+                            let o = b.coll_op(CollOp::NewList, &[first]);
+                            (o, first, one)
+                        }
+                    };
+                    b.define(&on, out0);
+                    b.define(&an, acc0);
+                    b.define(&inn, start0);
+                    let rnc = rn.clone(); let onc = on.clone(); let anc = an.clone(); let inc = inn.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load(&inc).map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load(&inc).map_err(|e| alloc::format!("{}", e))?;
+                            let src = bb.load(&rnc).map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[src, i]);
+                            let acc = bb.load(&anc).map_err(|e| alloc::format!("{}", e))?;
+                            let r = bb.apply(f, &[i, acc, x]);
+                            bb.define(&anc, r);
+                            let cur = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.builtin(B::Append, &[cur, r], Ty::Unit);
+                            bb.define(&onc, nx);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define(&inc, i2);
                             Ok(())
                         },
                     ).map_err(|e| alloc::format!("{}", e))?;
@@ -14908,6 +14981,37 @@ fn emit_builtin_method(
                     // Kotlin Map.getValue(key): value for the key (0/null when absent in the demo
                     // model).
                     return Ok(Some(b.coll_op(CollOp::DictGet, &[recv, av[0]])));
+                }
+                "toSortedMap" if av.is_empty() && em.kotlin => {
+                    // Kotlin `Map.toSortedMap()`: a new map with keys in natural order.
+                    let ks = b.builtin(B::Keys, &[recv], Ty::Unit);
+                    let sorted = b.builtin(B::Sorted, &[ks], Ty::Unit);
+                    let n = b.coll_op(CollOp::Len, &[sorted]);
+                    let out = b.coll_op(CollOp::NewDict, &[]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let sn = alloc::format!("__tsm_s_{}", b.block_count());
+                    let mn = alloc::format!("__tsm_m_{}", b.block_count());
+                    let on = alloc::format!("__tsm_o_{}", b.block_count());
+                    b.define(&sn, sorted); b.define(&mn, recv); b.define(&on, out); b.define("__tsm_i", z);
+                    let sc = sn.clone(); let mc = mn.clone(); let oc = on.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__tsm_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__tsm_i").map_err(|e| alloc::format!("{}", e))?;
+                            let sv = bb.load(&sc).map_err(|e| alloc::format!("{}", e))?;
+                            let k = bb.coll_op(CollOp::ListGet, &[sv, i]);
+                            let mv = bb.load(&mc).map_err(|e| alloc::format!("{}", e))?;
+                            let v = bb.coll_op(CollOp::DictGet, &[mv, k]);
+                            let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.coll_op(CollOp::DictSet, &[cur, k, v]);
+                            bb.define(&oc, nx);
+                            let i1 = bb.bin(BO::Add, i, one);
+                            bb.define("__tsm_i", i1);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
                 }
                 "getOrElse" if av.len() == 2 && em.kotlin => {
                     // Kotlin Map.getOrElse(key) { default }: existing value or lambda result.
