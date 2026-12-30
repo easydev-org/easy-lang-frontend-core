@@ -9543,6 +9543,19 @@ fn emit_host_jvm_method(
                     let sym = jvm_sym_obj(owner, "delete", "(II)Ljava/lang/StringBuilder;");
                     return Ok(Some(b.call_extern(&sym, &[recv, av[0], av[1]], Ty::I64)));
                 }
+                "replace" => {
+                    // Java `StringBuilder.replace(start, end, str)`: int replaces (start, end].
+                    if av.len() != 3 { return Ok(None); }
+                    let sym = jvm_sym_obj(owner, "replace", "(IILjava/lang/String;)Ljava/lang/StringBuilder;");
+                    return Ok(Some(b.call_extern(&sym, &[recv, av[0], av[1], av[2]], Ty::I64)));
+                }
+                "setCharAt" => {
+                    // Java `StringBuilder.setCharAt(index, ch)`: ch is a Char (code point int).
+                    if av.len() != 2 { return Ok(None); }
+                    let sym = jvm_sym_obj(owner, "setCharAt", "(IC)V");
+                    let _ = b.call_extern(&sym, &[recv, av[0], av[1]], Ty::Unit);
+                    return Ok(Some(b.const_i64(0)));
+                }
                 _ => Ok(None),
             }
         }
@@ -10146,16 +10159,32 @@ fn emit_builtin_method(
                     return Ok(None);
                 }
                 "indexOf" | "find" | "IndexOf" | "Find" if !matches!(margs.first(), Some(Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_))) => {
-                    if av.len() != 1 { return Ok(None); }
+                    if av.len() != 1 && av.len() != 2 { return Ok(None); }
                     // Kotlin `s.indexOf('c')`: a Char argument is a code point int; search its
                     // one-character string form.
                     let needle = if em.kotlin && !expr_is_str(em, &margs[0]) {
                         b.builtin(B::StrFromCharCode, &[av[0]], Ty::Str)
                     } else { av[0] };
                     let has = b.builtin(B::Contains, &[recv, needle], Ty::Bool);
-                    let idx = b.builtin(B::Find, &[recv, needle], Ty::I64);
+                    let idx0 = b.builtin(B::Find, &[recv, needle], Ty::I64);
                     let neg = b.const_i64(-1);
-                    return Ok(Some(b.if_else_value(has, |_| Ok(idx), |_| Ok(neg)).map_err(|e| alloc::format!("{}", e))?));
+                    if av.len() == 1 {
+                        return Ok(Some(b.if_else_value(has, |_| Ok(idx0), |_| Ok(neg)).map_err(|e| alloc::format!("{}", e))?));
+                    }
+                    // Kotlin `s.indexOf(sub, startIndex)`: search in the suffix from startIndex.
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let gt0 = b.bin(BO::Gt, av[1], z);
+                    let start = b.if_else_value(gt0, |_| Ok(av[1]), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?;
+                    let lt_n = b.bin(BO::Lt, start, n);
+                    let clamped = b.if_else_value(lt_n, |_| Ok(start), |_| Ok(n)).map_err(|e| alloc::format!("{}", e))?;
+                    let suf = b.coll_op_ty(CollOp::Slice, &[recv, clamped, n], Ty::Str);
+                    let has2 = b.builtin(B::Contains, &[suf, needle], Ty::Bool);
+                    let idx2 = b.builtin(B::Find, &[suf, needle], Ty::I64);
+                    let one2 = b.const_i64(1);
+                    let idx3 = b.bin(BO::Add, idx2, clamped);
+                    let cmp = b.if_else_value(has2, |_| Ok(idx3), |_| Ok(neg)).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(cmp));
                 }
                 "contains" | "Contains" | "startsWith" | "StartsWith" | "endsWith" | "EndsWith" | "hasPrefix" | "hasSuffix" | "includes" => {
                     if av.len() != 1 { return Ok(None); }
@@ -10302,12 +10331,27 @@ fn emit_builtin_method(
                     return Ok(Some(b.builtin(B::Split, &[recv, sep], Ty::Unit)));
                 }
                 "lastIndexOf" => {
-                    if av.len() != 1 { return Ok(None); }
+                    if av.len() != 1 && av.len() != 2 { return Ok(None); }
                     // Kotlin/Java `s.lastIndexOf('c')`: a Char argument is a code point int.
                     let needle = if em.kotlin && !expr_is_str(em, &margs[0]) {
                         b.builtin(B::StrFromCharCode, &[av[0]], Ty::Str)
                     } else { av[0] };
-                    return Ok(Some(b.builtin(B::LastIndex, &[recv, needle], Ty::I64)));
+                    if av.len() == 1 {
+                        return Ok(Some(b.builtin(B::LastIndex, &[recv, needle], Ty::I64)));
+                    }
+                    // Kotlin `s.lastIndexOf(sub, startIndex)`: last index <= startIndex.
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let neg = b.const_i64(-1);
+                    // prefix = recv[0 .. min(n, start+1)]; search last occurrence and ensure it ends <= start+1.
+                    let one = b.const_i64(1);
+                    let lim = b.bin(BO::Add, av[1], one);
+                    let lt_ln = b.bin(BO::Lt, lim, n);
+                    let lim2 = b.if_else_value(lt_ln, |_| Ok(lim), |_| Ok(n)).map_err(|e| alloc::format!("{}", e))?;
+                    let pre = b.coll_op_ty(CollOp::Slice, &[recv, z, lim2], Ty::Str);
+                    let has = b.builtin(B::Contains, &[pre, needle], Ty::Bool);
+                    let idx = b.builtin(B::LastIndex, &[pre, needle], Ty::I64);
+                    return Ok(Some(b.if_else_value(has, |_| Ok(idx), |_| Ok(neg)).map_err(|e| alloc::format!("{}", e))?));
                 }
                 "repeat" => {
                     if av.len() != 1 { return Ok(None); }
@@ -36421,7 +36465,8 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 // String methods (never List/Dict builtins) are routed here.
                 if em.kotlin && matches!(mname.as_str(), "uppercase" | "lowercase" | "toUpperCase" | "toLowerCase"
                     | "toCharArray" | "trim" | "trimStart" | "trimEnd" | "padStart" | "padEnd"
-                    | "removePrefix" | "removeSuffix" | "repeat" | "toInt" | "toDouble" | "substring")
+                    | "removePrefix" | "removeSuffix" | "repeat" | "toInt" | "toDouble" | "substring"
+                    | "isNotEmpty" | "isNotBlank" | "isBlank")
                 {
                     let rv = emit_expr(em, b, recv)?;
                     let mut av = Vec::new();
