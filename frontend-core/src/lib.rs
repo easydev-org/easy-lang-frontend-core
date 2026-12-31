@@ -3425,7 +3425,7 @@ fn lift_lambdas_in_expr(e: &mut Expr, lifted: &mut Vec<Func>, counter: &mut usiz
         Expr::Bin(_, a, b) => { lift_lambdas_in_expr(a, lifted, counter, changed, scope); lift_lambdas_in_expr(b, lifted, counter, changed, scope); }
         Expr::Neg(a) | Expr::Not(a) => lift_lambdas_in_expr(a, lifted, counter, changed, scope),
         Expr::Call(n, a) => {
-            if n == "__scope_inline" || n == "buildString" || n == "buildList" || n == "buildMap" || n == "buildSet" { /* emitted inline; do not lift */ }
+            if matches!(n.as_str(), "__scope_inline" | "__scope_inline_apply" | "buildString" | "buildList" | "buildMap" | "buildSet") { /* emitted inline; do not lift */ }
             else { for x in a { lift_lambdas_in_expr(x, lifted, counter, changed, scope); } }
         },
         Expr::Method(r, m, a) => {
@@ -3707,7 +3707,7 @@ fn collect_lambda_assigned_expr(e: &Expr, out: &mut alloc::collections::BTreeSet
         Expr::Bin(_, a, b) => { collect_lambda_assigned_expr(a, out); collect_lambda_assigned_expr(b, out); }
         Expr::Neg(a) | Expr::Not(a) => collect_lambda_assigned_expr(a, out),
         Expr::Call(n, a) => {
-            if n == "__scope_inline" {
+            if matches!(n.as_str(), "__scope_inline" | "__scope_inline_apply") {
                 if let Some(Expr::Lambda(_, b)) = a.get(1) { collect_lambda_assigned_stmts(b, out); }
             } else { for x in a { collect_lambda_assigned_expr(x, out); } }
         },
@@ -6209,7 +6209,7 @@ fn expr_is_str(em: &Emitter, e: &Expr) -> bool {
         Expr::Var(n) => matches!(em.var_kinds.borrow().get(n), Some(RecvKind::Str)) || matches!(em.var_types.borrow().get(n).map(|s| s.as_str()), Some("String")),
         Expr::Bin(_, a, b) => expr_is_str(em, a) || expr_is_str(em, b),
         Expr::Method(r, m, _) if m == "getKey" && matches!(&**r, Expr::Var(v) if em.var_types.borrow().get(v).map(|c| c == "MapEntry").unwrap_or(false)) => true,
-        Expr::Method(_, m, _) => matches!(m.as_str(), "toString" | "ToString" | "toUpperCase" | "toLowerCase" | "ToUpper" | "ToLower" | "trim" | "Trim" | "substring" | "Substring" | "replace" | "Replace" | "replaceAll" | "charAt" | "format" | "Format" | "join" | "joinToString" | "repeat" | "concat" | "padStart" | "padEnd" | "removePrefix" | "removeSuffix"),
+        Expr::Method(_, m, _) => matches!(m.as_str(), "toString" | "ToString" | "toUpperCase" | "toLowerCase" | "ToUpper" | "ToLower" | "uppercase" | "lowercase" | "uppercaseChar" | "lowercaseChar" | "capitalize" | "decapitalize" | "replaceFirstChar" | "trim" | "trimStart" | "trimEnd" | "Substring" | "substring" | "replace" | "Replace" | "replaceAll" | "replaceFirst" | "charAt" | "format" | "Format" | "join" | "joinToString" | "repeat" | "concat" | "padStart" | "padEnd" | "removePrefix" | "removeSuffix" | "removeSurrounding" | "commonPrefixWith" | "commonSuffixWith" | "lines" | "lineSequence" | "slice" | "drop" | "take" | "dropLast" | "takeLast" | "reversed"),
         Expr::Index(a, _) => {
             // indexing a string, or a list whose elements are strings (e.g. `"a,b".Split(',')[0]`).
             if matches!(recv_kind_of(em, a), RecvKind::Str) { return true; }
@@ -6311,6 +6311,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
                 _ => RecvKind::Unknown,
             }
         }
+        Expr::Call(n, a) if matches!(n.as_str(), "__scope_inline_apply" | "__scope_inline") && !a.is_empty() => recv_kind_of(em, &a[0]),
         Expr::Call(n, _) => match n.as_str() {
             "StringBuilder" | "StringBuffer" | "__new_StringBuilder" | "__new_StringBuffer" => RecvKind::StrBuilder,
             "__zeros" | "__mdzeros" | "listOf" | "mutableListOf" | "arrayListOf" | "emptyList" | "emptySet" | "setOfNotNull" | "listOfNotNull" | "arrayOf" | "intArrayOf" | "longArrayOf" | "doubleArrayOf" | "floatArrayOf" | "booleanArrayOf" | "charArrayOf" | "sequenceOf" | "Array" | "IntArray" | "LongArray" | "DoubleArray" | "FloatArray" | "BooleanArray" | "CharArray" => RecvKind::List,
@@ -10022,7 +10023,7 @@ fn emit_builtin_method(
                     let one = b.const_i64(1);
                     return Ok(Some(b.coll_op(CollOp::Slice, &[l, z, one])));
                 }
-                "toInt" | "toIntOrNull" | "toLong" | "parseInt" => {
+                "toInt" | "toIntOrNull" | "toLong" | "toLongOrNull" | "parseInt" => {
                     if av.len() == 1 && em.kotlin {
                         // Kotlin `String.toInt(radix)`.
                         return Ok(Some(b.builtin(B::StrParseRadix, &[recv, av[0]], Ty::I64)));
@@ -31233,7 +31234,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
             // Kotlin inline scope block `__scope_inline(recv, Lambda([], body))`: emit body inline
             // in the current function (so assignments/append rebind the receiver variable).
-            if name == "__scope_inline" && args.len() == 2 {
+            if matches!(name, "__scope_inline" | "__scope_inline_apply") && args.len() == 2 {
                 let rv = emit_expr(em, b, &args[0])?;
                 if let Expr::Lambda(_, body) = &args[1] {
                     // The lambda's trailing `Return(e)` becomes an expression statement when
@@ -31247,8 +31248,24 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                             other => other.clone(),
                         }).collect()
                     }
-                    let inlined = strip_returns(body);
+                    // `run`/`with` return the lambda's last expression; `apply` returns the receiver.
+                    let last_ret: Option<Expr> = if name == "__scope_inline" {
+                        match body.last() {
+                            Some(Stmt::Return(e)) => Some(e.clone()),
+                            Some(Stmt::ExprStmt(e)) => Some(e.clone()),
+                            _ => None,
+                        }
+                    } else { None };
+                    let run_stmts: &[Stmt] = if last_ret.is_some() { &body[..body.len().saturating_sub(1)] } else { body };
+                    // Bind the receiver as `this` (Kotlin scope functions `with(x) { size }` /
+                    // `x.run { length }` refer to the receiver through `this` / bare members).
+                    let prev_this = b.load("this").ok();
+                    b.define("this", rv);
+                    let inlined = strip_returns(run_stmts);
                     emit_block(em, b, &inlined)?;
+                    let result = if let Some(e) = &last_ret { emit_expr(em, b, e)? } else { rv };
+                    match prev_this { Some(p) => b.define("this", p), None => {} }
+                    return Ok(result);
                 }
                 return Ok(rv);
             }
@@ -35088,6 +35105,31 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                             let rv = emit_expr(em, b, recv)?;
                             return Ok(b.builtin(easy_lang_ir::B::ToDouble, &[rv], Ty::F64));
                         }
+                        "digitToChar" if margs.is_empty() => {
+                            // Kotlin `5.digitToChar()` -> '5' (ASCII '0'+d for 0..9).
+                            let rv = emit_expr(em, b, recv)?;
+                            let z = b.const_i64(0);
+                            let zero_c = b.const_i64(48);
+                            let ok = b.bin(BinOp::Ge, rv, z);
+                            let base = b.if_else_value(ok, |_| Ok(rv), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?;
+                            let cp = b.bin(BinOp::Add, base, zero_c);
+                            return Ok(b.builtin(easy_lang_ir::B::StrFromCharCode, &[cp], Ty::Str));
+                        }
+                        "mod" | "rem" if margs.len() == 1 => {
+                            let a = emit_expr(em, b, recv)?;
+                            let c = emit_expr(em, b, &margs[0])?;
+                            let r = b.bin(BinOp::Mod, a, c);
+                            if mname == "rem" { return Ok(r); }
+                            // Kotlin mod: floored modulo (sign follows the divisor).
+                            let z = b.const_i64(0);
+                            let rnz = b.bin(BinOp::Ne, r, z);
+                            let rneg = b.bin(BinOp::Lt, r, z);
+                            let cneg = b.bin(BinOp::Lt, c, z);
+                            let diff = b.bin(BinOp::Ne, rneg, cneg);
+                            let adj = b.bin(BinOp::And, rnz, diff);
+                            let rp = b.bin(BinOp::Add, r, c);
+                            return b.if_else_value(adj, |_| Ok(rp), |_| Ok(r)).map_err(|e| alloc::format!("{}", e));
+                        }
                         _ => {}
                     }
                 }
@@ -37491,6 +37533,35 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     let ch = b.builtin(easy_lang_ir::B::StrFromCharCode, &[a0], Ty::Str);
                     return Ok(b.builtin(easy_lang_ir::B::Contains, &[rv, ch], Ty::Bool));
                 }
+                // Kotlin Int/Char helpers on numeric receivers: `5.digitToChar()`, `5.mod(3)`,
+                // `5.rem(3)` (also inside lambdas with unknown static kind).
+                if em.kotlin && mname == "digitToChar" && margs.is_empty() {
+                    let rv = emit_expr(em, b, recv)?;
+                    let z = b.const_i64(0);
+                    let zero_c = b.const_i64(48);
+                    let ok = b.bin(BinOp::Ge, rv, z);
+                    let base = b.if_else_value(ok, |_| Ok(rv), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?;
+                    let cp = b.bin(BinOp::Add, base, zero_c);
+                    return Ok(b.builtin(easy_lang_ir::B::StrFromCharCode, &[cp], Ty::Str));
+                }
+                if em.kotlin && matches!(mname.as_str(), "mod" | "rem") && margs.len() == 1 {
+                    let a = emit_expr(em, b, recv)?;
+                    let c = emit_expr(em, b, &margs[0])?;
+                    // Kotlin mod: floored modulo (result sign follows the divisor); rem: truncated.
+                    if mname == "rem" {
+                        return Ok(b.bin(BinOp::Mod, a, c));
+                    }
+                    let r = b.bin(BinOp::Mod, a, c);
+                    let z = b.const_i64(0);
+                    // r != 0 and (r < 0) != (c < 0) => r + c
+                    let rnz = b.bin(BinOp::Ne, r, z);
+                    let rneg = b.bin(BinOp::Lt, r, z);
+                    let cneg = b.bin(BinOp::Lt, c, z);
+                    let diff = b.bin(BinOp::Ne, rneg, cneg);
+                    let adj = b.bin(BinOp::And, rnz, diff);
+                    let rp = b.bin(BinOp::Add, r, c);
+                    return b.if_else_value(adj, |_| Ok(rp), |_| Ok(r)).map_err(|e| alloc::format!("{}", e));
+                }
                 // Kotlin Char (code point int) `.uppercase()` / `.lowercase()` inside a lambda
                 // over `String.map { it.uppercase() }`: produce the 1-char string (Kotlin
                 // Char.uppercase(): String) instead of the numeric value.
@@ -37542,7 +37613,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     ).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(b.load(&on).map_err(|e| alloc::format!("{}", e))?);
                 }
-                if em.kotlin && matches!(mname.as_str(), "first" | "last" | "get" | "slice" | "windowed" | "zipWithNext" | "findLast" | "find" | "indexOf" | "lastIndexOf" | "isSuccess" | "isFailure" | "getOrNull" | "getOrDefault" | "exceptionOrNull" | "maxOfOrNull" | "minOfOrNull") {
+                if em.kotlin && matches!(mname.as_str(), "first" | "last" | "get" | "slice" | "windowed" | "zipWithNext" | "findLast" | "find" | "indexOf" | "lastIndexOf" | "isSuccess" | "isFailure" | "getOrNull" | "getOrDefault" | "exceptionOrNull" | "maxOfOrNull" | "minOfOrNull" | "reversed" | "toList") {
                     let rv = emit_expr(em, b, recv)?;
                     let mut av = Vec::new();
                     for a in margs { av.push(emit_expr(em, b, a)?); }
@@ -37616,7 +37687,9 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 if em.kotlin && matches!(mname.as_str(), "uppercase" | "lowercase" | "toUpperCase" | "toLowerCase"
                     | "toCharArray" | "trim" | "trimStart" | "trimEnd" | "padStart" | "padEnd"
                     | "removePrefix" | "removeSuffix" | "repeat" | "toInt" | "toDouble" | "substring"
-                    | "isNotEmpty" | "isNotBlank" | "isBlank")
+                    | "isNotEmpty" | "isNotBlank" | "isBlank" | "replaceFirstChar" | "capitalize"
+                    | "decapitalize" | "toLongOrNull" | "toIntOrNull" | "toDoubleOrNull"
+                    | "lines" | "lineSequence")
                 {
                     let rv = emit_expr(em, b, recv)?;
                     let mut av = Vec::new();

@@ -2758,13 +2758,17 @@ impl P {
             params.clear();
             fn rewrite_expr(e: &mut Expr, recv: &Expr) {
                 match e {
-                    Expr::Var(n) if n == "this" => { *e = recv.clone(); }
+                    Expr::Var(n) if n == "this" => { *e = Expr::Var(String::from("this")); }
+                    Expr::Var(n) if matches!(n.as_str(), "size" | "length" | "isEmpty" | "isNotEmpty") => {
+                        *e = Expr::Field(Box::new(Expr::Var(String::from("this"))), n.clone());
+                    }
                     Expr::Call(n, args) => {
                         for a in args.iter_mut() { rewrite_expr(a, recv); }
-                        if matches!(n.as_str(), "append" | "toString" | "length" | "size" | "add" | "put" | "get" | "remove" | "clear" | "isEmpty" | "contains" | "addAll" | "putAll" | "set" | "insert") {
+                        if matches!(n.as_str(), "append" | "toString" | "length" | "size" | "add" | "put" | "get" | "remove" | "clear" | "isEmpty" | "isNotEmpty" | "contains" | "addAll" | "putAll" | "set" | "insert"
+                            | "first" | "last" | "sum" | "count" | "filter" | "map" | "fold" | "reduce" | "joinToString" | "join" | "sorted" | "reversed" | "take" | "drop" | "any" | "all" | "none" | "indexOf" | "substring" | "uppercase" | "lowercase" | "trim" | "startsWith" | "endsWith" | "replace" | "split" | "keys" | "values" | "entries" | "forEach" | "onEach" | "toList" | "toMutableList" | "toSet" | "maxOrNull" | "minOrNull" | "sumOf" | "associateBy" | "groupBy" | "chunked" | "windowed" | "zip" | "zipWithNext" | "distinct" | "firstOrNull" | "lastOrNull" | "addFirst" | "addLast" | "removeFirst" | "removeLast" | "removeAt") {
                             let old = core::mem::replace(e, Expr::Int(0));
                             if let Expr::Call(nm, a) = old {
-                                *e = Expr::Method(Box::new(recv.clone()), nm, a);
+                                *e = Expr::Method(Box::new(Expr::Var(String::from("this"))), nm, a);
                             }
                         }
                     }
@@ -2803,9 +2807,13 @@ impl P {
             }
             fn rewrite_expr(e: &mut Expr) {
                 match e {
+                    Expr::Var(n) if matches!(n.as_str(), "size" | "length" | "isEmpty" | "isNotEmpty") => {
+                        *e = Expr::Field(Box::new(Expr::Var(String::from("this"))), n.clone());
+                    }
                     Expr::Call(n, args) => {
                         for a in args.iter_mut() { rewrite_expr(a); }
-                        if matches!(n.as_str(), "append" | "toString" | "length" | "size" | "add" | "put" | "get" | "remove" | "clear" | "isEmpty" | "contains" | "addAll" | "putAll" | "set") {
+                        if matches!(n.as_str(), "append" | "toString" | "length" | "size" | "add" | "put" | "get" | "remove" | "clear" | "isEmpty" | "isNotEmpty" | "contains" | "addAll" | "putAll" | "set"
+                            | "first" | "last" | "sum" | "count" | "filter" | "map" | "fold" | "reduce" | "joinToString" | "join" | "sorted" | "reversed" | "take" | "drop" | "any" | "all" | "none" | "indexOf" | "substring" | "uppercase" | "lowercase" | "trim" | "startsWith" | "endsWith" | "replace" | "split" | "keys" | "values" | "entries" | "forEach" | "onEach" | "toList" | "toMutableList" | "toSet" | "maxOrNull" | "minOrNull" | "sumOf" | "associateBy" | "groupBy" | "chunked" | "windowed" | "zip" | "zipWithNext" | "distinct" | "firstOrNull" | "lastOrNull" | "addFirst" | "addLast" | "removeFirst" | "removeLast" | "removeAt") {
                             let old = core::mem::replace(e, Expr::Int(0));
                             if let Expr::Call(nm, a) = old {
                                 *e = Expr::Method(Box::new(Expr::Var(String::from("this"))), nm, a);
@@ -5018,7 +5026,8 @@ impl P {
                     if f == "apply" || f == "run" {
                         let recv = e.clone();
                         Self::subst_receiver(&mut lam, &recv);
-                        e = Expr::Call(alloc::string::String::from("__scope_inline"), alloc::vec![recv, lam]);
+                        let fnm = if f == "apply" { "__scope_inline_apply" } else { "__scope_inline" };
+                        e = Expr::Call(alloc::string::String::from(fnm), alloc::vec![recv, lam]);
                         continue;
                     }
                     Self::adjust_scope_lambda(&f, &mut lam);
