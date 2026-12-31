@@ -3401,7 +3401,9 @@ fn rewrite_dict_map_lambdas_expr(em: &Emitter, e: &mut Expr, map_vars: &alloc::c
                 }
                 rw_lambdas(a);
             }
-            if (m == "map" || m == "filter" || m == "filterNot" || m == "any" || m == "all" || m == "none" || m == "forEach" || m == "count" || m == "removeIf" || m == "replaceAll") && a.len() == 1 && is_map_recv(em, r, map_vars) {
+            if (m == "map" || m == "filter" || m == "filterNot" || m == "any" || m == "all" || m == "none" || m == "forEach" || m == "count" || m == "removeIf" || m == "replaceAll"
+                || m == "maxByOrNull" || m == "minByOrNull" || m == "maxBy" || m == "minBy" || m == "maxOf" || m == "minOf" || m == "maxOfOrNull" || m == "minOfOrNull"
+                || m == "sortedBy" || m == "sortedByDescending" || m == "sortedWith" || m == "sorted" || m == "sumOf" || m == "fold" || m == "reduce" || m == "partition" || m == "find" || m == "firstOrNull" || m == "lastOrNull") && a.len() >= 1 && is_map_recv(em, r, map_vars) {
                 match &mut a[0] {
                     Expr::Lambda(ps, body) => {
                         if let Some(p) = ps.first().cloned() {
@@ -6359,14 +6361,20 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
         // `filter`/`filterNot` follow the receiver: a map filter stays a map, a flow/list
         // filter stays as before (Unknown/List).
         Expr::Method(r, m, _) if matches!(m.as_str(), "filter" | "filterNot") && matches!(recv_kind_of(em, r), RecvKind::Dict) => RecvKind::Dict,
+        Expr::Method(r, m, _) if matches!(m.as_str(), "maxByOrNull" | "minByOrNull" | "maxBy" | "minBy") && matches!(recv_kind_of(em, r), RecvKind::Dict) => RecvKind::List,
+        Expr::Method(_, m, _) if matches!(m.as_str(), "maxByOrNull" | "minByOrNull" | "maxBy" | "minBy" | "maxOf" | "minOf" | "maxOfOrNull" | "minOfOrNull") => RecvKind::Unknown,
         // `reversed()` on a String returns a String; on a list it returns a list.
         Expr::Method(r, m, _) if m == "reversed" => match recv_kind_of(em, r) {
             RecvKind::Str => RecvKind::Str,
             _ => RecvKind::List,
         },
         // `concat`/`slice`/`at` exist on both strings and lists: follow the receiver kind.
+        // String takeWhile/dropWhile/takeLastWhile/dropLastWhile with a predicate return a String.
+        Expr::Method(r, m, args) if matches!(m.as_str(), "takeWhile" | "dropWhile" | "takeLastWhile" | "dropLastWhile") && args.len() == 1
+            && matches!(recv_kind_of(em, r), RecvKind::Str) => RecvKind::Str,
         // `String.chars()` / `codePoints()` return a sequence of ints (List kind).
         Expr::Method(_, m, _) if matches!(m.as_str(), "chars" | "codePoints") => RecvKind::List,
+        Expr::Method(_, m, _) if matches!(m.as_str(), "toSet" | "toHashSet") => RecvKind::List,
         // String HOFs whose result is a list (runningReduce/runningFold/scan/mapIndexedNotNull/
         // partition pairs) — must be List kind so chained `.map { }`/`.size` dispatch as List.
         Expr::Method(r, m, _) if matches!(m.as_str(), "runningReduce" | "mapIndexedNotNull" | "partition" | "runningFold" | "scan") => {
@@ -6404,12 +6412,13 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             | "charAt" | "upper" | "lower" | "strip" | "uppercase" | "lowercase" | "replaceAll"
             | "uppercaseChar" | "lowercaseChar" | "trimStart" | "trimEnd" | "toInt" | "toDouble"
             | "repeat" | "removePrefix" | "removeSuffix" | "padStart" | "padEnd" | "lines"
+            | "trim" | "maxOrNull" | "minOrNull" | "elementAt" | "elementAtOrNull" | "single" | "singleOrNull" | "joinToString"
             => RecvKind::Str,
             "lineSequence" => RecvKind::List,
             "keys" | "Keys" | "instanceMembers" | "associateWith" | "associateBy" | "associate" | "groupBy" | "groupingBy" | "eachCount" | "mapValues" | "mapKeys" | "merge" | "computeIfAbsent" | "replaceAll" | "removeIf" | "filterValues" | "filterKeys" => RecvKind::Dict,
             "keySet" | "values" | "entrySet" | "toArray" | "asList" | "subList" => RecvKind::List,
             "stream" | "filter" | "map" | "mapToInt" | "mapToLong" | "mapToDouble" | "sorted"
-            | "reversed" | "toList" | "toSet" | "where" | "every" | "any" | "count" | "fold" | "joinToString"
+            | "reversed" | "toList" | "toSet" | "toHashSet" | "where" | "every" | "any" | "count" | "fold" | "joinToString"
             | "first" | "last" | "take" | "drop" | "skip" | "sublist" | "firstWhere" | "addAll" | "clear" | "distinct" | "OrderBy" | "orderBy" | "sortedBy" | "OrderByDescending" | "orderByDescending"
             | "sortedDescending" | "takeLast" | "lastIndexOf" | "removeAt" | "filterNot" | "takeWhile" | "dropWhile" | "skipWhile" | "indexWhere"
             | "sortBy" | "sortByDescending" | "sortWith" | "sortDescending" | "replaceAll" | "contentToString" | "retainAll"
@@ -10244,7 +10253,7 @@ fn emit_builtin_method(
                     }, |_| Ok(parts)).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(b.if_else_value(le0, |_| Ok(parts), |_| Ok(res)).map_err(|e| alloc::format!("{}", e))?));
                 }
-                "trim" | "Trim" | "strip" if av.len() == 1 => {
+                "trim" | "Trim" | "strip" if av.len() == 1 && !matches!(margs.first(), Some(Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_))) => {
                     // Kotlin `s.trim(ch)`: strip repeated occurrences of the char from both ends.
                     let ch = b.builtin(B::StrFromCharCode, &[av[0]], Ty::Str);
                     let z = b.const_i64(0);
@@ -10266,7 +10275,8 @@ fn emit_builtin_method(
                     let rv = b.load(&rz).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(b.coll_op_ty(CollOp::Slice, &[recv, lv, rv], Ty::Str)));
                 }
-                "trim" | "Trim" | "strip" => return Ok(Some(b.builtin(B::Strip, &[recv], Ty::Str))),
+                "trim" | "Trim" | "strip" if !matches!(margs.first(), Some(Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_))) => return Ok(Some(b.builtin(B::Strip, &[recv], Ty::Str))),
+
                 "length" | "Length" | "len" | "size" | "Size" => return Ok(Some(b.coll_op(CollOp::Len, &[recv]))),
                 "getBytes" if em.host_jvm && margs.is_empty() => {
                     return Ok(Some(b.call_extern("ext/jvm/str-bytes(J)J", &[recv], Ty::I64)));
@@ -10663,7 +10673,7 @@ fn emit_builtin_method(
                     // `"ab".repeat(n)` — string repetition through the portable `*` operator.
                     return Ok(Some(b.bin(BO::Mul, recv, av[0])));
                 }
-                "trimStart" | "trimEnd" if av.len() == 1 && em.kotlin => {
+                "trimStart" | "trimEnd" if av.len() == 1 && em.kotlin && !matches!(margs.first(), Some(Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_))) => {
                     // Kotlin `s.trimStart(ch)` / `s.trimEnd(ch)`: strip repeated occurrences of a
                     // single character from the start/end only.
                     let ch = b.builtin(B::StrFromCharCode, &[av[0]], Ty::Str);
@@ -10691,7 +10701,7 @@ fn emit_builtin_method(
                     let ev = b.load(&ie).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(b.coll_op_ty(CollOp::Slice, &[recv, z, ev], Ty::Str)));
                 }
-                "trimStart" | "trimEnd" => {
+                "trimStart" | "trimEnd" if av.is_empty() => {
                     // trimStart: advance over leading whitespace; trimEnd: scan the end back over
                     // trailing whitespace. (A string is a byte sequence here.)
                     let n = b.coll_op(CollOp::Len, &[recv]);
@@ -11613,6 +11623,237 @@ fn emit_builtin_method(
                         },
                     ).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "elementAt" if av.len() == 1 => {
+                    // Kotlin `String.elementAt(i)`: single-char string at index i.
+                    let one = b.const_i64(1);
+                    let i1 = b.bin(BO::Add, av[0], one);
+                    return Ok(Some(b.coll_op_ty(CollOp::Slice, &[recv, av[0], i1], Ty::Str)));
+                }
+                "elementAtOrNull" if av.len() == 1 => {
+                    // Kotlin `String.elementAtOrNull(i)`: char string or 0/null when out of range.
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let i1 = b.bin(BO::Add, av[0], one);
+                    let inr = b.bin(BO::Lt, av[0], n);
+                    let nonneg = b.bin(BO::Ge, av[0], z);
+                    let ok = b.bin(BinOp::And, inr, nonneg);
+                    return Ok(Some(b.if_else_value(ok, |bb| Ok(bb.coll_op_ty(CollOp::Slice, &[recv, av[0], i1], Ty::Str)), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "single" if av.is_empty() && em.kotlin => {
+                    // Kotlin `String.single()`: the only char (0 when not exactly 1 char).
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let eq1 = b.bin(BO::Eq, n, one);
+                    return Ok(Some(b.if_else_value(eq1, |_| Ok(recv), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "singleOrNull" if av.is_empty() && em.kotlin => {
+                    // Kotlin `String.singleOrNull()`: the only char or 0/null.
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let eq1 = b.bin(BO::Eq, n, one);
+                    return Ok(Some(b.if_else_value(eq1, |_| Ok(recv), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "joinToString" if margs.len() >= 0 => {
+                    // Kotlin `String.joinToString(...)`: join the characters (as a list of chars).
+                    let sep = if av.is_empty() { b.const_str(", ") } else { av[0] };
+                    let prefix = if av.len() > 1 { av[1] } else { b.const_str("") };
+                    let postfix = if av.len() > 2 { av[2] } else { b.const_str("") };
+                    let empty = b.const_str("");
+                    let chars = b.builtin(B::Split, &[recv, empty], Ty::Unit);
+                    let joined = b.builtin(B::Join, &[sep, chars], Ty::Str);
+                    let pre = b.bin(BO::Add, prefix, joined);
+                    return Ok(Some(b.bin(BO::Add, pre, postfix)));
+                }
+                "toSet" | "toHashSet" if av.is_empty() => {
+                    // Kotlin `String.toSet()`: set of characters (distinct char list).
+                    let empty = b.const_str("");
+                    let chars = b.builtin(B::Split, &[recv, empty], Ty::Unit);
+                    return Ok(Some(b.builtin(B::SetNew, &[chars], Ty::Unit)));
+                }
+                "maxOrNull" | "minOrNull" if av.is_empty() && em.kotlin => {
+                    // Kotlin `String.maxOrNull()` / `minOrNull()`: max/min code point (0 on empty).
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let is_max = name == "maxOrNull";
+                    let first = b.builtin(B::StrCharCodeAt, &[recv, z], Ty::I64);
+                    b.define("__smm_best", first);
+                    b.define("__smm_i", one);
+                    b.while_loop(
+                        |bb| { let i = bb.load("__smm_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__smm_i").map_err(|e| alloc::format!("{}", e))?;
+                            let ch = bb.builtin(B::StrCharCodeAt, &[recv, i], Ty::I64);
+                            let best = bb.load("__smm_best").map_err(|e| alloc::format!("{}", e))?;
+                            let better = if is_max { bb.bin(BO::Gt, ch, best) } else { bb.bin(BO::Lt, ch, best) };
+                            let nb = bb.if_else_value(better, |_| Ok(ch), |_| Ok(best)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define("__smm_best", nb);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__smm_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let best = b.load("__smm_best").map_err(|e| alloc::format!("{}", e))?;
+                    let has = b.bin(BO::Gt, n, z);
+                    // maxOrNull/minOrNull of a String return a Char: a single-character string
+                    // in this model (so println shows `c` and `.code` gives 99; empty -> 0/null).
+                    let chs = b.builtin(B::StrFromCharCode, &[best], Ty::Str);
+                    return Ok(Some(b.if_else_value(has, |_| Ok(chs), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "trim" | "trimStart" | "trimEnd" if av.len() == 1 && em.kotlin && matches!(margs.first(), Some(Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_))) => {
+                    // Kotlin `String.trim(predicate)` / `trimStart(predicate)` / `trimEnd(predicate)`.
+                    let f = av[0];
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let do_start = name != "trimEnd";
+                    let do_end = name != "trimStart";
+                    let ln = alloc::format!("__stp_l_{}", b.block_count());
+                    let rn = alloc::format!("__stp_r_{}", b.block_count());
+                    if do_start {
+                        b.define(&ln, z);
+                        let lc = ln.clone();
+                        b.while_loop(
+                            |bb| {
+                                let i = bb.load(&lc).map_err(|e| alloc::format!("{}", e))?;
+                                let ch = bb.builtin(B::StrCharCodeAt, &[recv, i], Ty::I64);
+                                let r = bb.call_ind(f, ch);
+                                let zz = bb.const_i64(0);
+                                let keep = bb.bin(BO::Ne, r, zz);
+                                let lt = bb.bin(BO::Lt, i, n);
+                                Ok(bb.bin(BinOp::And, lt, keep))
+                            },
+                            |bb| { let i = bb.load(&lc).map_err(|e| alloc::format!("{}", e))?; let i1 = bb.bin(BO::Add, i, one); bb.define(&lc, i1); Ok(()) },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                    } else {
+                        b.define(&ln, z);
+                    }
+                    if do_end {
+                        b.define(&rn, n);
+                        let rc = rn.clone();
+                        let lcap = ln.clone();
+                        b.while_loop(
+                            |bb| {
+                                let r = bb.load(&rc).map_err(|e| alloc::format!("{}", e))?;
+                                let l = bb.load(&lcap).map_err(|e| alloc::format!("{}", e))?;
+                                let r1 = bb.bin(BO::Sub, r, one);
+                                let ch = bb.builtin(B::StrCharCodeAt, &[recv, r1], Ty::I64);
+                                let pr = bb.call_ind(f, ch);
+                                let zz = bb.const_i64(0);
+                                let keep = bb.bin(BO::Ne, pr, zz);
+                                let gt = bb.bin(BO::Gt, r, l);
+                                Ok(bb.bin(BinOp::And, gt, keep))
+                            },
+                            |bb| { let r = bb.load(&rc).map_err(|e| alloc::format!("{}", e))?; let r1 = bb.bin(BO::Sub, r, one); bb.define(&rc, r1); Ok(()) },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                    } else {
+                        b.define(&rn, n);
+                    }
+                    let lv = b.load(&ln).map_err(|e| alloc::format!("{}", e))?;
+                    let rv = b.load(&rn).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.coll_op_ty(CollOp::Slice, &[recv, lv, rv], Ty::Str)));
+                }
+                "takeWhile" | "dropWhile" | "takeLastWhile" | "dropLastWhile" if av.len() == 1 && em.kotlin
+                    && matches!(margs.first(), Some(Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_))) =>
+                {
+                    // Kotlin `String.takeWhile/dropWhile/takeLastWhile/dropLastWhile { c -> }`.
+                    let f = av[0];
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let empty = b.const_str("");
+                    let outn = alloc::format!("__stw_o_{}", b.block_count());
+                    b.define(&outn, empty);
+                    let oc = outn.clone();
+                    if name == "takeWhile" {
+                        b.define("__stw_i", z);
+                        b.while_loop(
+                            |bb| {
+                                let i = bb.load("__stw_i").map_err(|e| alloc::format!("{}", e))?;
+                                let ch = bb.builtin(B::StrCharCodeAt, &[recv, i], Ty::I64);
+                                let r = bb.call_ind(f, ch);
+                                let zz = bb.const_i64(0);
+                                let ok = bb.bin(BO::Ne, r, zz);
+                                let lt = bb.bin(BO::Lt, i, n);
+                                Ok(bb.bin(BinOp::And, lt, ok))
+                            },
+                            |bb| {
+                                let i = bb.load("__stw_i").map_err(|e| alloc::format!("{}", e))?;
+                                let i1 = bb.bin(BO::Add, i, one);
+                                let ch = bb.coll_op_ty(CollOp::Slice, &[recv, i, i1], Ty::Str);
+                                let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                                let nx = bb.bin(BO::Add, cur, ch);
+                                bb.define(&oc, nx);
+                                bb.define("__stw_i", i1);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                    } else if name == "dropWhile" {
+                        let ib = alloc::format!("__sdr_i_{}", b.block_count());
+                        b.define(&ib, z);
+                        let ic = ib.clone();
+                        b.while_loop(
+                            |bb| {
+                                let i = bb.load(&ic).map_err(|e| alloc::format!("{}", e))?;
+                                let ch = bb.builtin(B::StrCharCodeAt, &[recv, i], Ty::I64);
+                                let r = bb.call_ind(f, ch);
+                                let zz = bb.const_i64(0);
+                                let ok = bb.bin(BO::Ne, r, zz);
+                                let lt = bb.bin(BO::Lt, i, n);
+                                Ok(bb.bin(BinOp::And, lt, ok))
+                            },
+                            |bb| { let i = bb.load(&ic).map_err(|e| alloc::format!("{}", e))?; let i1 = bb.bin(BO::Add, i, one); bb.define(&ic, i1); Ok(()) },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        let sv = b.load(&ib).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(Some(b.coll_op_ty(CollOp::Slice, &[recv, sv, n], Ty::Str)));
+                    } else if name == "takeLastWhile" {
+                        let rb = alloc::format!("__stl_r_{}", b.block_count());
+                        b.define(&rb, n);
+                        let rc = rb.clone();
+                        b.while_loop(
+                            |bb| {
+                                let r = bb.load(&rc).map_err(|e| alloc::format!("{}", e))?;
+                                let r1 = bb.bin(BO::Sub, r, one);
+                                let ch = bb.builtin(B::StrCharCodeAt, &[recv, r1], Ty::I64);
+                                let pr = bb.call_ind(f, ch);
+                                let zz = bb.const_i64(0);
+                                let ok = bb.bin(BO::Ne, pr, zz);
+                                let gt = bb.bin(BO::Gt, r, z);
+                                Ok(bb.bin(BinOp::And, gt, ok))
+                            },
+                            |bb| { let r = bb.load(&rc).map_err(|e| alloc::format!("{}", e))?; let r1 = bb.bin(BO::Sub, r, one); bb.define(&rc, r1); Ok(()) },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        let rv = b.load(&rb).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(Some(b.coll_op_ty(CollOp::Slice, &[recv, rv, n], Ty::Str)));
+                    } else {
+                        // dropLastWhile: keep prefix up to the last index where predicate is false.
+                        let rb = alloc::format!("__sdl_r_{}", b.block_count());
+                        let eb = alloc::format!("__sdl_e_{}", b.block_count());
+                        b.define(&rb, n);
+                        b.define(&eb, n);
+                        let rc = rb.clone(); let ec = eb.clone();
+                        b.while_loop(
+                            |bb| {
+                                let r = bb.load(&rc).map_err(|e| alloc::format!("{}", e))?;
+                                let r1 = bb.bin(BO::Sub, r, one);
+                                let ch = bb.builtin(B::StrCharCodeAt, &[recv, r1], Ty::I64);
+                                let pr = bb.call_ind(f, ch);
+                                let zz = bb.const_i64(0);
+                                let ok = bb.bin(BO::Ne, pr, zz);
+                                let gt = bb.bin(BO::Gt, r, z);
+                                Ok(bb.bin(BinOp::And, gt, ok))
+                            },
+                            |bb| { let r = bb.load(&rc).map_err(|e| alloc::format!("{}", e))?; let r1 = bb.bin(BO::Sub, r, one); bb.define(&rc, r1); Ok(()) },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        let ev = b.load(&ec).map_err(|e| alloc::format!("{}", e))?;
+                        let rv = b.load(&rb).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(Some(b.coll_op_ty(CollOp::Slice, &[recv, z, rv], Ty::Str)));
+                    }
+                    return Ok(Some(b.load(&outn).map_err(|e| alloc::format!("{}", e))?));
                 }
                 "associateWith" | "associateBy" | "groupBy" if av.len() == 1 && em.kotlin => {
                     // Kotlin `String.associateWith { f }` / `associateBy { key }` / `groupBy { key }`
@@ -15819,6 +16060,70 @@ fn emit_builtin_method(
                         },
                     ).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(b.const_i64(0)));
+                }
+                "maxByOrNull" | "minByOrNull" | "maxBy" | "minBy" | "maxOf" | "minOf" | "maxOfOrNull" | "minOfOrNull" if av.len() == 1 && em.kotlin => {
+                    // Kotlin `Map.maxByOrNull { entry -> key }` / `minByOrNull` / `maxBy` / `minBy`:
+                    // iterate `[key, value]` entries, compare the selected key, return the entry
+                    // pair (or the selected key for maxOf/minOf/maxOfOrNull/minOfOrNull).
+                    let f = av[0];
+                    if let Some(Expr::ClosureRef(fname, _)) = margs.first() {
+                        if let Some(lf) = em.funcs.iter().find(|ff| &ff.name == fname) {
+                            for (pn, _) in lf.params.iter() { em.var_kinds.borrow_mut().insert(pn.clone(), RecvKind::List); }
+                        }
+                    }
+                    let ks = b.builtin(B::Keys, &[recv], Ty::Unit);
+                    let n = b.coll_op(CollOp::Len, &[ks]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let is_max = name.starts_with("max");
+                    let return_entry = name.ends_with("By") || name.ends_with("ByOrNull");
+                    let isnull = name.ends_with("OrNull");
+                    let kn = alloc::format!("__mmb_k_{}", b.block_count());
+                    let mn = alloc::format!("__mmb_m_{}", b.block_count());
+                    b.define(&kn, ks); b.define(&mn, recv);
+                    // first entry gives the initial best key and entry
+                    let has0 = b.bin(BO::Gt, n, z);
+                    let k0 = b.coll_op(CollOp::ListGet, &[ks, z]);
+                    let v0 = b.coll_op(CollOp::DictGet, &[recv, k0]);
+                    let p0 = b.coll_op(CollOp::NewList, &[k0, v0]);
+                    let s0 = b.call_ind(f, p0);
+                    b.define("__mmb_bestk", s0);
+                    b.define("__mmb_beste", p0);
+                    b.define("__mmb_bestc", s0);
+                    b.define("__mmb_i", one);
+                    let kc = kn.clone(); let mc = mn.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__mmb_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__mmb_i").map_err(|e| alloc::format!("{}", e))?;
+                            let kv = bb.load(&kc).map_err(|e| alloc::format!("{}", e))?;
+                            let k = bb.coll_op(CollOp::ListGet, &[kv, i]);
+                            let mv = bb.load(&mc).map_err(|e| alloc::format!("{}", e))?;
+                            let v = bb.coll_op(CollOp::DictGet, &[mv, k]);
+                            let pr = bb.coll_op(CollOp::NewList, &[k, v]);
+                            let s = bb.call_ind(f, pr);
+                            let best = bb.load("__mmb_bestk").map_err(|e| alloc::format!("{}", e))?;
+                            let better = if is_max { bb.bin(BO::Gt, s, best) } else { bb.bin(BO::Lt, s, best) };
+                            let nb = bb.if_else_value(better, |_| Ok(s), |_| Ok(best)).map_err(|e| alloc::format!("{}", e))?;
+                            let ne = bb.if_else_value(better, |_| Ok(pr), |bb2| Ok(bb2.load("__mmb_beste").map_err(|e| alloc::format!("{}", e))?)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define("__mmb_bestk", nb);
+                            bb.define("__mmb_beste", ne);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__mmb_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let be = b.load("__mmb_beste").map_err(|e| alloc::format!("{}", e))?;
+                    let pk = b.coll_op(CollOp::ListGet, &[be, z]);
+                    let pv = b.coll_op(CollOp::ListGet, &[be, one]);
+                    // For maxOf/minOf, return the selector value of the winning entry; for
+                    // maxBy/minBy return the entry pair itself.
+                    let bestk = b.load("__mmb_bestk").map_err(|e| alloc::format!("{}", e))?;
+                    let val = if return_entry { be } else { bestk };
+                    let res = if isnull {
+                        b.if_else_value(has0, |_| Ok(val), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?
+                    } else { val };
+                    return Ok(Some(res));
                 }
                 "keySet" | "keys" => return Ok(Some(b.builtin(B::Keys, &[recv], Ty::Unit))),
                 "values" => return Ok(Some(b.builtin(B::Values, &[recv], Ty::Unit))),
@@ -32945,6 +33250,31 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                             }
                         }
                     }
+                    // `entry?.key` / `entry?.value` / `pair?.first` / `pair?.second` on a
+                    // `[key, value]` pair list (Map entries from `maxByOrNull`, `minByOrNull`,
+                    // `first`, `find`, ...): read index 0/1 of the pair list (0 when null).
+                    if let Some((ps3, body3)) = resolve_lam(&args[1]) {
+                        if ps3.len() == 1 && body3.len() == 1 {
+                            if let Stmt::Return(Expr::Field(b3, fld3)) = &body3[0] {
+                                if matches!(fld3.as_str(), "key" | "value" | "first" | "second")
+                                    && matches!(&**b3, Expr::Var(v) if v == &ps3[0])
+                                {
+                                    let idx = if matches!(fld3.as_str(), "key" | "first") { 0i64 } else { 1i64 };
+                                    let rv = emit_expr(em, b, &args[0])?;
+                                    let z = b.const_i64(0);
+                                    let isnull = b.bin(BinOp::Eq, rv, z);
+                                    let kind = b.builtin(easy_lang_ir::B::TypeOf, &[rv], Ty::Str);
+                                    let lk = b.const_str("list");
+                                    let is_list = b.bin(BinOp::Eq, kind, lk);
+                                    let c = b.const_i64(idx);
+                                    let li = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, c]);
+                                    let field_s = fld3.clone();
+                                    let access = b.if_else_value(is_list, |_| Ok(li), |bb| Ok(bb.obj_get(rv, &field_s))).map_err(|e| alloc::format!("{}", e))?;
+                                    return b.if_else_value(isnull, |_| Ok(z), |_| Ok(access)).map_err(|e| alloc::format!("{}", e));
+                                }
+                            }
+                        }
+                    }
                     let is_match_recv = matches!(&args[0], Expr::Method(r, m, _) if matches!(m.as_str(), "matchEntire" | "matchAt") || (m == "find" && is_kt_regex(em, r)))
                         || matches!(&args[0], Expr::Var(v) if em.kt_match_vars.borrow().contains(v));
                     if is_match_recv {
@@ -39616,8 +39946,13 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[base, idx]));
             }
             // Kotlin `Pair`/`Triple` field access on an unknown-kind value (lambda parameter `it`
-            // in `compareBy { it.first }`, `map { it.first }`): `.first`/`.second` are the pair
-            // components (index 0/1 of the `[a, b]` pair list).
+            // in `compareBy { it.first }`, `map { it.first }`, or `map.maxBy { it.value }.value`):
+            // `.first`/`.second`/`.key`/`.value` are pair components (index 0/1 of `[a, b]`).
+            if em.kotlin && matches!(fname.as_str(), "first" | "second" | "key" | "value") && matches!(recv_kind_of(em, a), RecvKind::Unknown) && !matches!(recv_kind_of(em, a), RecvKind::Str) {
+                let base = emit_expr(em, b, a)?;
+                let idx = b.const_i64(if matches!(fname.as_str(), "first" | "key") { 0 } else { 1 });
+                return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[base, idx]));
+            }
             if em.kotlin && matches!(fname.as_str(), "first" | "second") && matches!(recv_kind_of(em, a), RecvKind::Unknown) && !matches!(recv_kind_of(em, a), RecvKind::Str) {
                 let base = emit_expr(em, b, a)?;
                 let idx = b.const_i64(if fname == "first" { 0 } else { 1 });
