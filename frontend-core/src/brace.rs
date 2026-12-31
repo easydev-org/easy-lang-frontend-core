@@ -675,6 +675,23 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
             ast.structs.push(p.parse_kotlin_data_class()?);
             continue;
         }
+        // Kotlin generic class with primary constructor: `class Box<T>(val v: T) { ... }`.
+        if p.syn.kotlin && p.at_kw("class") && matches!(p.peek_n(1), Tk::Id(_)) && matches!(p.peek_n(2), Tk::Op("<")) {
+            // Only treat as primary-ctor form when a `(` follows the balanced `>`.
+            let mut j = p.i + 2;
+            let mut depth = 0i32;
+            let mut ok = false;
+            while j < p.t.len() {
+                match &p.t[j] {
+                    Tk::Op("<") => depth += 1,
+                    Tk::Op(">") => { depth -= 1; if depth == 0 { if matches!(p.t.get(j + 1), Some(Tk::Op("("))) { ok = true; } break; } }
+                    Tk::Eof => break,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if ok { ast.structs.push(p.parse_kotlin_data_class()?); continue; }
+        }
         // Java enum: `enum Color { RED, GREEN; int code() { ... } }` — parsed as a struct with an
         // Dart `mixin M { ... }` — methods are copied into classes that use `with M`.
         if p.syn.dart && p.at_kw("mixin") && matches!(p.peek_n(1), Tk::Id(_)) {
@@ -1609,6 +1626,20 @@ impl P {
         if self.at_kw("data") { self.i += 1; is_data = true; }
         self.i += 1; // class
         let name = self.ident()?;
+        // Generic class primary constructor `class Box<T>(val v: T)`: skip type parameters.
+        let mut tparams: Vec<String> = Vec::new();
+        if self.at_op("<") {
+            self.i += 1;
+            while !self.at_op(">") && !matches!(self.peek(), Tk::Eof) {
+                match self.peek().clone() {
+                    Tk::Id(t) => { tparams.push(t); self.i += 1; }
+                    Tk::Op(",") => { self.i += 1; }
+                    Tk::Op(":") => { self.i += 1; if matches!(self.peek(), Tk::Id(_)) { let _ = self.ident(); } if self.at_op("<") { let _ = self.scan_type_args_text(); } }
+                    _ => break,
+                }
+            }
+            if self.at_op(">") { self.i += 1; }
+        }
         // Optional superclass `: Base()` (Kotlin) — after the primary ctor or before the body.
         let mut base: Option<String> = None;
         let mut fields = Vec::new();
@@ -1742,7 +1773,7 @@ impl P {
             }
         }
         // Kotlin also allows the superclass after the body-less header, handled above.
-        Ok(StructDecl { name, tparams: Vec::new(), base, ifaces: Vec::new(), fields, methods })
+        Ok(StructDecl { name, tparams: tparams.clone(), base, ifaces: Vec::new(), fields, methods })
     }
 
     /// C# relational pattern `> 10`, `>= 3`, `< 5`, `<= 2`, optionally combined with `and`/`or`
@@ -2641,7 +2672,37 @@ impl P {
                 self.i += 1;
                 let mname = self.ident()?;
                 let (params, r) = self.parse_sig()?;
-                let body = if self.at_op("{") { self.i += 1; self.parse_block_body()? } else { Vec::new() };
+                // Kotlin expression-body method `fun f() = expr` in an enum body.
+                let mut body = if self.at_op("=") {
+                    self.i += 1;
+                    let e = self.expr()?;
+                    self.end_stmt()?;
+                    alloc::vec![Stmt::Return(e)]
+                } else if self.at_op("{") { self.i += 1; self.parse_block_body()? } else { Vec::new() };
+                // Bare `ordinal` / `name` inside an enum method are `this.ordinal` / `this.name()`.
+                fn rw_e(e: &mut Expr) {
+                    match e {
+                        Expr::Var(n) if n == "ordinal" => { *e = Expr::Field(Box::new(Expr::Var(String::from("this"))), String::from("ord")); }
+                        Expr::Var(n) if n == "name" => { *e = Expr::Call(String::from("this.name"), alloc::vec![]); }
+                        Expr::Bin(_, a, b) => { rw_e(a); rw_e(b); }
+                        Expr::Neg(a) | Expr::Not(a) => rw_e(a),
+                        Expr::Call(_, a) | Expr::List(a) => for x in a { rw_e(x); },
+                        Expr::Method(r2, _, a) => { rw_e(r2); for x in a { rw_e(x); } }
+                        Expr::Index(a, b) => { rw_e(a); rw_e(b); }
+                        Expr::Field(a, _) => rw_e(a),
+                        _ => {}
+                    }
+                }
+                fn rw_s(st: &mut Stmt) {
+                    match st {
+                        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => rw_e(e),
+                        Stmt::If(c, t, e) => { rw_e(c); for x in t { rw_s(x); } for x in e { rw_s(x); } }
+                        Stmt::While(c, b) | Stmt::ForEach(_, c, b) => { rw_e(c); for x in b { rw_s(x); } }
+                        Stmt::Block(b) => for x in b { rw_s(x); },
+                        _ => {}
+                    }
+                }
+                for st in body.iter_mut() { rw_s(st); }
                 methods.push(Func { name: mname, tparams: Vec::new(), params, ret: r, body, is_static: false, is_export: false, defaults: Vec::new() });
                 continue;
             }
