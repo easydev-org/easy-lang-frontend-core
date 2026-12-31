@@ -4310,6 +4310,15 @@ impl P {
             }
             cond = rng;
         }
+        // Kotlin infix set operations: `a intersect b`, `a union b`, `a subtract b`.
+        while self.syn.kotlin && (self.at_kw("intersect") || self.at_kw("union") || self.at_kw("subtract")) {
+            let op = match &self.peek() { Tk::Id(w) => w.clone(), _ => break };
+            let ok_next = matches!(self.peek_n(1), Tk::Id(_) | Tk::Num(_) | Tk::Str(_) | Tk::Op("(") | Tk::Op("[") | Tk::Op("{"));
+            if !ok_next { break; }
+            self.i += 1;
+            let v = self.or()?;
+            cond = Expr::Method(Box::new(cond), op, alloc::vec![v]);
+        }
         // Kotlin infix `k to v` -> Pair(k, v) (for mapOf).
         while self.syn.kotlin && self.at_kw("to") {
             self.i += 1;
