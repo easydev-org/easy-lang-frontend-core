@@ -4566,6 +4566,22 @@ impl P {
     fn cmp(&mut self) -> Result<Expr, String> {
         let mut l = self.add()?;
         loop {
+            // Kotlin negated type test `x !is T` (tokenized as `!` `is`): `!(x is T)`.
+            if self.syn.kotlin && self.at_op("!") && matches!(self.peek_n(1), Tk::Id(w) if w == "is") && matches!(self.peek_n(2), Tk::Id(_)) {
+                let is_when_arm = matches!(self.t.get(self.i + 3), Some(Tk::Op(o)) if *o == "->");
+                if !is_when_arm {
+                    self.i += 2;
+                    let mut tyname = self.ident()?;
+                    if self.at_op("<") {
+                        if let Some(targs) = self.scan_type_args_text() {
+                            tyname = alloc::format!("{}<{}>", tyname, targs);
+                        }
+                    }
+                    if self.at_op("?") { self.i += 1; }
+                    l = Expr::Not(Box::new(Expr::Call(alloc::string::String::from("__is_type"), alloc::vec![l, Expr::Str(tyname)])));
+                    continue;
+                }
+            }
             // Kotlin/C# `x is T` (and Dart generic `x is Box<int>` / `x is List<int>`): real
             // runtime type test against the object's class tag (plus reified type arguments).
             if self.at_kw("is") && matches!(self.peek_n(1), Tk::Id(_)) {
@@ -4606,11 +4622,15 @@ impl P {
                 l = Expr::Call(alloc::string::String::from("__contains"), alloc::vec![l, r, Expr::Bool(neg)]);
                 continue;
             }
-            if self.at_kw("as") && matches!(self.peek_n(1), Tk::Id(_)) {
+            if self.at_kw("as") && (matches!(self.peek_n(1), Tk::Id(_)) || (matches!(self.peek_n(1), Tk::Op("?")) && matches!(self.peek_n(2), Tk::Id(_)))) {
                 // Kotlin `x as T` / `x as? T`: type test + identity cast at runtime; the verifier
                 // in the demo subset keeps the operand value (nullable `as?` yields null on mismatch
                 // handled at emit). Skip the type name and any generic args.
+                let is_safe = matches!(self.peek_n(1), Tk::Op("?"));
                 self.i += 1;
+                if is_safe { self.i += 1; }
+                let mut cast_ty = String::new();
+                if let Tk::Id(t) = self.peek().clone() { cast_ty = t; }
                 let _ = self.ident();
                 if self.at_op("<") {
                     let mut depth = 0i32;
@@ -4620,6 +4640,11 @@ impl P {
                     }
                 }
                 if self.at_op("?") { self.i += 1; }
+                if self.syn.kotlin && is_safe {
+                    l = Expr::Call(alloc::string::String::from("__as_safe"), alloc::vec![l, Expr::Str(cast_ty)]);
+                } else if self.syn.kotlin && !cast_ty.is_empty() {
+                    l = Expr::Call(alloc::string::String::from("__as_type"), alloc::vec![l, Expr::Str(cast_ty)]);
+                }
                 continue;
             }
             // Java `x instanceof T` / pattern matching `x instanceof T s`.
@@ -5139,6 +5164,29 @@ impl P {
                         self.i = j;
                     }
                     else { self.i = save_t; }
+                }
+                // Kotlin generic method call: `xs.filterIsInstance<Int>()`, `xs.map<String> { }`.
+                if self.syn.kotlin && !self.at_op("(") && self.at_op("<") {
+                    let save_t = self.i;
+                    if let Some(targ) = self.scan_type_args_text() {
+                        if self.at_op("(") {
+                            self.i += 1;
+                            let mut args = self.parse_call_args()?;
+                            if self.at_op("{") && self.is_brace_lambda() {
+                                let lam = self.primary()?;
+                                args.push(lam);
+                            }
+                            if f == "filterIsInstance" {
+                                let mut all = alloc::vec![e, Expr::Str(targ)];
+                                all.append(&mut args);
+                                e = Expr::Call(String::from("__filter_is_instance"), all);
+                            } else {
+                                e = Expr::Method(Box::new(e), f, args);
+                            }
+                            continue;
+                        }
+                    }
+                    self.i = save_t;
                 }
                 if self.at_op("(") {
                     // A dotted print builtin, e.g. `console.log` or `System.out.println`: the
@@ -5939,7 +5987,16 @@ impl P {
                             && !self.pending_structs.iter().any(|sd| sd.name == w);
                         if is_lower_fn { self.i = save; return Ok(Expr::Var(w)); }
                         self.i += 1; // consume '(' — parse_call_args expects it consumed
-                        let args = self.parse_call_args()?;
+                        let mut args = self.parse_call_args()?;
+                        // Kotlin `Array<Int>(3) { it * 2 }` / `IntArray(3) { ... }`: trailing
+                        // initialization lambda after the generic constructor call.
+                        if self.at_op("{") && self.is_brace_lambda() {
+                            let lam = self.primary()?;
+                            args.push(lam);
+                            // Kotlin stdlib array constructors support an init lambda; the
+                            // internal Array constructor accepts (n, init).
+                            return Ok(Expr::Call(alloc::format!("__new_{}", w), args));
+                        }
                         return Ok(Expr::Call(alloc::format!("__new_{}", w), args));
                     }
                     self.i = save; // not a generic construction; rewind
