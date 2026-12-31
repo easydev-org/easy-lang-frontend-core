@@ -3377,7 +3377,7 @@ fn rewrite_dict_map_lambdas_expr(em: &Emitter, e: &mut Expr, map_vars: &alloc::c
                 }
             }
             let entries_like = entries_chain(em, r, map_vars);
-            if entries_like && (m == "map" || m == "filter" || m == "forEach" || m == "onEach" || m == "sumOf" || m == "count" || m == "any" || m == "all" || m == "fold" || m == "associate" || m == "associateBy" || m == "groupBy" || m == "partition" || m == "find" || m == "firstOrNull" || m == "lastOrNull" || m == "sortedBy" || m == "sortedByDescending" || m == "sortedWith" || m == "maxByOrNull" || m == "minByOrNull" || m == "sortBy" || m == "sortByDescending" || m == "sumBy" || m == "maxOf" || m == "minOf") && a.len() >= 1 {
+            if entries_like && (m == "map" || m == "flatMap" || m == "filter" || m == "forEach" || m == "onEach" || m == "sumOf" || m == "count" || m == "any" || m == "all" || m == "fold" || m == "associate" || m == "associateBy" || m == "groupBy" || m == "partition" || m == "find" || m == "firstOrNull" || m == "lastOrNull" || m == "sortedBy" || m == "sortedByDescending" || m == "sortedWith" || m == "maxByOrNull" || m == "minByOrNull" || m == "sortBy" || m == "sortByDescending" || m == "sumBy" || m == "maxOf" || m == "minOf") && a.len() >= 1 {
                 // Rewrite every lambda argument (associateBy(key, value) has two), including
                 // lambdas nested inside comparator builders (`sortedWith(compareBy { it.value })`).
                 fn rw_lambdas(args: &mut [Expr]) {
@@ -3401,7 +3401,7 @@ fn rewrite_dict_map_lambdas_expr(em: &Emitter, e: &mut Expr, map_vars: &alloc::c
                 }
                 rw_lambdas(a);
             }
-            if (m == "map" || m == "filter" || m == "filterNot" || m == "any" || m == "all" || m == "none" || m == "forEach" || m == "count" || m == "removeIf" || m == "replaceAll"
+            if (m == "map" || m == "flatMap" || m == "filter" || m == "filterNot" || m == "any" || m == "all" || m == "none" || m == "forEach" || m == "count" || m == "removeIf" || m == "replaceAll"
                 || m == "maxByOrNull" || m == "minByOrNull" || m == "maxBy" || m == "minBy" || m == "maxOf" || m == "minOf" || m == "maxOfOrNull" || m == "minOfOrNull"
                 || m == "sortedBy" || m == "sortedByDescending" || m == "sortedWith" || m == "sorted" || m == "sumOf" || m == "fold" || m == "reduce" || m == "partition" || m == "find" || m == "firstOrNull" || m == "lastOrNull") && a.len() >= 1 && is_map_recv(em, r, map_vars) {
                 match &mut a[0] {
@@ -6457,7 +6457,7 @@ fn record_var_kind(em: &Emitter, var: &str, dt: &Option<Ty>, rhs: &Expr) {
     if em.kotlin && matches!(rhs, Expr::Call(n, _) if matches!(n.as_str(), "setOf" | "mutableSetOf" | "hashSetOf" | "linkedSetOf")) {
         em.kt_set_vars.borrow_mut().insert(alloc::string::String::from(var));
     }
-    if em.kotlin && matches!(rhs, Expr::Method(r, m, _) if matches!(m.as_str(), "matchEntire" | "matchAt") || (m == "find" && is_kt_regex(em, r))) {
+    if em.kotlin && matches!(rhs, Expr::Method(r, m, a) if matches!(m.as_str(), "matchEntire" | "matchAt") || (m == "find" && (is_kt_regex(em, r) || a.first().map(|x| is_kt_regex(em, x)).unwrap_or(false)))) {
         em.kt_match_vars.borrow_mut().insert(alloc::string::String::from(var));
     }
     if em.kotlin && (matches!(rhs, Expr::Call(n, _) if n == "Regex" || n.starts_with("__new_Regex"))
@@ -10341,6 +10341,42 @@ fn emit_builtin_method(
                     let one_or_more = b.if_else_value(le1, |_| Ok(whole), |_| Ok(res)).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(b.if_else_value(le0, |_| Ok(parts0), |_| Ok(one_or_more)).map_err(|e| alloc::format!("{}", e))?));
                 }
+                "split" | "Split" if em.kotlin && av.len() >= 2 && matches!(margs.get(1), Some(Expr::Str(_))) => {
+                    // `s.split(delim, delim2, ...)` with a string first arg: split on any
+                    // delimiter (not `s.split(delim, limit)`). Each part is further split by the
+                    // following delimiters and the flattened parts are concatenated.
+                    let mut out = b.coll_op(CollOp::NewList, &[recv]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    for i in 0..margs.len() {
+                        let cur = out;
+                        let n = b.coll_op(CollOp::Len, &[cur]);
+                        let nxt = b.coll_op(CollOp::NewList, &[]);
+                        let nn = alloc::format!("__splx_n_{}", b.block_count());
+                        let nn2 = alloc::format!("__splx_o_{}", b.block_count());
+                        b.define(&nn, cur);
+                        b.define(&nn2, nxt);
+                        b.define("__splx_i", z);
+                        let nnc = nn.clone(); let onc = nn2.clone();
+                        b.while_loop(
+                            |bb| { let j = bb.load("__splx_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, j, n)) },
+                            |bb| {
+                                let j = bb.load("__splx_i").map_err(|e| alloc::format!("{}", e))?;
+                                let src = bb.load(&nnc).map_err(|e| alloc::format!("{}", e))?;
+                                let piece = bb.coll_op(CollOp::ListGet, &[src, j]);
+                                let parts = bb.builtin(B::Split, &[piece, av[i]], Ty::Unit);
+                                let acc = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                                let joined = bb.coll_op(CollOp::Concat, &[acc, parts]);
+                                bb.define(&onc, joined);
+                                let j1 = bb.bin(BO::Add, j, one);
+                                bb.define("__splx_i", j1);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        out = b.load(&nn2).map_err(|e| alloc::format!("{}", e))?;
+                    }
+                    return Ok(Some(out));
+                }
                 "split" | "Split" if em.kotlin && av.len() == 2 => {
                     // Kotlin `s.split(delim, limit)`: split, then keep the first `limit-1` parts and
                     // the unsplit remainder as the final element (limit <= 0 -> all parts).
@@ -10474,6 +10510,36 @@ fn emit_builtin_method(
                     return Ok(Some(b.call_extern("ext/jvm/str-bytes(J)J", &[recv], Ty::I64)));
                 }
                 "substring" | "Substring" | "slice" | "substr" => {
+                    // Kotlin `"abcdef".slice(1..4 step 2)`: a stepped range selects the listed
+                    // positions (not a contiguous substring).
+                    if em.kotlin && name == "slice" && av.len() == 1 && matches!(margs.first(), Some(Expr::Call(n, _)) if n == "__range_step") {
+                        // `"abcdef".slice(1..4 step 2)` -> "bd" (String).
+                        let range = av[0];
+                        let rn = b.coll_op(CollOp::Len, &[range]);
+                        let z = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        let on = alloc::format!("__sstr_o_{}", b.block_count());
+                        let empty = b.const_str("");
+                        b.define(&on, empty);
+                        b.define("__sstr_i", z);
+                        let oc = on.clone();
+                        b.while_loop(
+                            |bb| { let i = bb.load("__sstr_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, rn)) },
+                            |bb| {
+                                let i = bb.load("__sstr_i").map_err(|e| alloc::format!("{}", e))?;
+                                let idx = bb.coll_op(CollOp::ListGet, &[range, i]);
+                                let c1 = bb.bin(BO::Add, idx, one);
+                                let ch = bb.coll_op_ty(CollOp::Slice, &[recv, idx, c1], Ty::Str);
+                                let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                                let nx = bb.bin(BinOp::Add, cur, ch);
+                                bb.define(&oc, nx);
+                                let i2 = bb.bin(BO::Add, i, one);
+                                bb.define("__sstr_i", i2);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                    }
                     // Kotlin `"abc".substring(1..2)` / `substring(1 until 3)` / `slice(1..2)`:
                     // range argument selects a contiguous substring (inclusive end).
                     if av.len() == 1 && matches!(margs.first(), Some(Expr::Call(n, _)) if matches!(n.as_str(), "__range" | "__range_step" | "__down_to" | "__until")) {
@@ -10874,6 +10940,13 @@ fn emit_builtin_method(
                     if av.len() != 1 { return Ok(None); }
                     // `"ab".repeat(n)` — string repetition through the portable `*` operator.
                     return Ok(Some(b.bin(BO::Mul, recv, av[0])));
+                }
+                "orEmpty" if av.is_empty() && em.kotlin => {
+                    // Kotlin `String?.orEmpty()`: this value when non-null, "" when null/0.
+                    let z = b.const_i64(0);
+                    let isnull = b.bin(BO::Eq, recv, z);
+                    let empty = b.const_str("");
+                    return b.if_else_value(isnull, |_| Ok(empty), |_| Ok(recv)).map_err(|e| alloc::format!("{}", e)).map(Some);
                 }
                 "trimStart" | "trimEnd" if av.len() == 1 && em.kotlin && !matches!(margs.first(), Some(Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_))) => {
                     // Kotlin `s.trimStart(ch)` / `s.trimEnd(ch)`: strip repeated occurrences of a
@@ -15972,6 +16045,32 @@ fn emit_builtin_method(
                     // Kotlin `List.subList(from, to)`: view as slice (eager copy here).
                     return Ok(Some(b.coll_op(easy_lang_ir::CollOp::Slice, &[recv, av[0], av[1]])));
                 }
+                "slice" if em.kotlin && av.len() == 1 && matches!(margs.first(), Some(Expr::Call(n, _)) if n == "__range_step") => {
+                    let range = av[0];
+                    let rn = b.coll_op(CollOp::Len, &[range]);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let on = alloc::format!("__lsstr_o_{}", b.block_count());
+                    b.define(&on, out);
+                    b.define("__lsstr_i", z);
+                    let oc = on.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__lsstr_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, rn)) },
+                        |bb| {
+                            let i = bb.load("__lsstr_i").map_err(|e| alloc::format!("{}", e))?;
+                            let idx = bb.coll_op(CollOp::ListGet, &[range, i]);
+                            let x = bb.coll_op(CollOp::ListGet, &[recv, idx]);
+                            let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.builtin(B::Append, &[cur, x], Ty::Unit);
+                            bb.define(&oc, nx);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__lsstr_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                }
                 "slice" if em.kotlin && av.len() == 1 && matches!(margs.first(), Some(Expr::Call(n, _)) if matches!(n.as_str(), "__range" | "__range_step" | "__down_to" | "__until")) => {
                     // Kotlin `xs.slice(1..2)`: range argument selects a contiguous slice.
                     let range = emit_expr(em, b, &margs[0])?;
@@ -16983,6 +17082,43 @@ fn emit_builtin_method(
                             bb.define(&onc, nx);
                             let i1 = bb.bin(BO::Add, i, one);
                             bb.define("__mm_i", i1);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "flatMap" if av.len() == 1 && em.kotlin => {
+                    // Kotlin `Map.flatMap { entry -> list }` / `flatMap { (k, v) -> ... }`:
+                    // concatenate every entry's mapped list (entries passed as `[key, value]`).
+                    let f = av[0];
+                    let ks = b.builtin(B::Keys, &[recv], Ty::Unit);
+                    let n = b.coll_op(CollOp::Len, &[ks]);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let kn = alloc::format!("__mfm_k_{}", b.block_count());
+                    let mn = alloc::format!("__mfm_m_{}", b.block_count());
+                    let on = alloc::format!("__mfm_o_{}", b.block_count());
+                    b.define(&kn, ks);
+                    b.define(&mn, recv);
+                    b.define(&on, out);
+                    b.define("__mfm_i", zero);
+                    let knc = kn.clone(); let mnc = mn.clone(); let onc = on.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__mfm_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__mfm_i").map_err(|e| alloc::format!("{}", e))?;
+                            let kv = bb.load(&knc).map_err(|e| alloc::format!("{}", e))?;
+                            let k = bb.coll_op(CollOp::ListGet, &[kv, i]);
+                            let mv = bb.load(&mnc).map_err(|e| alloc::format!("{}", e))?;
+                            let v = bb.coll_op(CollOp::DictGet, &[mv, k]);
+                            let pair = bb.coll_op(CollOp::NewList, &[k, v]);
+                            let sub = bb.call_ind(f, pair);
+                            let cur = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                            let joined = bb.coll_op(CollOp::Concat, &[cur, sub]);
+                            bb.define(&onc, joined);
+                            let i1 = bb.bin(BO::Add, i, one);
+                            bb.define("__mfm_i", i1);
                             Ok(())
                         },
                     ).map_err(|e| alloc::format!("{}", e))?;
@@ -24351,6 +24487,20 @@ fn is_kt_regex(em: &Emitter, e: &Expr) -> bool {
     }
 }
 
+/// Is `e` a Kotlin regex match expression? Either a method on a Regex value
+/// (`regex.find(text)` / `regex.findAll(text)` / `matchEntire` / `matchAt`) or the String-receiver
+/// overloads with a Regex argument (`"text".find(Regex(...))` / `findAll`), or a variable known to
+/// hold a match.
+fn is_kt_match_expr(em: &Emitter, e: &Expr) -> bool {
+    match e {
+        Expr::Method(r, m, a) => matches!(m.as_str(), "matchEntire" | "matchAt")
+            || ((m == "find" || m == "findAll")
+                && (is_kt_regex(em, r) || a.first().map(|x| is_kt_regex(em, x)).unwrap_or(false))),
+        Expr::Var(v) => em.kt_match_vars.borrow().contains(v),
+        _ => false,
+    }
+}
+
 /// Is `e` a Kotlin atomic box (`AtomicInteger(..)`, `atomic(..)`, or a var holding one)?
 fn is_kotlin_atomic(em: &Emitter, e: &Expr) -> bool {
     match e {
@@ -24701,7 +24851,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 } else if rs && !ls {
                     lv = if jamo_dyn_str_expr(em, l) { b.as_str(lv) } else if em.host_jvm { jvm_value_of(b, lv) } else { b.builtin(easy_lang_ir::B::Str, &[lv], Ty::Str) };
                 } else if em.kotlin && !ls && !rs
-                    && (matches!(&**l, Expr::Field(..)) || matches!(&**r, Expr::Field(..)))
+                    && (matches!(&**l, Expr::Field(..) | Expr::Index(..)) || matches!(&**r, Expr::Field(..) | Expr::Index(..)))
                 {
                     // Kotlin `Pair("a", 1).first + Pair("a", 1).second` / entry `it.key + it.value`:
                     // the static operand types are unknown (pair field reads), so decide at
@@ -33846,7 +33996,8 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     // or a variable known to hold a match)?
                     let is_match_expr = |e: &Expr| -> bool {
                         match e {
-                            Expr::Method(r, m, _) => matches!(m.as_str(), "matchEntire" | "matchAt") || ((m == "find" || m == "findAll") && is_kt_regex(em, r)),
+                            Expr::Method(r, m, a) => matches!(m.as_str(), "matchEntire" | "matchAt")
+                                || ((m == "find" || m == "findAll") && (is_kt_regex(em, r) || a.first().map(|x| is_kt_regex(em, x)).unwrap_or(false))),
                             Expr::Var(v) => em.kt_match_vars.borrow().contains(v),
                             _ => false,
                         }
@@ -33957,8 +34108,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                             if let Stmt::Return(Expr::Field(b3, fld3)) = &body3[0] {
                                 // Don't hijack MatchResult `.value` / `.first` on `regex.find()?.value`
                                 // (handled by the match-result branch below).
-                                let is_match_base = matches!(&args[0], Expr::Method(r, m, _) if matches!(m.as_str(), "matchEntire" | "matchAt") || ((m == "find" || m == "findAll") && is_kt_regex(em, r)))
-                                    || matches!(&args[0], Expr::Var(v) if em.kt_match_vars.borrow().contains(v));
+                                let is_match_base = is_kt_match_expr(em, &args[0]);
                                 if !is_match_base && matches!(fld3.as_str(), "key" | "value" | "first" | "second")
                                     && matches!(&**b3, Expr::Var(v) if v == &ps3[0])
                                 {
@@ -33978,8 +34128,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                             }
                         }
                     }
-                    let is_match_recv = matches!(&args[0], Expr::Method(r, m, _) if matches!(m.as_str(), "matchEntire" | "matchAt") || (m == "find" && is_kt_regex(em, r)))
-                        || matches!(&args[0], Expr::Var(v) if em.kt_match_vars.borrow().contains(v));
+                    let is_match_recv = is_kt_match_expr(em, &args[0]);
                     if is_match_recv {
                         // The safe-call lambda is usually already lifted to a `ClosureRef` by the
                         // lambda-lifting pass; resolve its body from the lifted function.
@@ -37454,6 +37603,45 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
             if em.kotlin {
                 match mname.as_str() {
+                    // Kotlin `Map.flatMap { entry -> list }`: concatenate each entry's mapped
+                    // list (entries passed as `[key, value]`). Must run before the flow/list
+                    // flatMap fallback, which would treat the map as a list of pairs.
+                    "flatMap" if margs.len() == 1 && matches!(recv_kind_of(em, recv), RecvKind::Dict) => {
+                        let rv = emit_expr(em, b, recv)?;
+                        let f = emit_expr(em, b, &margs[0])?;
+                        let ks = b.builtin(easy_lang_ir::B::Keys, &[rv], Ty::Unit);
+                        let n = b.coll_op(easy_lang_ir::CollOp::Len, &[ks]);
+                        let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                        let zero = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        let kn = alloc::format!("__mfm_k_{}", b.block_count());
+                        let mn = alloc::format!("__mfm_m_{}", b.block_count());
+                        let on = alloc::format!("__mfm_o_{}", b.block_count());
+                        b.define(&kn, ks);
+                        b.define(&mn, rv);
+                        b.define(&on, out);
+                        b.define("__mfm_i", zero);
+                        let knc = kn.clone(); let mnc = mn.clone(); let onc = on.clone();
+                        b.while_loop(
+                            |bb| { let i = bb.load("__mfm_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(easy_lang_ir::BinOp::Lt, i, n)) },
+                            |bb| {
+                                let i = bb.load("__mfm_i").map_err(|e| alloc::format!("{}", e))?;
+                                let kv = bb.load(&knc).map_err(|e| alloc::format!("{}", e))?;
+                                let k = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[kv, i]);
+                                let mv = bb.load(&mnc).map_err(|e| alloc::format!("{}", e))?;
+                                let v = bb.coll_op(easy_lang_ir::CollOp::DictGet, &[mv, k]);
+                                let pair = bb.coll_op(easy_lang_ir::CollOp::NewList, &[k, v]);
+                                let sub = bb.call_ind(f, pair);
+                                let cur = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                                let joined = bb.coll_op(easy_lang_ir::CollOp::Concat, &[cur, sub]);
+                                bb.define(&onc, joined);
+                                let i1 = bb.bin(easy_lang_ir::BinOp::Add, i, one);
+                                bb.define("__mfm_i", i1);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(b.load(&on).map_err(|e| alloc::format!("{}", e))?);
+                    }
                     // Kotlin `(1..10).step(3)`: sparse range -> pick every n-th element.
                     "step" if margs.len() == 1 => {
                         let rv = emit_expr(em, b, recv)?;
@@ -37532,6 +37720,18 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         let res = b.if_else_value(is_dig, |_| Ok(d), |_| Ok(with_u)).map_err(|e| alloc::format!("{}", e))?;
                         let _ = margs;
                         return Ok(res);
+                    }
+                    // Kotlin `"text".find(Regex(...))` / `"text".findAll(Regex(...))`: the String is
+                    // the input text and the Regex is the pattern.
+                    "find" if margs.len() == 1 && is_kt_regex(em, &margs[0]) => {
+                        let text = emit_expr(em, b, recv)?;
+                        let re = emit_expr(em, b, &margs[0])?;
+                        return Ok(b.builtin(easy_lang_ir::B::RegexFirstMatch, &[text, re], Ty::Unit));
+                    }
+                    "findAll" if margs.len() == 1 && is_kt_regex(em, &margs[0]) => {
+                        let text = emit_expr(em, b, recv)?;
+                        let re = emit_expr(em, b, &margs[0])?;
+                        return Ok(b.builtin(easy_lang_ir::B::RegexAllMatches, &[text, re], Ty::Unit));
                     }
                     // Kotlin Regex API on a `[pattern, cs, ml, da, un]` regex value.
                     "find" if margs.len() == 1 && is_kt_regex(em, recv) => {
@@ -39231,6 +39431,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             let kind = recv_kind_of(em, recv);
             // Kotlin nullable-string helpers `s.isNullOrEmpty()` / `s.isNullOrBlank()` (receiver
             // is `String?`, a 0 value when null).
+            if em.kotlin && mname == "orEmpty" && margs.is_empty() {
+                // Kotlin `s.orEmpty()` on a nullable String (0/null when absent).
+                let rv = emit_expr(em, b, recv)?;
+                let z = b.const_i64(0);
+                let isnull = b.bin(BinOp::Eq, rv, z);
+                let empty = b.const_str("");
+                return b.if_else_value(isnull, |_| Ok(empty), |_| Ok(rv)).map_err(|e| alloc::format!("{}", e));
+            }
             if em.kotlin && matches!(mname.as_str(), "isNullOrEmpty" | "isNullOrBlank") && margs.is_empty() {
                 let rv = emit_expr(em, b, recv)?;
                 let z = b.const_i64(0);
@@ -39607,6 +39815,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 c.extend(margs.iter().cloned());
                 return emit_expr(em, b, &Expr::Call(mname.clone(), c));
             }
+            // Kotlin Map.flatMap { entry -> list } must run against the Dict receiver kind
+            // (concatenating each entry's mapped list); the generic Call path treats the map as
+            // a list of pairs. Route it to the Dict builtin before the generic HOF dispatch.
+            if em.kotlin && mname == "flatMap" && margs.len() == 1 && matches!(recv_kind_of(em, recv), RecvKind::Dict) {
+                let rv = emit_expr(em, b, recv)?;
+                let mut av = Vec::new();
+                for a in margs { av.push(emit_expr(em, b, a)?); }
+                if let Some(v) = emit_builtin_method(em, b, RecvKind::Dict, mname, rv, recv, &av, margs)? { return Ok(v); }
+            }
             // Kotlin/Dart scope + HOF methods with lambda arguments that need the receiver as an
             // argument (sumOf/forEachIndexed/let/run/apply/also): route through the Call handler.
             if (em.kotlin || em.dart) && matches!(mname.as_str(), "sumOf" | "forEachIndexed" | "let" | "run" | "apply" | "also" | "takeIf" | "takeUnless" | "ifEmpty" | "ifBlank") {
@@ -39673,7 +39890,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if em.kotlin {
                 if let Expr::Field(gb, gf) = &**a {
                     if gf == "groups" {
-                        let is_match = matches!(&**gb, Expr::Method(r, m, _) if matches!(m.as_str(), "matchEntire" | "matchAt") || ((m == "find" || m == "findAll") && is_kt_regex(em, r)))
+                        let is_match = is_kt_match_expr(em, &**gb)
                             || matches!(&**gb, Expr::Var(v) if em.kt_match_vars.borrow().contains(v));
                         if is_match {
                             let match_e: &Expr = match &**gb { Expr::Field(b2, _) => b2, _ => gb };
@@ -40349,7 +40566,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     if let Expr::Index(gb, _) = &**a {
                         if let Expr::Field(b2, f2) = &**gb {
                             if f2 == "groups" {
-                                let is_match = matches!(&**b2, Expr::Method(r, m, _) if matches!(m.as_str(), "matchEntire" | "matchAt") || ((m == "find" || m == "findAll") && is_kt_regex(em, r)))
+                                let is_match = is_kt_match_expr(em, &**b2)
                                     || matches!(&**b2, Expr::Var(v) if em.kt_match_vars.borrow().contains(v));
                                 if is_match {
                                     return emit_expr(em, b, a);
@@ -40360,7 +40577,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 }
                 // Kotlin `MatchResult.start` / `.end` / `.range` on a match value.
                 if matches!(fname.as_str(), "start" | "end" | "range") {
-                    let is_match_like = matches!(&**a, Expr::Method(r, m, _) if matches!(m.as_str(), "matchEntire" | "matchAt") || ((m == "find" || m == "findAll") && is_kt_regex(em, r)))
+                    let is_match_like = is_kt_match_expr(em, &**a)
                         || matches!(&**a, Expr::Var(v) if em.kt_match_vars.borrow().contains(v));
                     if is_match_like {
                         let rv = emit_expr(em, b, a)?;
@@ -40378,7 +40595,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 // Kotlin `MatchResult.value` (group 0) / `.groupValues` (all groups as a list).
                 if fname == "value" && !is_kotlin_lazy(em, a) {
                     // Only for a regex match value: the match is a list whose element 0 is a string.
-                    let is_match_like = matches!(&**a, Expr::Method(r, m, _) if matches!(m.as_str(), "matchEntire" | "matchAt") || ((m == "find" || m == "findAll") && is_kt_regex(em, r)))
+                    let is_match_like = is_kt_match_expr(em, &**a)
                         || matches!(&**a, Expr::Var(v) if em.kt_match_vars.borrow().contains(v));
                     if is_match_like {
                         let rv = emit_expr(em, b, a)?;
@@ -40387,7 +40604,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     }
                 }
                 if fname == "groupValues" {
-                    let is_match_like = matches!(&**a, Expr::Method(r, m, _) if matches!(m.as_str(), "matchEntire" | "matchAt") || ((m == "find" || m == "findAll") && is_kt_regex(em, r)))
+                    let is_match_like = is_kt_match_expr(em, &**a)
                         || matches!(&**a, Expr::Var(v) if em.kt_match_vars.borrow().contains(v));
                     if is_match_like {
                         // groups 0..=groupCount -> list of strings (the trailing start/end/count/names
