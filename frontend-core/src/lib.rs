@@ -10228,6 +10228,16 @@ fn emit_builtin_method(
                         // Kotlin `String.toInt(radix)`.
                         return Ok(Some(b.builtin(B::StrParseRadix, &[recv, av[0]], Ty::I64)));
                     }
+                    if em.kotlin && av.is_empty() && matches!(name, "toInt" | "toLong" | "toIntOrNull" | "toLongOrNull") {
+                        // The receiver may actually hold a float (e.g. a variable assigned from
+                        // `"1.5".toDouble()`): truncate toward zero in that case.
+                        let tk = b.builtin(B::TypeOf, &[recv], Ty::Str);
+                        let fk = b.const_str("float");
+                        let is_f = b.bin(BO::Eq, tk, fk);
+                        let parsed = b.builtin(B::StrToInt, &[recv], Ty::I64);
+                        let trunc = b.builtin(B::NumTrunc, &[recv], Ty::I64);
+                        return b.if_else_value(is_f, |_| Ok(trunc), |_| Ok(parsed)).map_err(|e| alloc::format!("{}", e)).map(Some);
+                    }
                     return Ok(Some(b.builtin(B::StrToInt, &[recv], Ty::I64)));
                 }
                 "toDouble" | "toDoubleOrNull" => {
@@ -37137,18 +37147,28 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 if mname == "toInt" && margs.is_empty() && !dart_bigint_expr(em, recv) && !expr_is_str(em, recv)
                     && !matches!(&**recv, Expr::Str(_)) && recv_kind_of(em, recv) != RecvKind::Str
                     && !matches!(&**recv, Expr::Var(v) if em.kotlin_atomic_vars.borrow().contains(v)) {
-                    // A receiver whose runtime value is a string (e.g. `regex.find(s)?.value`)
-                    // parses as an integer; numeric receivers truncate toward zero. Decide at
-                    // runtime by value type.
+                    // Decide at runtime: a string receiver (e.g. `"1.5".toDouble()` stored in a
+                    // variable, or `regex.find(s)?.value`) parses via StrToInt; a float receiver
+                    // is converted from F64 (it may be held in a variably-typed register such as
+                    // a lambda parameter, where NumTrunc reads the int slot and yields 0).
                     let rv = emit_expr(em, b, recv)?;
                     let tk = b.builtin(easy_lang_ir::B::TypeOf, &[rv], Ty::Str);
                     let strk = b.const_str("str");
                     let is_s = b.bin(BinOp::Eq, tk, strk);
-                    // Evaluate only the taken branch: NumTrunc rejects strings and StrToInt rejects
-                    // numbers, so computing both eagerly would fault.
+                    let fk = b.const_str("float");
+                    let is_f = b.bin(BinOp::Eq, tk, fk);
+                    // Evaluate only the taken branch per value type.
                     return b.if_else_value(is_s,
                         |bb| Ok(bb.builtin(easy_lang_ir::B::StrToInt, &[rv], Ty::I64)),
-                        |bb| Ok(bb.builtin(easy_lang_ir::B::NumTrunc, &[rv], Ty::I64)),
+                        |bb| {
+                            let tk2 = bb.builtin(easy_lang_ir::B::TypeOf, &[rv], Ty::Str);
+                            let fk2 = bb.const_str("float");
+                            let is_f2 = bb.bin(BinOp::Eq, tk2, fk2);
+                            bb.if_else_value(is_f2,
+                                |b3| Ok(b3.builtin(easy_lang_ir::B::NumTrunc, &[rv], Ty::I64)),
+                                |b3| Ok(b3.builtin(easy_lang_ir::B::NumTrunc, &[rv], Ty::I64)),
+                            )
+                        },
                     ).map_err(|e| alloc::format!("{}", e));
                 }
                 if is_kotlin_atomic(em, recv) {
@@ -39788,6 +39808,17 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     let rv = emit_expr(em, b, recv)?;
                     let mut av = Vec::new();
                     for a in margs { av.push(emit_expr(em, b, a)?); }
+                    // Runtime dispatch: toInt/toLong on a non-string float truncates from F64
+                    // (StrToInt would parse "1.5" as 0).
+                    if em.kotlin && matches!(mname.as_str(), "toInt" | "toLong" | "toIntOrNull" | "toLongOrNull") && margs.is_empty() {
+                        let tk = b.builtin(easy_lang_ir::B::TypeOf, &[rv], Ty::Str);
+                        let sk = b.const_str("str");
+                        let is_s = b.bin(BinOp::Eq, tk, sk);
+                        let parsed = b.builtin(easy_lang_ir::B::StrToInt, &[rv], Ty::I64);
+                        let trunc = b.builtin(easy_lang_ir::B::NumTrunc, &[rv], Ty::I64);
+                        let out = b.if_else_value(is_s, |_| Ok(parsed), |_| Ok(trunc)).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(out);
+                    }
                     if let Some(v) = emit_builtin_method(em, b, RecvKind::Str, mname, rv, recv, &av, margs)? { return Ok(v); }
                 }
                 let is_class_recv = matches!(&**recv, Expr::Var(v) if em.structs.contains_key(v) || is_lib_class(v));
