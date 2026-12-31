@@ -4309,12 +4309,12 @@ impl P {
             cond = Expr::Call(alloc::string::String::from("Pair"), alloc::vec![cond, v]);
         }
         // Elvis `a ?: b` (Kotlin) / null-coalescing `a ?? b` (Dart): if a is "null" (0) use b.
+        // Lowered to a dedicated `__elvis(a, b)` so the fallback arm is only evaluated lazily
+        // (eager `__ternary` select would re-run side-effecting receivers like removeLastOrNull()).
         if self.at_op("?:") || self.at_op("??") {
             self.i += 1;
             let b = self.expr()?;
-            let z = Expr::Int(0);
-            let is_null = Expr::Bin(BinOp::Eq, Box::new(cond.clone()), Box::new(z));
-            return Ok(Expr::Call(alloc::string::String::from("__ternary"), alloc::vec![is_null, b, cond]));
+            return Ok(Expr::Call(alloc::string::String::from("__elvis"), alloc::vec![cond, b]));
         }
         if self.at_op("?") {
             self.i += 1;
