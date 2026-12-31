@@ -3365,25 +3365,41 @@ fn rewrite_dict_map_lambdas_expr(em: &Emitter, e: &mut Expr, map_vars: &alloc::c
             // `m.entries.map { e -> "${e.key}=${e.value}" }` / `m.toList().map { it.first }`:
             // the lambda parameter is a `[key, value]` pair; rewrite `.key`/`.value`/`.first`/
             // `.second` reads into positional reads.
-            let entries_like = matches!(&**r, Expr::Field(base, f) if f == "entries" && is_map_recv(em, base, map_vars))
-                || matches!(&**r, Expr::Method(base, mm, _) if mm == "toList" && is_map_recv(em, base, map_vars));
-            if entries_like && (m == "map" || m == "filter" || m == "forEach" || m == "onEach" || m == "sumOf" || m == "count" || m == "any" || m == "all" || m == "fold" || m == "associate" || m == "associateBy" || m == "groupBy" || m == "partition" || m == "find" || m == "firstOrNull" || m == "lastOrNull") && a.len() >= 1 {
-                // Rewrite every lambda argument (associateBy(key, value) has two).
-                for arg in a.iter_mut() {
-                    match arg {
-                        Expr::Lambda(ps, body) => {
-                            if let Some(p) = ps.first().cloned() {
-                                for st in body.iter_mut() { rewrite_entry_field_reads_stmt(st, &p); }
+            // `m.entries.map { it.key }`, `m.entries.sortedBy { it.value }.map { it.key }`,
+            // `m.toList().map { it.first }`: walk the receiver chain to find a map `.entries` or
+            // `map.toList()` base, so the lambda parameter is known to be a `[key, value]` pair.
+            fn entries_chain(em: &Emitter, e: &Expr, map_vars: &alloc::collections::BTreeSet<String>) -> bool {
+                match e {
+                    Expr::Field(base, f) if f == "entries" => is_map_recv(em, base, map_vars),
+                    Expr::Method(base, mm, _) if matches!(mm.as_str(), "toList" | "sorted" | "sortedBy" | "sortedByDescending" | "sortedWith" | "sortedDescending" | "sortedDescending" | "filter" | "filterNot" | "reversed" | "distinct" | "take" | "drop" | "takeLast" | "dropLast") => entries_chain(em, base, map_vars),
+                    Expr::Method(base, mm, _) if mm == "toList" => is_map_recv(em, base, map_vars),
+                    _ => false,
+                }
+            }
+            let entries_like = entries_chain(em, r, map_vars);
+            if entries_like && (m == "map" || m == "filter" || m == "forEach" || m == "onEach" || m == "sumOf" || m == "count" || m == "any" || m == "all" || m == "fold" || m == "associate" || m == "associateBy" || m == "groupBy" || m == "partition" || m == "find" || m == "firstOrNull" || m == "lastOrNull" || m == "sortedBy" || m == "sortedByDescending" || m == "sortedWith" || m == "maxByOrNull" || m == "minByOrNull" || m == "sortBy" || m == "sortByDescending" || m == "sumBy" || m == "maxOf" || m == "minOf") && a.len() >= 1 {
+                // Rewrite every lambda argument (associateBy(key, value) has two), including
+                // lambdas nested inside comparator builders (`sortedWith(compareBy { it.value })`).
+                fn rw_lambdas(args: &mut [Expr]) {
+                    for arg in args.iter_mut() {
+                        match arg {
+                            Expr::Lambda(ps, body) => {
+                                if let Some(p) = ps.first().cloned() {
+                                    for st in body.iter_mut() { rewrite_entry_field_reads_stmt(st, &p); }
+                                }
                             }
-                        }
-                        Expr::NamedLambda(_, ps, body) => {
-                            if let Some(p) = ps.first().cloned() {
-                                for st in body.iter_mut() { rewrite_entry_field_reads_stmt(st, &p); }
+                            Expr::NamedLambda(_, ps, body) => {
+                                if let Some(p) = ps.first().cloned() {
+                                    for st in body.iter_mut() { rewrite_entry_field_reads_stmt(st, &p); }
+                                }
                             }
+                            Expr::Call(n2, a2) if matches!(n2.as_str(), "compareBy" | "compareByDescending" | "__cmp_chain" | "thenBy" | "thenByDescending") => rw_lambdas(a2),
+                            Expr::Method(_, m2, a2) if matches!(m2.as_str(), "thenBy" | "thenByDescending") => rw_lambdas(a2),
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
+                rw_lambdas(a);
             }
             if (m == "map" || m == "filter" || m == "filterNot" || m == "any" || m == "all" || m == "none" || m == "forEach" || m == "count" || m == "removeIf" || m == "replaceAll") && a.len() == 1 && is_map_recv(em, r, map_vars) {
                 match &mut a[0] {
@@ -6326,7 +6342,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
         },
         Expr::Field(_, f) => match f.as_str() {
             "instanceMembers" => RecvKind::Dict,
-            "keys" | "values" | "reversed" | "entries" => RecvKind::List,
+            "keys" | "values" | "reversed" | "entries" | "range" => RecvKind::List,
             "runes" | "codeUnits" if em.dart => RecvKind::List,
             "stdout" | "stderr" => RecvKind::Str,
             _ => RecvKind::Unknown,
@@ -6368,7 +6384,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             | "reversed" | "toList" | "toSet" | "where" | "every" | "any" | "count" | "fold" | "joinToString"
             | "first" | "last" | "take" | "drop" | "skip" | "sublist" | "firstWhere" | "addAll" | "clear" | "distinct" | "OrderBy" | "orderBy" | "sortedBy" | "OrderByDescending" | "orderByDescending"
             | "sortedDescending" | "takeLast" | "lastIndexOf" | "removeAt" | "filterNot" | "takeWhile" | "dropWhile" | "skipWhile" | "indexWhere"
-            | "sortBy" | "sortByDescending" | "sortWith" | "retainAll"
+            | "sortBy" | "sortByDescending" | "sortWith" | "sortDescending" | "replaceAll" | "contentToString" | "retainAll"
             | "split" | "Split" | "splitlines" | "toSet" | "toList" | "reversed"
             | "Where" | "Select" | "Sum" | "First" | "Last" | "Count" | "Any" | "All" | "Aggregate" | "aggregate" | "Fold" | "fold"
             | "Reverse" | "SelectMany" | "GroupBy" | "Join" | "TakeWhile" | "SkipWhile" | "ToList" | "OrderBy" | "OrderByDescending" | "DistinctBy" | "Distinct" | "FirstOrDefault" | "LastOrDefault" | "ToArray"
@@ -6378,7 +6394,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             | "firstOrNull" | "lastOrNull" | "flatMapConcat" | "flatMapMerge" | "zip" | "chunked" | "scan" | "runningFold" | "sortedByDescending" | "maxOrNull" | "minOrNull" | "maxOfOrNull" | "minOfOrNull" | "maxBy" | "minBy" | "flatMapIndexed" | "windowed"
             | "collectIndexed" | "collect" | "emptyFlow" | "reduce" | "catch" | "flowOn" | "conflate"
             | "firstOrNull" | "toMutableList" | "toTypedArray" | "deferred" | "expand" | "dropLast" | "zipWithNext" | "runningReduce" | "indexOfFirst" | "indexOfLast" | "foldIndexed" | "reduceIndexed" | "partition" | "takeLastWhile" | "dropLastWhile" | "getOrNull" | "getOrElse" | "toMutableList" | "toTypedArray" | "elementAtOrNull" | "filterNotNull" | "mapNotNull"
-            | "removeFirstOrNull" | "removeLastOrNull" | "flatten" | "asSequence" | "sequenceOf" | "toCharArray" | "withIndex" | "toList" | "toMutableList" => RecvKind::List,
+            | "removeFirstOrNull" | "removeLastOrNull" | "flatten" | "asSequence" | "sequenceOf" | "toCharArray" | "toIntArray" | "toLongArray" | "toDoubleArray" | "toFloatArray" | "toBooleanArray" | "toTypedArray" | "withIndex" | "toList" | "toMutableList" => RecvKind::List,
             _ => RecvKind::Unknown,
         },
         _ => RecvKind::Unknown,
@@ -12443,6 +12459,13 @@ fn emit_builtin_method(
                     }
                     return Ok(None);
                 }
+                "sortDescending" if av.is_empty() && em.kotlin => {
+                    // Kotlin `MutableList.sortDescending()`: in-place descending sort, rebind receiver.
+                    let sorted = b.builtin(B::Sorted, &[recv], Ty::Unit);
+                    let rev = b.builtin(B::Reversed, &[sorted], Ty::Unit);
+                    if let Expr::Var(vn) = recv_expr { b.define(vn, rev); }
+                    return Ok(Some(rev));
+                }
                 "sortWith" if av.len() == 1 && em.kotlin => {
                     // Kotlin `MutableList.sortWith(comparator)`: in-place variant of sortedWith.
                     let sorted = emit_builtin_method(em, b, RecvKind::List, "sortedWith", recv, recv_expr, av, margs)?;
@@ -12560,6 +12583,63 @@ fn emit_builtin_method(
                     let sorted = b.builtin(B::Sorted, &[recv], Ty::Unit);
                     if let Expr::Var(v) = recv_expr { b.define(v, sorted); }
                     return Ok(Some(sorted));
+                }
+                "binarySearch" if em.kotlin && (av.len() == 2 || (av.len() == 1 && matches!(margs.first(), Some(Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..)))) ) => {
+                    // Kotlin `xs.binarySearch { it.compareTo(key) }` / `binarySearch(key) { cmp }`:
+                    // comparator returns negative/zero/positive for (element, key).
+                    let (key, f) = if av.len() == 2 && matches!(margs.last(), Some(Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..))) {
+                        (av[0], av[1])
+                    } else {
+                        (b.const_i64(0), av[0])
+                    };
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let lo = alloc::format!("__bsc_lo_{}", b.block_count());
+                    let hi = alloc::format!("__bsc_hi_{}", b.block_count());
+                    let resn = alloc::format!("__bsc_res_{}", b.block_count());
+                    b.define(&lo, z);
+                    let hi0 = b.bin(BO::Sub, n, one);
+                    b.define(&hi, hi0);
+                    let res0 = b.bin(BO::Sub, z, one);
+                    b.define(&resn, res0);
+                    let loc = lo.clone(); let hic = hi.clone(); let rc = resn.clone();
+                    b.while_loop(
+                        |bb| { let l = bb.load(&loc).map_err(|e| alloc::format!("{}", e))?; let h = bb.load(&hic).map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Le, l, h)) },
+                        |bb| {
+                            let l = bb.load(&loc).map_err(|e| alloc::format!("{}", e))?;
+                            let h = bb.load(&hic).map_err(|e| alloc::format!("{}", e))?;
+                            let two = bb.const_i64(2);
+                            let sum = bb.bin(BO::Add, l, h);
+                            let mid = bb.bin(BO::Div, sum, two);
+                            let x = bb.coll_op(CollOp::ListGet, &[recv, mid]);
+                            let c = bb.call_ind2(f, x, key);
+                            let zz = bb.const_i64(0);
+                            let eq = bb.bin(BO::Eq, c, zz);
+                            let lt = bb.bin(BO::Lt, c, zz);
+                            let o = bb.const_i64(1);
+                            let mid1 = bb.bin(BO::Add, mid, o);
+                            let midm = bb.bin(BO::Sub, mid, o);
+                            let h_plus = bb.bin(BO::Add, h, o);
+                            let l_minus = bb.bin(BO::Sub, l, o);
+                            let l1 = bb.if_else_value(eq, |_| Ok(h_plus), |bb2| Ok(bb2.if_else_value(lt, |_| Ok(mid1), |_| Ok(l)).map_err(|e| alloc::format!("{}", e))?)).map_err(|e| alloc::format!("{}", e))?;
+                            let h1 = bb.if_else_value(eq, |_| Ok(l_minus), |bb2| Ok(bb2.if_else_value(lt, |_| Ok(h), |_| Ok(midm)).map_err(|e| alloc::format!("{}", e))?)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&loc, l1);
+                            bb.define(&hic, h1);
+                            let old = bb.load(&rc).map_err(|e| alloc::format!("{}", e))?;
+                            let nr = bb.if_else_value(eq, |_| Ok(mid), |_| Ok(old)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&rc, nr);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let found = b.load(&resn).map_err(|e| alloc::format!("{}", e))?;
+                    let zero = b.const_i64(0);
+                    let neg = b.bin(BO::Lt, found, zero);
+                    let lo_v = b.load(&lo).map_err(|e| alloc::format!("{}", e))?;
+                    let one2 = b.const_i64(1);
+                    let neg_lo = b.bin(BO::Sub, zero, lo_v);
+                    let ins = b.bin(BO::Sub, neg_lo, one2);
+                    return Ok(Some(b.if_else_value(neg, |_| Ok(ins), |_| Ok(found)).map_err(|e| alloc::format!("{}", e))?));
                 }
                 "binarySearch" if av.len() == 1 && em.kotlin => {
                     // Kotlin `xs.binarySearch(x)` (sorted list): index of x, or -(insertionPoint) - 1.
@@ -13347,6 +13427,36 @@ fn emit_builtin_method(
                     let yv = b.load(&yn).map_err(|e| alloc::format!("{}", e))?;
                     let nv = b.load(&nn).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(b.coll_op(CollOp::NewList, &[yv, nv])));
+                }
+                "replaceAll" if av.len() == 1 && em.kotlin && !matches!(recv_kind_of(em, recv_expr), RecvKind::Dict) => {
+                    // Kotlin `MutableList.replaceAll { f }`: replace every element with f(element).
+                    let f = av[0];
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let rn = alloc::format!("__lra_r_{}", b.block_count());
+                    let on = alloc::format!("__lra_o_{}", b.block_count());
+                    b.define(&rn, recv); b.define(&on, out); b.define("__lra_i", z);
+                    let rnc = rn.clone(); let onc = on.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__lra_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__lra_i").map_err(|e| alloc::format!("{}", e))?;
+                            let src = bb.load(&rnc).map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[src, i]);
+                            let r = bb.call_ind(f, x);
+                            let cur = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.builtin(B::Append, &[cur, r], Ty::Unit);
+                            bb.define(&onc, nx);
+                            let i1 = bb.bin(BO::Add, i, one);
+                            bb.define("__lra_i", i1);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let res = b.load(&on).map_err(|e| alloc::format!("{}", e))?;
+                    if let Expr::Var(v) = recv_expr { b.define(v, res); }
+                    return Ok(Some(res));
                 }
                 "removeIf" | "removeAll" if av.len() == 1 && em.kotlin => {
                     // Kotlin `MutableList.removeIf { pred }` (and `removeAll(pred)`): drop matches.
@@ -31261,10 +31371,40 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     // `x.run { length }` refer to the receiver through `this` / bare members).
                     let prev_this = b.load("this").ok();
                     b.define("this", rv);
+                    // Give the bound `this` the receiver's declared class/kind so host-dispatched
+                    // methods (`with(sb) { append("x") }` on a StringBuilder variable) resolve to
+                    // the right class (JVM StringBuilder.append, etc.).
+                    let prev_this_cls = if let Expr::Var(v0) = &args[0] {
+                        let c = em.var_types.borrow().get(v0).cloned();
+                        if let Some(c) = &c { em.var_types.borrow_mut().insert(String::from("this"), c.clone()); }
+                        c
+                    } else { None };
+                    let prev_this_kind = if let Expr::Var(v0) = &args[0] {
+                        let k = em.var_kinds.borrow().get(v0).copied();
+                        if let Some(k) = k { em.var_kinds.borrow_mut().insert(String::from("this"), k); }
+                        k
+                    } else {
+                        let old = em.var_kinds.borrow().get("this").copied();
+                        let k = recv_kind_of(em, &args[0]);
+                        if k != RecvKind::Unknown { em.var_kinds.borrow_mut().insert(String::from("this"), k); }
+                        old
+                    };
                     let inlined = strip_returns(run_stmts);
                     emit_block(em, b, &inlined)?;
                     let result = if let Some(e) = &last_ret { emit_expr(em, b, e)? } else { rv };
+                    // StringBuilder/Dict/List model: `with(sb) { append("x") }` rebinds `this`
+                    // through the append emitter, so propagate the updated value back to the
+                    // receiver variable (`sb`) — otherwise `sb` keeps the pre-scope value.
+                    if let Expr::Var(vn) = &args[0] {
+                        if let Ok(nt) = b.load("this") {
+                            b.define(vn, nt);
+                        }
+                    }
                     match prev_this { Some(p) => b.define("this", p), None => {} }
+                    if let Some(c) = prev_this_cls { em.var_types.borrow_mut().insert(String::from("this"), c); }
+                    else { em.var_types.borrow_mut().remove("this"); }
+                    if let Some(k) = prev_this_kind { em.var_kinds.borrow_mut().insert(String::from("this"), k); }
+                    else { em.var_kinds.borrow_mut().remove("this"); }
                     return Ok(result);
                 }
                 return Ok(rv);
@@ -32172,6 +32312,113 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 // MatchResult field on its bound parameter; emit the group access on the match
                 // value directly (a regex match value is a non-zero list, never "null").
                 if em.kotlin {
+                    // Helper: is `e` a MatchResult expression (`regex.find(..)`, `matchEntire`,
+                    // or a variable known to hold a match)?
+                    let is_match_expr = |e: &Expr| -> bool {
+                        match e {
+                            Expr::Method(r, m, _) => matches!(m.as_str(), "matchEntire" | "matchAt") || ((m == "find" || m == "findAll") && is_kt_regex(em, r)),
+                            Expr::Var(v) => em.kt_match_vars.borrow().contains(v),
+                            _ => false,
+                        }
+                    };
+                    // Resolve a safe-call lambda (possibly already lifted to a ClosureRef).
+                    let resolve_lam = |e: &Expr| -> Option<(Vec<String>, Vec<Stmt>)> {
+                        match e {
+                            Expr::Lambda(ps, body) => Some((ps.clone(), body.clone())),
+                            Expr::ClosureRef(fname, caps) if caps.is_empty() => {
+                                em.funcs.iter().find(|ff| &ff.name == fname && ff.params.len() == 1)
+                                    .map(|lf| (alloc::vec![lf.params[0].0.clone()], lf.body.clone()))
+                            }
+                            _ => None,
+                        }
+                    };
+                    let is_identity = |ps: &Vec<String>, body: &Vec<Stmt>| -> bool {
+                        ps.len() == 1 && body.len() == 1 && matches!(&body[0], Stmt::Return(Expr::Var(v)) if v == &ps[0])
+                    };
+                    let is_value_field = |ps: &Vec<String>, body: &Vec<Stmt>| -> bool {
+                        ps.len() == 1 && body.len() == 1 && matches!(&body[0], Stmt::Return(Expr::Field(b, f)) if f == "value" && matches!(&**b, Expr::Var(v) if v == &ps[0]))
+                    };
+                    // Normalize every safe-call shape of `groups` indexing to `(match_expr, key)`:
+                    //   m?.groups[i]?.value / m?.groups["name"]?.value / m?.groups?.get(i)?.value
+                    //   m.groups[i]?.value / m.groups["name"]?.value / find(...)?.groups[2]?.value
+                    if let Some((ps3, body3)) = resolve_lam(&args[1]) {
+                        if is_value_field(&ps3, &body3) || is_identity(&ps3, &body3) {
+                            // Unwrap a trailing `?.get(k)` safe call: `__safe(inner, λ __v -> __v.get(k))`.
+                            let mut cand: Expr = args[0].clone();
+                            let mut key_opt: Option<Expr> = None;
+                            if let Expr::Call(n2, a3) = &cand {
+                                if n2 == "__safe" && a3.len() == 2 {
+                                    if let Some((ps2, body2)) = resolve_lam(&a3[1]) {
+                                        if ps2.len() == 1 && body2.len() == 1 {
+                                            if let Stmt::Return(Expr::Method(r, m3, a4)) = &body2[0] {
+                                                if m3 == "get" && a4.len() == 1 && matches!(&**r, Expr::Var(v) if v == &ps2[0]) {
+                                                    key_opt = Some(a4[0].clone());
+                                                    cand = a3[0].clone();
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            // `m?.groups?.get(k)?.value`: cand is `__safe(m, λ groups)`, key from get.
+                            if let (Expr::Call(n4, a5), Some(key_e)) = (&cand, key_opt.clone()) {
+                                if n4 == "__safe" && a5.len() == 2 {
+                                    if let Some((ps5, body5)) = resolve_lam(&a5[1]) {
+                                        let groups_lam = ps5.len() == 1 && body5.len() == 1
+                                            && matches!(&body5[0], Stmt::Return(Expr::Field(b5, f5)) if f5 == "groups" && matches!(&**b5, Expr::Var(v) if v == &ps5[0]));
+                                        if groups_lam && is_match_expr(&a5[0]) {
+                                            let rv = emit_expr(em, b, &a5[0])?;
+                                            let z = b.const_i64(0);
+                                            let isnull = b.bin(BinOp::Eq, rv, z);
+                                            let kv = emit_expr(em, b, &key_e)?;
+                                            let named = matches!(&key_e, Expr::Str(_));
+                                            let g = if named {
+                                                b.builtin(easy_lang_ir::B::RegexNamedGroup, &[rv, kv], Ty::Unit)
+                                            } else {
+                                                b.builtin(easy_lang_ir::B::RegexMatchGroup, &[rv, kv], Ty::Unit)
+                                            };
+                                            return b.if_else_value(isnull, |_| Ok(z), |_| Ok(g)).map_err(|e| alloc::format!("{}", e));
+                                        }
+                                    }
+                                }
+                            }
+                            if let Expr::Index(gb, key) = &cand {
+                                if key_opt.is_none() { key_opt = Some((**key).clone()); }
+                                // Unwrap `groups` field, possibly through `__safe(m, λ __v -> __v.groups)`.
+                                let mut m_opt: Option<Expr> = None;
+                                match &**gb {
+                                    Expr::Field(b2, f2) if f2 == "groups" => m_opt = Some((**b2).clone()),
+                                    Expr::Call(n3, a4) if n3 == "__safe" && a4.len() == 2 => {
+                                        if let Some((ps4, body4)) = resolve_lam(&a4[1]) {
+                                            if ps4.len() == 1 && body4.len() == 1 {
+                                                if let Stmt::Return(Expr::Field(b4, f4)) = &body4[0] {
+                                                    if f4 == "groups" && matches!(&**b4, Expr::Var(v) if v == &ps4[0]) {
+                                                        m_opt = Some(a4[0].clone());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                if let (Some(mexpr), Some(key_e)) = (m_opt, key_opt) {
+                                    if is_match_expr(&mexpr) {
+                                        let rv = emit_expr(em, b, &mexpr)?;
+                                        let z = b.const_i64(0);
+                                        let isnull = b.bin(BinOp::Eq, rv, z);
+                                        let kv = emit_expr(em, b, &key_e)?;
+                                        let named = matches!(&key_e, Expr::Str(_));
+                                        let g = if named {
+                                            b.builtin(easy_lang_ir::B::RegexNamedGroup, &[rv, kv], Ty::Unit)
+                                        } else {
+                                            b.builtin(easy_lang_ir::B::RegexMatchGroup, &[rv, kv], Ty::Unit)
+                                        };
+                                        return b.if_else_value(isnull, |_| Ok(z), |_| Ok(g)).map_err(|e| alloc::format!("{}", e));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let is_match_recv = matches!(&args[0], Expr::Method(r, m, _) if matches!(m.as_str(), "matchEntire" | "matchAt") || (m == "find" && is_kt_regex(em, r)))
                         || matches!(&args[0], Expr::Var(v) if em.kt_match_vars.borrow().contains(v));
                     if is_match_recv {
@@ -32187,6 +32434,45 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         };
                         if let Some(Expr::Lambda(ps, body)) = &lam_owned {
                             if ps.len() == 1 && body.len() == 1 {
+                                // `m?.start` / `m?.end` / `m?.range` / `m?.groups[i]` / `m?.groups["name"]`
+                                if let Stmt::Return(Expr::Field(base, fld)) = &body[0] {
+                                    if matches!(&**base, Expr::Var(v) if v == &ps[0]) && matches!(fld.as_str(), "start" | "end" | "range") {
+                                        let rv = emit_expr(em, b, &args[0])?;
+                                        let z = b.const_i64(0);
+                                        let isnull = b.bin(BinOp::Eq, rv, z);
+                                        if fld == "range" {
+                                            // Kotlin IntRange(start..end-1) represented as the list of ints.
+                                            let c0 = b.const_i64(0);
+                                            let c1 = b.const_i64(1);
+                                            let st = b.builtin(easy_lang_ir::B::RegexMatchField, &[rv, c0], Ty::I64);
+                                            let en = b.builtin(easy_lang_ir::B::RegexMatchField, &[rv, c1], Ty::I64);
+                                            let rng = b.builtin(easy_lang_ir::B::Range, &[st, en], Ty::Unit);
+                                            return b.if_else_value(isnull, |_| Ok(z), |_| Ok(rng)).map_err(|e| alloc::format!("{}", e));
+                                        }
+                                        let code = if fld == "start" { 0i64 } else { 1i64 };
+                                        let c = b.const_i64(code);
+                                        let v = b.builtin(easy_lang_ir::B::RegexMatchField, &[rv, c], Ty::I64);
+                                        return b.if_else_value(isnull, |_| Ok(z), |_| Ok(v)).map_err(|e| alloc::format!("{}", e));
+                                    }
+                                }
+                                // `m?.groups[0]` / `m?.groups["name"]`
+                                if let Stmt::Return(Expr::Index(gbase, key)) = &body[0] {
+                                    if matches!(&**gbase, Expr::Field(b2, f2) if f2 == "groups" && matches!(&**b2, Expr::Var(v) if v == &ps[0])) {
+                                        let rv = emit_expr(em, b, &args[0])?;
+                                        let z = b.const_i64(0);
+                                        let isnull = b.bin(BinOp::Eq, rv, z);
+                                        let kv = emit_expr(em, b, key)?;
+                                        return b.if_else_value(isnull, |_| Ok(z), |bb| {
+                                            let key_e = key.clone();
+                                            let g = if matches!(&*key_e, Expr::Str(_)) {
+                                                bb.builtin(easy_lang_ir::B::RegexNamedGroup, &[rv, kv], Ty::Unit)
+                                            } else {
+                                                bb.builtin(easy_lang_ir::B::RegexMatchGroup, &[rv, kv], Ty::Unit)
+                                            };
+                                            Ok(g)
+                                        }).map_err(|e| alloc::format!("{}", e));
+                                    }
+                                }
                                 if let Stmt::Return(Expr::Field(base, fld)) = &body[0] {
                                     if matches!(&**base, Expr::Var(v) if v == &ps[0]) && matches!(fld.as_str(), "value" | "groupValues") {
                                         let rv = emit_expr(em, b, &args[0])?;
@@ -35685,6 +35971,38 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         let text = emit_expr(em, b, &margs[0])?;
                         return Ok(b.builtin(easy_lang_ir::B::RegexFirstMatch, &[text, rv], Ty::Unit));
                     }
+                    "matchEntire" | "matchAt" if (mname == "matchEntire" && margs.len() == 1 || mname == "matchAt" && margs.len() == 2) && is_kt_regex(em, recv) => {
+                        // Kotlin `Regex.matchEntire(text)` (whole text must match) / `matchAt(text, i)`:
+                        // run the first match and only keep it when it covers the required span.
+                        let rv = emit_expr(em, b, recv)?;
+                        let text = emit_expr(em, b, &margs[0])?;
+                        let mval = b.builtin(easy_lang_ir::B::RegexFirstMatch, &[text, rv], Ty::Unit);
+                        let z = b.const_i64(0);
+                        let c0 = b.const_i64(0);
+                        let c1 = b.const_i64(1);
+                        let st = b.builtin(easy_lang_ir::B::RegexMatchField, &[mval, c0], Ty::I64);
+                        let en = b.builtin(easy_lang_ir::B::RegexMatchField, &[mval, c1], Ty::I64);
+                        let want_start = if mname == "matchAt" { emit_expr(em, b, &margs[1])? } else { z };
+                        let want_end = if mname == "matchAt" {
+                            let n = b.coll_op(easy_lang_ir::CollOp::Len, &[text]);
+                            n
+                        } else {
+                            let n = b.coll_op(easy_lang_ir::CollOp::Len, &[text]);
+                            n
+                        };
+                        // For matchAt, Kotlin requires the match to start at the given index
+                        // (and it need not reach the end of the string): only check start.
+                        let ok_start = b.bin(BinOp::Eq, st, want_start);
+                        let nonnull = b.bin(BinOp::Ne, mval, z);
+                        let cond = if mname == "matchAt" {
+                            b.bin(BinOp::And, nonnull, ok_start)
+                        } else {
+                            let ok_end = b.bin(BinOp::Eq, en, want_end);
+                            let a1 = b.bin(BinOp::And, nonnull, ok_start);
+                            b.bin(BinOp::And, a1, ok_end)
+                        };
+                        return b.if_else_value(cond, |_| Ok(mval), |_| Ok(z)).map_err(|e| alloc::format!("{}", e));
+                    }
                     "findAll" if margs.len() == 1 && is_kt_regex(em, recv) => {
                         let rv = emit_expr(em, b, recv)?;
                         let text = emit_expr(em, b, &margs[0])?;
@@ -37782,6 +38100,30 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             return Err(alloc::format!("demo: unknown method `{}`", mname));
         }
         Expr::Index(a, i) => {
+            // Kotlin `MatchResult.groups[i]` / `groups["name"]` (a GroupCollection indexed by
+            // group number or name) on a regex match value.
+            if em.kotlin {
+                if let Expr::Field(gb, gf) = &**a {
+                    if gf == "groups" {
+                        let is_match = matches!(&**gb, Expr::Method(r, m, _) if matches!(m.as_str(), "matchEntire" | "matchAt") || ((m == "find" || m == "findAll") && is_kt_regex(em, r)))
+                            || matches!(&**gb, Expr::Var(v) if em.kt_match_vars.borrow().contains(v));
+                        if is_match {
+                            let match_e: &Expr = match &**gb { Expr::Field(b2, _) => b2, _ => gb };
+                            let rv = emit_expr(em, b, match_e)?;
+                            let z = b.const_i64(0);
+                            let isnull = b.bin(BinOp::Eq, rv, z);
+                            let kv = emit_expr(em, b, i)?;
+                            let named = matches!(&**i, Expr::Str(_));
+                            let g = if named {
+                                b.builtin(easy_lang_ir::B::RegexNamedGroup, &[rv, kv], Ty::Unit)
+                            } else {
+                                b.builtin(easy_lang_ir::B::RegexMatchGroup, &[rv, kv], Ty::Unit)
+                            };
+                            return b.if_else_value(isnull, |_| Ok(z), |_| Ok(g)).map_err(|e| alloc::format!("{}", e));
+                        }
+                    }
+                }
+            }
             // Dart typed list read: mask unsigned widths, sign-extend signed narrow widths.
             if em.dart {
                 if let Expr::Var(vn) = &**a {
@@ -38432,6 +38774,38 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     let rv = emit_expr(em, b, a)?;
                     let z = b.const_i64(0);
                     return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, z]));
+                }
+                // Kotlin `m.groups[i].value` (a GroupMatch's value is the captured string; our
+                // groups-index already yields the captured string itself).
+                if matches!(fname.as_str(), "value") {
+                    if let Expr::Index(gb, _) = &**a {
+                        if let Expr::Field(b2, f2) = &**gb {
+                            if f2 == "groups" {
+                                let is_match = matches!(&**b2, Expr::Method(r, m, _) if matches!(m.as_str(), "matchEntire" | "matchAt") || ((m == "find" || m == "findAll") && is_kt_regex(em, r)))
+                                    || matches!(&**b2, Expr::Var(v) if em.kt_match_vars.borrow().contains(v));
+                                if is_match {
+                                    return emit_expr(em, b, a);
+                                }
+                            }
+                        }
+                    }
+                }
+                // Kotlin `MatchResult.start` / `.end` / `.range` on a match value.
+                if matches!(fname.as_str(), "start" | "end" | "range") {
+                    let is_match_like = matches!(&**a, Expr::Method(r, m, _) if matches!(m.as_str(), "matchEntire" | "matchAt") || ((m == "find" || m == "findAll") && is_kt_regex(em, r)))
+                        || matches!(&**a, Expr::Var(v) if em.kt_match_vars.borrow().contains(v));
+                    if is_match_like {
+                        let rv = emit_expr(em, b, a)?;
+                        let c0 = b.const_i64(0);
+                        let c1 = b.const_i64(1);
+                        if fname == "range" {
+                            let st = b.builtin(easy_lang_ir::B::RegexMatchField, &[rv, c0], Ty::I64);
+                            let en = b.builtin(easy_lang_ir::B::RegexMatchField, &[rv, c1], Ty::I64);
+                            return Ok(b.builtin(easy_lang_ir::B::Range, &[st, en], Ty::Unit));
+                        }
+                        let code = if fname == "start" { c0 } else { c1 };
+                        return Ok(b.builtin(easy_lang_ir::B::RegexMatchField, &[rv, code], Ty::I64));
+                    }
                 }
                 // Kotlin `MatchResult.value` (group 0) / `.groupValues` (all groups as a list).
                 if fname == "value" && !is_kotlin_lazy(em, a) {
