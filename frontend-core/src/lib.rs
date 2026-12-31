@@ -12385,6 +12385,46 @@ fn emit_builtin_method(
                     ).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
                 }
+                "associateBy" | "groupBy" if av.len() == 2 && em.kotlin => {
+                    // Kotlin `"abc".associateBy(keySelector, valueTransform)` / `groupBy(...)` over
+                    // character code points.
+                    let f = av[0];
+                    let vf = av[1];
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let out = b.coll_op(CollOp::NewDict, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let rn = alloc::format!("__samap2_r_{}", b.block_count());
+                    let on = alloc::format!("__samap2_o_{}", b.block_count());
+                    b.define(&rn, recv); b.define(&on, out); b.define("__samap2_i", zero);
+                    let rnc = rn.clone(); let onc = on.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__samap2_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__samap2_i").map_err(|e| alloc::format!("{}", e))?;
+                            let src = bb.load(&rnc).map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.builtin(B::StrCharCodeAt, &[src, i], Ty::I64);
+                            let r = bb.call_ind(f, x);
+                            let v = bb.call_ind(vf, x);
+                            let cur = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = if name == "associateBy" {
+                                bb.coll_op(CollOp::DictSet, &[cur, r, v])
+                            } else {
+                                let has = bb.coll_op(CollOp::DictGet, &[cur, r]);
+                                let had = bb.bin(BO::Ne, has, zero);
+                                let empty = bb.coll_op(CollOp::NewList, &[]);
+                                let existing = bb.if_else_value(had, |_| Ok(has), |_| Ok(empty)).map_err(|e| alloc::format!("{}", e))?;
+                                let nv = bb.builtin(B::Append, &[existing, v], Ty::Unit);
+                                bb.coll_op(CollOp::DictSet, &[cur, r, nv])
+                            };
+                            bb.define(&onc, nx);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__samap2_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                }
                 "associateWith" | "associateBy" | "groupBy" if av.len() == 1 && em.kotlin => {
                     // Kotlin `String.associateWith { f }` / `associateBy { key }` / `groupBy { key }`
                     // over character code points.
@@ -14588,6 +14628,50 @@ fn emit_builtin_method(
                     ).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
                 }
+                "associateBy" | "groupBy" if av.len() == 2 && em.kotlin => {
+                    // Kotlin `associateBy(keySelector, valueTransform)` / `groupBy(keySelector,
+                    // valueTransform)`: map/group each element by the key lambda, storing the
+                    // value-transform result (associateBy) or a list of transformed values (groupBy).
+                    let xs = recv;
+                    let f = av[0];
+                    let vf = av[1];
+                    let n = b.coll_op(CollOp::Len, &[xs]);
+                    let out = b.coll_op(CollOp::NewDict, &[]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let rn = alloc::format!("__amap2_r_{}", b.block_count());
+                    let on = alloc::format!("__amap2_o_{}", b.block_count());
+                    b.define(&rn, xs);
+                    b.define(&on, out);
+                    b.define("__amap2_i", zero);
+                    let rnc = rn.clone(); let onc = on.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__amap2_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__amap2_i").map_err(|e| alloc::format!("{}", e))?;
+                            let src = bb.load(&rnc).map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[src, i]);
+                            let r = bb.call_ind(f, x);
+                            let v = bb.call_ind(vf, x);
+                            let cur = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = if name == "associateBy" {
+                                bb.coll_op(CollOp::DictSet, &[cur, r, v])
+                            } else {
+                                let has = bb.coll_op(CollOp::DictGet, &[cur, r]);
+                                let had = bb.bin(BO::Ne, has, zero);
+                                let empty = bb.coll_op(CollOp::NewList, &[]);
+                                let existing = bb.if_else_value(had, |_| Ok(has), |_| Ok(empty)).map_err(|e| alloc::format!("{}", e))?;
+                                let nv = bb.builtin(B::Append, &[existing, v], Ty::Unit);
+                                bb.coll_op(CollOp::DictSet, &[cur, r, nv])
+                            };
+                            bb.define(&onc, nx);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__amap2_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                }
                 "associateWith" | "associateBy" | "groupBy" if av.len() == 1 && em.kotlin => {
                     // Kotlin list-to-map helpers: associateWith { f }, associateBy { key }, groupBy { key }.
                     let xs = recv;
@@ -15632,10 +15716,78 @@ fn emit_builtin_method(
                     }
                     let mut desc = false;
                     let keyf: Option<u32> = match margs.first() {
+                        // `compareBy { key }.reversed()` / `compareByDescending { key }.reversed()`:
+                        // a reversed single-key comparator sorts the opposite way.
+                        Some(Expr::Method(inner, m2, a3)) if m2 == "reversed" && a3.is_empty() => {
+                            match &**inner {
+                                Expr::Call(n2, a2) if n2 == "compareBy" && a2.len() == 1 => { desc = true; Some(emit_expr(em, b, &a2[0])?) }
+                                Expr::Call(n2, a2) if n2 == "compareByDescending" && a2.len() == 1 => { desc = false; Some(emit_expr(em, b, &a2[0])?) }
+                                _ => None,
+                            }
+                        }
                         Some(Expr::Call(n2, a2)) if n2 == "compareBy" && a2.len() == 1 => Some(emit_expr(em, b, &a2[0])?),
                         Some(Expr::Call(n2, a2)) if n2 == "compareByDescending" && a2.len() == 1 => { desc = true; Some(emit_expr(em, b, &a2[0])?) },
                         _ => None,
                     };
+                    if keyf.is_none() && matches!(margs.first(), Some(Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_))) {
+                        // `xs.sortedWith { a, b -> cmp }`: comparator lambda returning <0/0/>0.
+                        let cf = av[0];
+                        let zero = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        let sb = b.block_count();
+                        let rn = alloc::format!("__swc_r_{}", sb);
+                        let on = alloc::format!("__swc_o_{}", sb);
+                        b.define(&rn, recv);
+                        let eo = b.coll_op(CollOp::NewList, &[]);
+                        b.define(&on, eo);
+                        let rnc = rn.clone(); let onc = on.clone();
+                        b.while_loop(
+                            |bb| { let r = bb.load(&rnc).map_err(|e| alloc::format!("{}", e))?; let rl = bb.coll_op(CollOp::Len, &[r]); let z = bb.const_i64(0); Ok(bb.bin(BO::Gt, rl, z)) },
+                            |bb| {
+                                let r = bb.load(&rnc).map_err(|e| alloc::format!("{}", e))?;
+                                let rl = bb.coll_op(CollOp::Len, &[r]);
+                                let rln = alloc::format!("__swc_rl_{}", sb);
+                                let bin_ = alloc::format!("__swc_bi_{}", sb);
+                                bb.define(&rln, rl);
+                                bb.define(&bin_, zero);
+                                let two = bb.const_i64(1);
+                                bb.define("__swc_j", two);
+                                let rc = r.clone(); let rlnc = rln.clone(); let binc = bin_.clone();
+                                bb.while_loop(
+                                    |bbb| { let j = bbb.load("__swc_j").map_err(|e| alloc::format!("{}", e))?; let nn = bbb.load(&rlnc).map_err(|e| alloc::format!("{}", e))?; Ok(bbb.bin(BO::Lt, j, nn)) },
+                                    |bbb| {
+                                        let j = bbb.load("__swc_j").map_err(|e| alloc::format!("{}", e))?;
+                                        let cur = bbb.coll_op(CollOp::ListGet, &[rc.clone(), j]);
+                                        let bi0 = bbb.load(&binc).map_err(|e| alloc::format!("{}", e))?;
+                                        let best = bbb.coll_op(CollOp::ListGet, &[rc.clone(), bi0]);
+                                        let cmp = bbb.call_ind2(cf, cur, best);
+                                        let zz = bbb.const_i64(0);
+                                        let less = bbb.bin(BO::Lt, cmp, zz);
+                                        let oldi = bbb.load(&binc).map_err(|e| alloc::format!("{}", e))?;
+                                        let nbi = bbb.if_else_value(less, |_| Ok(j), |_| Ok(oldi)).map_err(|e| alloc::format!("{}", e))?;
+                                        bbb.define(&binc, nbi);
+                                        let j2 = bbb.bin(BO::Add, j, two);
+                                        bbb.define("__swc_j", j2);
+                                        Ok(())
+                                    },
+                                ).map_err(|e| alloc::format!("{}", e))?;
+                                let bi = bb.load(&bin_).map_err(|e| alloc::format!("{}", e))?;
+                                let rvv = bb.load(&rnc).map_err(|e| alloc::format!("{}", e))?;
+                                let nn = bb.load(&rln).map_err(|e| alloc::format!("{}", e))?;
+                                let best = bb.coll_op(CollOp::ListGet, &[rvv.clone(), bi]);
+                                let o = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+                                let no = bb.builtin(B::Append, &[o, best], Ty::Unit);
+                                bb.define(&onc, no);
+                                let pre = bb.coll_op(CollOp::Slice, &[rvv.clone(), zero, bi]);
+                                let bi1 = bb.bin(BO::Add, bi, one);
+                                let suf = bb.coll_op(CollOp::Slice, &[rvv, bi1, nn]);
+                                let rest = bb.bin(BO::Add, pre, suf);
+                                bb.define(&rnc, rest);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                    }
                     if let Some(f) = keyf {
                         let n = b.coll_op(CollOp::Len, &[recv]);
                         let zero = b.const_i64(0);
@@ -24861,7 +25013,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 } else if rs && !ls {
                     lv = if jamo_dyn_str_expr(em, l) { b.as_str(lv) } else if em.host_jvm { jvm_value_of(b, lv) } else { b.builtin(easy_lang_ir::B::Str, &[lv], Ty::Str) };
                 } else if em.kotlin && !ls && !rs
-                    && (matches!(&**l, Expr::Field(..) | Expr::Index(..)) || matches!(&**r, Expr::Field(..) | Expr::Index(..)))
+                    && (matches!(&**l, Expr::Field(..) | Expr::Index(..) | Expr::Var(..)) || matches!(&**r, Expr::Field(..) | Expr::Index(..) | Expr::Var(..)))
                 {
                     // Kotlin `Pair("a", 1).first + Pair("a", 1).second` / entry `it.key + it.value`:
                     // the static operand types are unknown (pair field reads), so decide at
@@ -36907,6 +37059,35 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 args.extend(pos);
                 return emit_expr(em, b, &Expr::Call(String::from(helper), args));
             }
+            // Kotlin named arguments on `associateBy(keySelector, valueTransform)` /
+            // `groupBy(keySelector, valueTransform)` / `associate{...}`: unwrap __named wrappers.
+            if em.kotlin && matches!(mname.as_str(), "associateBy" | "groupBy" | "associate" | "associateWith")
+                && margs.iter().any(|a| matches!(a, Expr::Call(n, _) if n == "__named"))
+            {
+                let mut key_e: Option<Expr> = None;
+                let mut val_e: Option<Expr> = None;
+                for a in margs.iter() {
+                    if let Expr::Call(n, aa) = a {
+                        if n == "__named" && aa.len() == 2 {
+                            if let Expr::Str(k) = &aa[0] {
+                                match k.as_str() {
+                                    "keySelector" => key_e = Some(aa[1].clone()),
+                                    "valueTransform" => val_e = Some(aa[1].clone()),
+                                    _ => {}
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    if key_e.is_none() { key_e = Some(a.clone()); }
+                    else if val_e.is_none() { val_e = Some(a.clone()); }
+                }
+                let mut new_args: Vec<Expr> = Vec::new();
+                if let Some(k) = key_e { new_args.push(k); }
+                if let Some(v) = val_e { new_args.push(v); }
+                let m = Expr::Method(recv.clone(), mname.clone(), new_args);
+                return emit_expr(em, b, &m);
+            }
             // Kotlin named arguments on `windowed`/`chunked`: rewrite `windowed(2, partialWindows = true)`
             // / `windowed(2, step = 2, partialWindows = true)` into positional form before dispatch.
             if em.kotlin && mname == "windowed" && margs.iter().any(|a| matches!(a, Expr::Call(n, _) if n == "__named")) {
@@ -37701,6 +37882,29 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         return emit_expr(em, b, recv);
                     }
                     // Kotlin `Int.toLong()` / `toShort()` / `toByte()`: identity numeric value.
+                    "inv" if margs.is_empty() => {
+                        // Kotlin `n.inv()`: bitwise NOT (xor -1).
+                        let rv = emit_expr(em, b, recv)?;
+                        let neg1 = b.const_i64(-1);
+                        return Ok(b.bin(easy_lang_ir::BinOp::BitXor, rv, neg1));
+                    }
+                    "and" | "or" | "xor" | "shl" | "shr" | "ushr" if margs.len() == 1 => {
+                        // Kotlin infix-function forms as methods: `a.and(b)`, `.or`, `.xor`,
+                        // `.shl`, `.shr`, `.ushr`.
+                        let a = emit_expr(em, b, recv)?;
+                        let c = emit_expr(em, b, &margs[0])?;
+                        use easy_lang_ir::BinOp as B2;
+                        let op = match mname.as_str() {
+                            "and" => B2::BitAnd, "or" => B2::BitOr, "xor" => B2::BitXor,
+                            "shl" => B2::Shl, _ => B2::Shr,
+                        };
+                        if mname == "ushr" {
+                            let mask = b.const_i64(0xffff_ffff);
+                            let masked = b.bin(B2::BitAnd, a, mask);
+                            return Ok(b.bin(B2::Shr, masked, c));
+                        }
+                        return Ok(b.bin(op, a, c));
+                    }
                     "toLong" | "toShort" | "toByte" | "toInt" if margs.is_empty() && !matches!(recv_kind_of(em, recv), RecvKind::Str | RecvKind::List | RecvKind::Dict) && !expr_is_str(em, recv) => {
                         // Only when the receiver is NOT a string (String.toInt/toLong handled in
                         // RecvKind::Str): numeric conversions are value-preserving in the demo model.
