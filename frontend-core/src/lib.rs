@@ -6372,9 +6372,11 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
         // String takeWhile/dropWhile/takeLastWhile/dropLastWhile with a predicate return a String.
         Expr::Method(r, m, args) if matches!(m.as_str(), "takeWhile" | "dropWhile" | "takeLastWhile" | "dropLastWhile") && args.len() == 1
             && matches!(recv_kind_of(em, r), RecvKind::Str) => RecvKind::Str,
+        Expr::Method(r, m, _) if m == "withIndex" && matches!(recv_kind_of(em, r), RecvKind::Str) => RecvKind::List,
         // `String.chars()` / `codePoints()` return a sequence of ints (List kind).
         Expr::Method(_, m, _) if matches!(m.as_str(), "chars" | "codePoints") => RecvKind::List,
         Expr::Method(_, m, _) if matches!(m.as_str(), "toSet" | "toHashSet" | "toMutableSet") => RecvKind::List,
+        Expr::Method(r, m, _) if matches!(m.as_str(), "toMap" | "toMutableMap") && matches!(recv_kind_of(em, r), RecvKind::List) => RecvKind::Dict,
         // String HOFs whose result is a list (runningReduce/runningFold/scan/mapIndexedNotNull/
         // partition pairs) — must be List kind so chained `.map { }`/`.size` dispatch as List.
         Expr::Method(r, m, _) if matches!(m.as_str(), "runningReduce" | "mapIndexedNotNull" | "partition" | "runningFold" | "scan") => {
@@ -6419,7 +6421,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             "keys" | "Keys" | "instanceMembers" | "associateWith" | "associateBy" | "associate" | "groupBy" | "groupingBy" | "eachCount" | "mapValues" | "mapKeys" | "merge" | "computeIfAbsent" | "replaceAll" | "removeIf" | "filterValues" | "filterKeys" => RecvKind::Dict,
             "keySet" | "values" | "entrySet" | "toArray" | "asList" | "subList" => RecvKind::List,
             "stream" | "filter" | "map" | "mapToInt" | "mapToLong" | "mapToDouble" | "sorted"
-            | "reversed" | "toList" | "toSet" | "toHashSet" | "toMutableSet" | "contentEquals" | "where" | "every" | "any" | "count" | "fold" | "joinToString"
+            | "reversed" | "toList" | "toSet" | "toHashSet" | "toMutableSet" | "toMap" | "toMutableMap" | "contentEquals" | "where" | "every" | "any" | "count" | "fold" | "joinToString"
             | "first" | "last" | "take" | "drop" | "skip" | "sublist" | "firstWhere" | "addAll" | "clear" | "distinct" | "OrderBy" | "orderBy" | "sortedBy" | "OrderByDescending" | "orderByDescending"
             | "sortedDescending" | "takeLast" | "lastIndexOf" | "removeAt" | "filterNot" | "takeWhile" | "dropWhile" | "skipWhile" | "indexWhere"
             | "sortBy" | "sortByDescending" | "sortWith" | "sortDescending" | "replaceAll" | "contentToString" | "retainAll"
@@ -9207,8 +9209,70 @@ fn emit_host_jvm_method(
             }
         }
     }
-    // jamo iterator objects: 2-element internal list `[list, nextIndex]` over an internal list.
-    if !em.kotlin && recv_class.as_deref().map(|c| { let b = c.rsplit('.').next().unwrap_or(c); b.split('<').next().unwrap_or(b).trim_end_matches("<>") }) == Some("Iterator") {
+    // jamo iterator objects — and Kotlin `xs.iterator()` cursors `[list, nextIndex]`:
+    // hasNext/next/remove over an internal list.
+    let is_iterator_cls = recv_class.as_deref().map(|c| { let b = c.rsplit('.').next().unwrap_or(c); b.split('<').next().unwrap_or(b).trim_end_matches("<>") }) == Some("Iterator");
+    let is_kt_iter = em.kotlin && (is_iterator_cls || {
+        if let Expr::Var(v) = recv_expr { em.var_types.borrow().get(v).map(|c| c == "Iterator").unwrap_or(false) } else { false }
+    });
+    if is_kt_iter && em.kotlin {
+        match name {
+            "hasNext" | "next" | "remove" if av.is_empty() => {
+                let z0 = b.const_i64(0);
+                let lst = b.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, z0]);
+                let o0 = b.const_i64(1);
+                let idx = b.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, o0]);
+                let len = b.coll_op(easy_lang_ir::CollOp::Len, &[lst]);
+                if name == "hasNext" {
+                    return Ok(Some(b.bin(BinOp::Lt, idx, len)));
+                }
+                if name == "remove" {
+                    // Remove the element at idx-1 from the underlying list and rebind the source var.
+                    let one0 = b.const_i64(1);
+                    let pos = b.bin(BinOp::Sub, idx, one0);
+                    let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                    let jn = alloc::format!("__krm_j_{}", b.block_count());
+                    let zz0 = b.const_i64(0);
+                    b.define(&jn, zz0);
+                    b.define("__krm_i", zz0);
+                    let jc = jn.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__krm_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, len)) },
+                        |bb| {
+                            let i = bb.load("__krm_i").map_err(|e| alloc::format!("{}", e))?;
+                            let neq = bb.bin(BinOp::Gt, i, pos);
+                            let cur = bb.load(&jc).map_err(|e| alloc::format!("{}", e))?;
+                            let el = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[lst, i]);
+                            let nx = bb.if_else_value(neq, |b2| Ok(b2.builtin(easy_lang_ir::B::Append, &[cur, el], Ty::Unit)), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&jc, nx);
+                            let c1 = bb.const_i64(1);
+                            let i1 = bb.bin(BinOp::Add, i, c1);
+                            bb.define("__krm_i", i1);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let rebuilt = b.load(&jn).map_err(|e| alloc::format!("{}", e))?;
+                    let c0 = b.const_i64(0);
+                    let c1 = b.const_i64(1);
+                    b.coll_op(easy_lang_ir::CollOp::ListSet, &[recv, c0, rebuilt]);
+                    b.coll_op(easy_lang_ir::CollOp::ListSet, &[recv, c1, pos]);
+                    if let Expr::Var(v) = recv_expr {
+                        if let Some(src) = em.jamo_iter_src.borrow().get(v).cloned() {
+                            b.define(&src, rebuilt);
+                        }
+                    }
+                    return Ok(Some(b.const_i64(0)));
+                }
+                let elem = b.coll_op(easy_lang_ir::CollOp::ListGet, &[lst, idx]);
+                let one = b.const_i64(1);
+                let nxt = b.bin(BinOp::Add, idx, one);
+                let _ = b.coll_op(easy_lang_ir::CollOp::ListSet, &[recv, o0, nxt]);
+                return Ok(Some(elem));
+            }
+            _ => {}
+        }
+    }
+    if !em.kotlin && is_iterator_cls {
         match name {
             "hasNext" if av.is_empty() => {
                 let z0 = b.const_i64(0);
@@ -12075,6 +12139,33 @@ fn emit_builtin_method(
                     let res = b.if_else_value(no_lines, |_| Ok(empty_s2), |_| Ok(outv)).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(res));
                 }
+                "withIndex" if av.is_empty() && em.kotlin => {
+                    // Kotlin `String.withIndex()` -> list of [index, char] pairs (chars as 1-char
+                    // strings, so destructuring `for ((i, c) in s.withIndex())` prints chars).
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let on = alloc::format!("__swix_o_{}", b.block_count());
+                    b.define(&on, out); b.define("__swix_i", z);
+                    let oc = on.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__swix_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__swix_i").map_err(|e| alloc::format!("{}", e))?;
+                            let i1 = bb.bin(BO::Add, i, one);
+                            let ch = bb.coll_op_ty(CollOp::Slice, &[recv, i, i1], Ty::Str);
+                            let pair = bb.coll_op(CollOp::NewList, &[i, ch]);
+                            let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.builtin(B::Append, &[cur, pair], Ty::Unit);
+                            bb.define(&oc, nx);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__swix_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                }
                 "associateWith" | "associateBy" | "groupBy" if av.len() == 1 && em.kotlin => {
                     // Kotlin `String.associateWith { f }` / `associateBy { key }` / `groupBy { key }`
                     // over character code points.
@@ -14020,6 +14111,38 @@ fn emit_builtin_method(
                     return Ok(Some(b.coll_op(CollOp::Slice, &[recv, st, n])));
                 }
                 "distinct" | "toSet" | "toHashSet" | "toMutableSet" => return Ok(Some(b.builtin(B::SetNew, &[recv], Ty::Unit))),
+                "iterator" if av.is_empty() && em.kotlin => {
+                    // Kotlin `xs.iterator()`: cursor `[xs, 0]` (hasNext/next handled on the var).
+                    let z = b.const_i64(0);
+                    return Ok(Some(b.coll_op(CollOp::NewList, &[recv, z])));
+                }
+                "toMap" | "toMutableMap" if av.is_empty() && em.kotlin => {
+                    // Kotlin `List<Pair>.toMap()` / `toMutableMap()`: list of [key, value] pairs -> map.
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let out = b.coll_op(CollOp::NewDict, &[]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let on = alloc::format!("__l2m_o_{}", b.block_count());
+                    b.define(&on, out);
+                    b.define("__l2m_i", z);
+                    let oc = on.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__l2m_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__l2m_i").map_err(|e| alloc::format!("{}", e))?;
+                            let pr = bb.coll_op(CollOp::ListGet, &[recv, i]);
+                            let k = bb.coll_op(CollOp::ListGet, &[pr, z]);
+                            let v = bb.coll_op(CollOp::ListGet, &[pr, one]);
+                            let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.coll_op(CollOp::DictSet, &[cur, k, v]);
+                            bb.define(&oc, nx);
+                            let i1 = bb.bin(BO::Add, i, one);
+                            bb.define("__l2m_i", i1);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                }
                 "contentEquals" if av.len() == 1 && em.kotlin => {
                     // Kotlin `Array.contentEquals(other)`: element-wise equality (length + values).
                     let n1 = b.coll_op(CollOp::Len, &[recv]);
@@ -40228,6 +40351,11 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // Kotlin `Pair`/`Triple` field access on an unknown-kind value (lambda parameter `it`
             // in `compareBy { it.first }`, `map { it.first }`, or `map.maxBy { it.value }.value`):
             // `.first`/`.second`/`.key`/`.value` are pair components (index 0/1 of `[a, b]`).
+            if em.kotlin && matches!(fname.as_str(), "index") && matches!(recv_kind_of(em, a), RecvKind::Unknown) && !matches!(recv_kind_of(em, a), RecvKind::Str) {
+                let base = emit_expr(em, b, a)?;
+                let idx = b.const_i64(0);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[base, idx]));
+            }
             if em.kotlin && matches!(fname.as_str(), "first" | "second" | "key" | "value") && matches!(recv_kind_of(em, a), RecvKind::Unknown) && !matches!(recv_kind_of(em, a), RecvKind::Str) {
                 let base = emit_expr(em, b, a)?;
                 let idx = b.const_i64(if matches!(fname.as_str(), "first" | "key") { 0 } else { 1 });
