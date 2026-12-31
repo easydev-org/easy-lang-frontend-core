@@ -6359,7 +6359,8 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             "toString" | "toUpperCase" | "toLowerCase" | "trim" | "substring" | "replace"
             | "charAt" | "upper" | "lower" | "strip" | "uppercase" | "lowercase" | "replaceAll"
             | "uppercaseChar" | "lowercaseChar" | "trimStart" | "trimEnd" | "toInt" | "toDouble"
-            | "repeat" | "removePrefix" | "removeSuffix" | "padStart" | "padEnd" => RecvKind::Str,
+            | "repeat" | "removePrefix" | "removeSuffix" | "padStart" | "padEnd" | "lines" => RecvKind::Str,
+            "lineSequence" => RecvKind::List,
             "keys" | "Keys" | "instanceMembers" | "associateWith" | "associateBy" | "associate" | "groupBy" | "groupingBy" | "eachCount" | "mapValues" | "mapKeys" => RecvKind::Dict,
             "keySet" | "values" | "entrySet" | "toArray" | "asList" | "subList" => RecvKind::List,
             "stream" | "filter" | "map" | "mapToInt" | "mapToLong" | "mapToDouble" | "sorted"
@@ -10076,6 +10077,69 @@ fn emit_builtin_method(
                     let _ = code0;
                     return Ok(Some(b.if_else_value(nz, |_| Ok(out), |_| Ok(recv)).map_err(|e| alloc::format!("{}", e))?));
                 }
+                "split" | "Split" if em.kotlin && matches!(av.len(), 1 | 2) && is_kt_regex(em, &margs[0]) => {
+                    // Kotlin `s.split(Regex("[0-9]"))` / `s.split(Regex, limit)`: regex split. With a
+                    // positive limit, at most `limit-1` separators are split and the remainder is
+                    // returned as the final element (limit <= 1 -> whole text).
+                    let parts0 = b.builtin(B::RegexSplit, &[av[0], recv], Ty::Unit);
+                    if av.len() == 1 {
+                        return Ok(Some(parts0));
+                    }
+                    let lim = av[1];
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let le0 = b.bin(BO::Le, lim, z);
+                    let le1 = b.bin(BO::Le, lim, one);
+                    let whole = b.coll_op(CollOp::NewList, &[recv]);
+                    let ms = b.builtin(B::RegexAllMatches, &[recv, av[0]], Ty::Unit);
+                    let mn = b.coll_op(CollOp::Len, &[ms]);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let on = alloc::format!("__slr_o_{}", b.block_count());
+                    let ln = alloc::format!("__slr_l_{}", b.block_count());
+                    let limn = alloc::format!("__slr_m_{}", b.block_count());
+                    let msn = alloc::format!("__slr_s_{}", b.block_count());
+                    b.define(&on, out);
+                    b.define(&ln, z);
+                    b.define(&msn, ms);
+                    let lim1 = b.bin(BO::Sub, lim, one);
+                    b.define(&limn, lim1);
+                    b.define("__slr_i", z);
+                    let oc = on.clone(); let lc = ln.clone(); let mc = msn.clone();
+                    b.while_loop(
+                        |bb| {
+                            let i = bb.load("__slr_i").map_err(|e| alloc::format!("{}", e))?;
+                            let lm = bb.load(&limn).map_err(|e| alloc::format!("{}", e))?;
+                            let a = bb.bin(BO::Lt, i, lm);
+                            let c = bb.bin(BO::Lt, i, mn);
+                            Ok(bb.bin(BO::And, a, c))
+                        },
+                        |bb| {
+                            let i = bb.load("__slr_i").map_err(|e| alloc::format!("{}", e))?;
+                            let mv = bb.coll_op(CollOp::ListGet, &[bb.load(&mc)?, i]);
+                            let z0 = bb.const_i64(0);
+                            let st = bb.builtin(B::RegexMatchField, &[mv, z0], Ty::I64);
+                            let o0 = bb.const_i64(1);
+                            let en = bb.builtin(B::RegexMatchField, &[mv, o0], Ty::I64);
+                            let last = bb.load(&lc).map_err(|e| alloc::format!("{}", e))?;
+                            let piece = bb.coll_op_ty(CollOp::Slice, &[recv, last, st], Ty::Str);
+                            let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.builtin(B::Append, &[cur, piece], Ty::Unit);
+                            bb.define(&oc, nx);
+                            bb.define(&lc, en);
+                            let i1 = bb.bin(BO::Add, i, one);
+                            bb.define("__slr_i", i1);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    // Trailing remainder from the last split position to the end of the string.
+                    let tn = b.coll_op(CollOp::Len, &[recv]);
+                    let lastv = b.load(&ln).map_err(|e| alloc::format!("{}", e))?;
+                    let rem = b.coll_op_ty(CollOp::Slice, &[recv, lastv, tn], Ty::Str);
+                    let curv = b.load(&on).map_err(|e| alloc::format!("{}", e))?;
+                    let res = b.builtin(B::Append, &[curv, rem], Ty::Unit);
+                    let one_or_more = b.if_else_value(le1, |_| Ok(whole), |_| Ok(res)).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.if_else_value(le0, |_| Ok(parts0), |_| Ok(one_or_more)).map_err(|e| alloc::format!("{}", e))?));
+                }
                 "split" | "Split" if em.kotlin && av.len() == 2 => {
                     // Kotlin `s.split(delim, limit)`: split, then keep the first `limit-1` parts and
                     // the unsplit remainder as the final element (limit <= 0 -> all parts).
@@ -10135,12 +10199,49 @@ fn emit_builtin_method(
                     }, |_| Ok(parts)).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(b.if_else_value(le0, |_| Ok(parts), |_| Ok(res)).map_err(|e| alloc::format!("{}", e))?));
                 }
+                "trim" | "Trim" | "strip" if av.len() == 1 => {
+                    // Kotlin `s.trim(ch)`: strip repeated occurrences of the char from both ends.
+                    let ch = b.builtin(B::StrFromCharCode, &[av[0]], Ty::Str);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let lz = alloc::format!("__tch_l_{}", b.block_count());
+                    let rz = alloc::format!("__tch_r_{}", b.block_count());
+                    b.define(&lz, z); b.define(&rz, n);
+                    let lzc = lz.clone(); let rzc = rz.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load(&lzc).map_err(|e| alloc::format!("{}", e))?; let ln = bb.load(&rzc).map_err(|e| alloc::format!("{}", e))?; let i1 = bb.bin(BO::Add, i, one); let chv = bb.coll_op_ty(CollOp::Slice, &[recv, i, i1], Ty::Str); let eq = bb.bin(BO::Eq, chv, ch); let lt = bb.bin(BO::Lt, i, ln); Ok(bb.bin(BinOp::And, lt, eq)) },
+                        |bb| { let i = bb.load(&lzc).map_err(|e| alloc::format!("{}", e))?; let i1 = bb.bin(BO::Add, i, one); bb.define(&lzc, i1); Ok(()) },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    b.while_loop(
+                        |bb| { let r = bb.load(&rzc).map_err(|e| alloc::format!("{}", e))?; let l = bb.load(&lzc).map_err(|e| alloc::format!("{}", e))?; let r1 = bb.bin(BO::Sub, r, one); let chv = bb.coll_op_ty(CollOp::Slice, &[recv, r1, r], Ty::Str); let eq = bb.bin(BO::Eq, chv, ch); let gt = bb.bin(BO::Gt, r, l); Ok(bb.bin(BinOp::And, gt, eq)) },
+                        |bb| { let r = bb.load(&rzc).map_err(|e| alloc::format!("{}", e))?; let r1 = bb.bin(BO::Sub, r, one); bb.define(&rzc, r1); Ok(()) },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let lv = b.load(&lz).map_err(|e| alloc::format!("{}", e))?;
+                    let rv = b.load(&rz).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.coll_op_ty(CollOp::Slice, &[recv, lv, rv], Ty::Str)));
+                }
                 "trim" | "Trim" | "strip" => return Ok(Some(b.builtin(B::Strip, &[recv], Ty::Str))),
                 "length" | "Length" | "len" | "size" | "Size" => return Ok(Some(b.coll_op(CollOp::Len, &[recv]))),
                 "getBytes" if em.host_jvm && margs.is_empty() => {
                     return Ok(Some(b.call_extern("ext/jvm/str-bytes(J)J", &[recv], Ty::I64)));
                 }
                 "substring" | "Substring" | "slice" | "substr" => {
+                    // Kotlin `"abc".substring(1..2)` / `substring(1 until 3)` / `slice(1..2)`:
+                    // range argument selects a contiguous substring (inclusive end).
+                    if av.len() == 1 && matches!(margs.first(), Some(Expr::Call(n, _)) if matches!(n.as_str(), "__range" | "__range_step" | "__down_to" | "__until")) {
+                        let range = b.coll_op(CollOp::Len, &[av[0]]);
+                        let z = b.const_i64(0);
+                        let has = b.bin(BO::Gt, range, z);
+                        let one = b.const_i64(1);
+                        let last_i = b.bin(BO::Sub, range, one);
+                        let start = b.coll_op(CollOp::ListGet, &[av[0], z]);
+                        let endv = b.coll_op(CollOp::ListGet, &[av[0], last_i]);
+                        let end1 = b.bin(BO::Add, endv, one);
+                        let empty = b.const_str("");
+                        let sl = b.coll_op_ty(CollOp::Slice, &[recv, start, end1], Ty::Str);
+                        return Ok(Some(b.if_else_value(has, |_| Ok(sl), |_| Ok(empty)).map_err(|e| alloc::format!("{}", e))?));
+                    }
                     if av.len() == 1 {
                         // substring(start) / Substring(start): to end of string.
                         let n = b.coll_op(CollOp::Len, &[recv]);
@@ -10223,8 +10324,47 @@ fn emit_builtin_method(
                     let cmp = b.if_else_value(has2, |_| Ok(idx3), |_| Ok(neg)).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(cmp));
                 }
+                "containsMatchIn" if em.kotlin && av.len() == 1 && is_kt_regex(em, &margs[0]) => {
+                    return Ok(Some(b.builtin(B::RegexHasMatch, &[recv, av[0]], Ty::Bool)));
+                }
+                "startsWith" | "StartsWith" | "endsWith" | "EndsWith" if em.kotlin && (av.len() == 2 || margs.iter().any(|a| matches!(a, Expr::Call(n, _) if n == "__named"))) => {
+                    // Kotlin `s.startsWith(prefix, startIndex)` / `s.startsWith(prefix, ignoreCase = true)`.
+                    // Normalize named args: ignoreCase flag and start index.
+                    let mut ic = false;
+                    let mut idx: Option<u32> = None;
+                    let mut pref = av[0];
+                    if margs.iter().any(|a| matches!(a, Expr::Call(n, _) if n == "__named")) {
+                        for (k, a) in margs.iter().enumerate() {
+                            if let Expr::Call(n, aa) = a {
+                                if n == "__named" && aa.len() == 2 {
+                                    if let Expr::Str(key) = &aa[0] {
+                                        if key == "ignoreCase" { ic = true; }
+                                        if key == "startIndex" { idx = av.get(k).copied(); }
+                                        continue;
+                                    }
+                                }
+                            }
+                            if k == 1 && idx.is_none() { idx = Some(av[k]); }
+                        }
+                    } else if av.len() == 2 {
+                        idx = Some(av[1]);
+                    }
+                    let (base, needle) = if ic {
+                        (b.builtin(B::Lower, &[recv], Ty::Str), b.builtin(B::Lower, &[pref], Ty::Str))
+                    } else { (recv, pref) };
+                    let op = if matches!(name, "startsWith" | "StartsWith") { B::StartsWith } else { B::EndsWith };
+                    let base2 = if let Some(ix) = idx {
+                        let n = b.coll_op(CollOp::Len, &[base]);
+                        b.coll_op_ty(CollOp::Slice, &[base, ix, n], Ty::Str)
+                    } else { base };
+                    return Ok(Some(b.builtin(op, &[base2, needle], Ty::Bool)));
+                }
                 "contains" | "Contains" | "startsWith" | "StartsWith" | "endsWith" | "EndsWith" | "hasPrefix" | "hasSuffix" | "includes" => {
                     if av.len() != 1 { return Ok(None); }
+                    // Kotlin `"abc".contains(Regex("b"))`: regex match anywhere in the string.
+                    if em.kotlin && name == "contains" && is_kt_regex(em, &margs[0]) {
+                        return Ok(Some(b.builtin(B::RegexHasMatch, &[recv, av[0]], Ty::Bool)));
+                    }
                     let op = match name {
                         "startsWith" | "StartsWith" | "hasPrefix" => B::StartsWith,
                         "endsWith" | "EndsWith" | "hasSuffix" => B::EndsWith,
@@ -10359,6 +10499,10 @@ fn emit_builtin_method(
                 }
                 "split" | "Split" => {
                     if av.len() != 1 { return Ok(None); }
+                    // Kotlin `s.split(Regex)` without limit.
+                    if em.kotlin && is_kt_regex(em, &margs[0]) {
+                        return Ok(Some(b.builtin(B::RegexSplit, &[av[0], recv], Ty::Unit)));
+                    }
                     // C# `s.Split(',')` passes a char literal (encoded as its code point): rebuild
                     // the 1-character separator string at compile time.
                     let sep = match margs.first() {
@@ -10394,6 +10538,34 @@ fn emit_builtin_method(
                     if av.len() != 1 { return Ok(None); }
                     // `"ab".repeat(n)` — string repetition through the portable `*` operator.
                     return Ok(Some(b.bin(BO::Mul, recv, av[0])));
+                }
+                "trimStart" | "trimEnd" if av.len() == 1 && em.kotlin => {
+                    // Kotlin `s.trimStart(ch)` / `s.trimEnd(ch)`: strip repeated occurrences of a
+                    // single character from the start/end only.
+                    let ch = b.builtin(B::StrFromCharCode, &[av[0]], Ty::Str);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    if name == "trimStart" {
+                        let ib = alloc::format!("__tcs_i_{}", b.block_count());
+                        b.define(&ib, z);
+                        let ic = ib.clone();
+                        b.while_loop(
+                            |bb| { let i = bb.load(&ic).map_err(|e| alloc::format!("{}", e))?; let i1 = bb.bin(BO::Add, i, one); let chv = bb.coll_op_ty(CollOp::Slice, &[recv, i, i1], Ty::Str); let eq = bb.bin(BO::Eq, chv, ch); let lt = bb.bin(BO::Lt, i, n); Ok(bb.bin(BinOp::And, lt, eq)) },
+                            |bb| { let i = bb.load(&ic).map_err(|e| alloc::format!("{}", e))?; let i1 = bb.bin(BO::Add, i, one); bb.define(&ic, i1); Ok(()) },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        let sv = b.load(&ib).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(Some(b.coll_op_ty(CollOp::Slice, &[recv, sv, n], Ty::Str)));
+                    }
+                    let ie = alloc::format!("__tce_i_{}", b.block_count());
+                    b.define(&ie, n);
+                    let ic = ie.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load(&ic).map_err(|e| alloc::format!("{}", e))?; let i1 = bb.bin(BO::Sub, i, one); let chv = bb.coll_op_ty(CollOp::Slice, &[recv, i1, i], Ty::Str); let eq = bb.bin(BO::Eq, chv, ch); let gt = bb.bin(BO::Gt, i, z); Ok(bb.bin(BinOp::And, gt, eq)) },
+                        |bb| { let i = bb.load(&ic).map_err(|e| alloc::format!("{}", e))?; let i1 = bb.bin(BO::Sub, i, one); bb.define(&ic, i1); Ok(()) },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let ev = b.load(&ie).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.coll_op_ty(CollOp::Slice, &[recv, z, ev], Ty::Str)));
                 }
                 "trimStart" | "trimEnd" => {
                     // trimStart: advance over leading whitespace; trimEnd: scan the end back over
@@ -10677,6 +10849,19 @@ fn emit_builtin_method(
                     let ok = b.bin(BO::Gt, end, z);
                     let en = b.if_else_value(ok, |_| Ok(end), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(b.coll_op_ty(CollOp::Slice, &[recv, z, en], Ty::Str)));
+                }
+                "lineSequence" | "lines" if av.is_empty() => {
+                    // Kotlin `String.lines()` / `lineSequence()`: split on `\n`, keeping the
+                    // trailing empty part after a final newline ("a\nb\n" -> [a, b, ]); the
+                    // empty string yields no lines.
+                    let nl = b.const_str("\n");
+                    let parts = b.builtin(B::Split, &[recv, nl], Ty::Unit);
+                    let z = b.const_i64(0);
+                    let rn = b.coll_op(CollOp::Len, &[recv]);
+                    let is_empty = b.bin(BO::Eq, rn, z);
+                    let empty_list = b.coll_op(CollOp::NewList, &[]);
+                    let res = b.if_else_value(is_empty, |_| Ok(empty_list), |_| Ok(parts)).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(res));
                 }
                 "lines" => {
                     let nl = b.const_str("\n");
