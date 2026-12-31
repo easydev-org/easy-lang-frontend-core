@@ -6418,7 +6418,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             | "replaceAfter" | "replaceBefore" | "replaceAfterLast" | "replaceBeforeLast" | "trimIndent" | "replaceIndent" | "prependIndent" | "toRegex"
             => RecvKind::Str,
             "lineSequence" => RecvKind::List,
-            "keys" | "Keys" | "instanceMembers" | "associateWith" | "associateBy" | "associate" | "groupBy" | "groupingBy" | "eachCount" | "mapValues" | "mapKeys" | "merge" | "computeIfAbsent" | "replaceAll" | "removeIf" | "filterValues" | "filterKeys" => RecvKind::Dict,
+            "keys" | "Keys" | "instanceMembers" | "associateWith" | "associateBy" | "associate" | "groupBy" | "groupingBy" | "eachCount" | "mapValues" | "mapKeys" | "merge" | "computeIfAbsent" | "replaceAll" | "removeIf" | "filterValues" | "filterKeys" | "getOrNull" | "getOrElse" | "getOrDefault" => RecvKind::Dict,
             "keySet" | "values" | "entrySet" | "toArray" | "asList" | "subList" => RecvKind::List,
             "stream" | "filter" | "map" | "mapToInt" | "mapToLong" | "mapToDouble" | "sorted"
             | "reversed" | "toList" | "toSet" | "toHashSet" | "toMutableSet" | "toMap" | "toMutableMap" | "contentEquals" | "where" | "every" | "any" | "count" | "fold" | "joinToString"
@@ -10069,6 +10069,71 @@ fn emit_list_slice(em: &Emitter, b: &mut FnBuilder, list: u32, from: u32, to: u3
     b.load("__lsl_out").map_err(|e| alloc::format!("{}", e))
 }
 
+/// Kotlin `String.replace(regex) { match -> replacement }` (all = true) and
+/// `replaceFirst(regex) { }` (all = false): walk left-to-right, find each match in the remaining
+/// slice, call the transform closure with the match result, and rebuild the string.
+fn emit_regex_replace_lambda(
+    em: &Emitter, b: &mut FnBuilder, recv: u32, re: u32, f: u32, all: bool,
+) -> Result<u32, String> {
+    use easy_lang_ir::{BinOp as BO, CollOp, B};
+    let _ = em;
+    let one = b.const_i64(1);
+    let z = b.const_i64(0);
+    let n = b.coll_op(CollOp::Len, &[recv]);
+    let outn = alloc::format!("__rrl_o_{}", b.block_count());
+    let posn = alloc::format!("__rrl_p_{}", b.block_count());
+    let donen = alloc::format!("__rrl_d_{}", b.block_count());
+    let empty = b.const_str("");
+    b.define(&outn, empty);
+    b.define(&posn, z);
+    b.define(&donen, z);
+    let oc = outn.clone(); let pc = posn.clone(); let dc = donen.clone();
+    b.while_loop(
+        |bb| {
+            let p = bb.load(&pc).map_err(|e| alloc::format!("{}", e))?;
+            let rest = bb.coll_op_ty(CollOp::Slice, &[recv, p, n], Ty::Str);
+            let m = bb.builtin(B::RegexFirstMatch, &[rest, re], Ty::Unit);
+            let z0 = bb.const_i64(0);
+            let has = bb.bin(BO::Ne, m, z0);
+            let dn = bb.load(&dc).map_err(|e| alloc::format!("{}", e))?;
+            let z1 = bb.const_i64(0);
+            let not_done = bb.bin(BO::Eq, dn, z1);
+            Ok(bb.bin(BinOp::And, has, not_done))
+        },
+        |bb| {
+            let p = bb.load(&pc).map_err(|e| alloc::format!("{}", e))?;
+            let rest = bb.coll_op_ty(CollOp::Slice, &[recv, p, n], Ty::Str);
+            let m = bb.builtin(B::RegexFirstMatch, &[rest, re], Ty::Unit);
+            let z0 = bb.const_i64(0);
+            let c1 = bb.const_i64(1);
+            let st = bb.builtin(B::RegexMatchField, &[m, z0], Ty::I64);
+            let en = bb.builtin(B::RegexMatchField, &[m, c1], Ty::I64);
+            let hit_abs = bb.bin(BO::Add, p, st);
+            let pre = bb.coll_op_ty(CollOp::Slice, &[recv, p, hit_abs], Ty::Str);
+            let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+            let cur1 = bb.bin(BO::Add, cur, pre);
+            // The transform receives `[match, group0]` so pair-field `it.value` (index 1) yields the
+            // matched text (and `it.first` the raw match object).
+            let g0 = bb.builtin(B::RegexMatchGroup, &[m, z0], Ty::Unit);
+            let payload = bb.coll_op(CollOp::NewList, &[m, g0]);
+            let repl = bb.call_ind(f, payload);
+            let cur2 = bb.bin(BO::Add, cur1, repl);
+            bb.define(&oc, cur2);
+            let abs_end = bb.bin(BO::Add, p, en);
+            bb.define(&pc, abs_end);
+            if !all {
+                let c2 = bb.const_i64(1);
+                bb.define(&dc, c2);
+            }
+            Ok(())
+        },
+    ).map_err(|e| alloc::format!("{}", e))?;
+    let p = b.load(&posn).map_err(|e| alloc::format!("{}", e))?;
+    let tail = b.coll_op_ty(CollOp::Slice, &[recv, p, n], Ty::Str);
+    let cur = b.load(&outn).map_err(|e| alloc::format!("{}", e))?;
+    Ok(b.bin(BO::Add, cur, tail))
+}
+
 /// Builtin methods on a receiver of a known kind (`Str` / `List` / `Dict` / `StrBuilder`).
 /// `recv` is the already-emitted receiver register; `av` holds the argument registers.
 /// Returns `Ok(Some(v))` when handled, `Ok(None)` when the method is not a builtin of this kind.
@@ -10661,6 +10726,12 @@ fn emit_builtin_method(
                     // Kotlin `"abc".replace(Regex("b"), "X")`: regex replacement when the first
                     // argument is a Regex value.
                     if em.kotlin && is_kt_regex(em, &margs[0]) {
+                        let is_fn = matches!(margs.get(1), Some(Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_)));
+                        if is_fn && name == "replace" {
+                            // Kotlin `s.replace(regex) { match -> replacement }`: walk matches and
+                            // call the transform lambda with the MatchResult value.
+                            return emit_regex_replace_lambda(em, b, recv, av[0], av[1], true).map(Some);
+                        }
                         let one = b.const_i64(1);
                         return Ok(Some(b.builtin(B::RegexReplace, &[av[0], recv, av[1], one], Ty::Str)));
                     }
@@ -10684,6 +10755,10 @@ fn emit_builtin_method(
                 }
                 "replaceFirst" if av.len() == 2 && em.kotlin && is_kt_regex(em, &margs[0]) => {
                     // Kotlin `"abc".replaceFirst(Regex("b"), "X")`: replace the first match only.
+                    let is_fn = matches!(margs.get(1), Some(Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_)));
+                    if is_fn {
+                        return emit_regex_replace_lambda(em, b, recv, av[0], av[1], false).map(Some);
+                    }
                     let z0 = b.const_i64(0);
                     return Ok(Some(b.builtin(B::RegexReplace, &[av[0], recv, av[1], z0], Ty::Str)));
                 }
@@ -16295,6 +16370,24 @@ fn emit_builtin_method(
                 "get" | "Get" => {
                     if av.len() != 1 { return Ok(None); }
                     return Ok(Some(b.coll_op(CollOp::DictGet, &[recv, av[0]])));
+                }
+                "getOrNull" if av.len() == 1 && em.kotlin => {
+                    return Ok(Some(b.coll_op(CollOp::DictGet, &[recv, av[0]])));
+                }
+                "getOrDefault" if av.len() == 2 && em.kotlin => {
+                    // Kotlin `Map.getOrDefault(k, default)`: value or default when absent.
+                    let cur = b.coll_op(CollOp::DictGet, &[recv, av[0]]);
+                    let z = b.const_i64(0);
+                    let present = b.bin(BO::Ne, cur, z);
+                    return b.if_else_value(present, |_| Ok(cur), |_| Ok(av[1])).map_err(|e| alloc::format!("{}", e)).map(Some);
+                }
+                "getOrElse" if av.len() == 2 && em.kotlin => {
+                    // Kotlin `Map.getOrElse(k) { default }`: value or lambda result when absent.
+                    let cur = b.coll_op(CollOp::DictGet, &[recv, av[0]]);
+                    let z = b.const_i64(0);
+                    let present = b.bin(BO::Ne, cur, z);
+                    let dflt = av[1];
+                    return b.if_else_value(present, |_| Ok(cur), |bb| Ok(bb.apply(dflt, &[]))).map_err(|e| alloc::format!("{}", e)).map(Some);
                 }
                 "putIfAbsent" if av.len() == 2 => {
                     // `m.putIfAbsent(k, () => v)`: insert and return the value only when the key
@@ -34107,6 +34200,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     let sym = js_sym_new(tyname);
                     return Ok(b.call_extern(&sym, &[], Ty::Unit));
                 }
+                if em.kotlin && matches!(tyname, "HashSet" | "LinkedHashSet" | "TreeSet" | "ArrayDeque" | "Deque" | "Stack" | "Queue" | "PriorityQueue") {
+                    // Kotlin value-model collections: keep the internal list so add/addFirst/
+                    // addLast/removeFirst/removeLast/size/toList all operate on the same model.
+                    let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                    return Ok(out);
+                }
                 if em.host_jvm && matches!(tyname, "HashSet" | "LinkedHashSet" | "TreeSet" | "ArrayDeque" | "Deque" | "Stack" | "Queue" | "PriorityQueue") {
                     let real = match tyname {
                         "HashSet" => "java/util/HashSet",
@@ -36689,9 +36788,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     let tk = b.builtin(easy_lang_ir::B::TypeOf, &[rv], Ty::Str);
                     let strk = b.const_str("str");
                     let is_s = b.bin(BinOp::Eq, tk, strk);
-                    let parsed = b.builtin(easy_lang_ir::B::StrToInt, &[rv], Ty::I64);
-                    let trunc = b.builtin(easy_lang_ir::B::NumTrunc, &[rv], Ty::I64);
-                    return b.if_else_value(is_s, |_| Ok(parsed), |_| Ok(trunc)).map_err(|e| alloc::format!("{}", e));
+                    // Evaluate only the taken branch: NumTrunc rejects strings and StrToInt rejects
+                    // numbers, so computing both eagerly would fault.
+                    return b.if_else_value(is_s,
+                        |bb| Ok(bb.builtin(easy_lang_ir::B::StrToInt, &[rv], Ty::I64)),
+                        |bb| Ok(bb.builtin(easy_lang_ir::B::NumTrunc, &[rv], Ty::I64)),
+                    ).map_err(|e| alloc::format!("{}", e));
                 }
                 if is_kotlin_atomic(em, recv) {
                     // AtomicInteger/Long/Boolean/Reference: linearizable read-modify-write
