@@ -34413,8 +34413,39 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
             // Kotlin `xs.sumOf { it * 2 }` — map then sum.
             if name == "sumOf" && args.len() == 2 && em.kotlin {
-                let xs = emit_expr(em, b, &args[0])?;
+                let mut xs = emit_expr(em, b, &args[0])?;
                 let f = emit_expr(em, b, &args[1])?;
+                // For a String receiver, the selector lambda receives character code points
+                // (as `String.map` does); the generic map loop below indexes the sequence with
+                // ListGet, so materialise the code point list first.
+                if matches!(recv_kind_of(em, &args[0]), RecvKind::Str) {
+                    let sv = xs;
+                    let sn = b.coll_op(easy_lang_ir::CollOp::Len, &[sv]);
+                    let z0 = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let codes = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                    let cn = alloc::format!("__scod_c_{}", b.block_count());
+                    let snn = alloc::format!("__scod_s_{}", b.block_count());
+                    b.define(&cn, codes);
+                    b.define(&snn, sv);
+                    b.define("__scod_i", z0);
+                    let cc = cn.clone(); let sc = snn.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__scod_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, sn)) },
+                        |bb| {
+                            let i = bb.load("__scod_i").map_err(|e| alloc::format!("{}", e))?;
+                            let s2 = bb.load(&sc).map_err(|e| alloc::format!("{}", e))?;
+                            let ch = bb.builtin(easy_lang_ir::B::StrCharCodeAt, &[s2, i], Ty::I64);
+                            let cur = bb.load(&cc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.builtin(easy_lang_ir::B::Append, &[cur, ch], Ty::Unit);
+                            bb.define(&cc, nx);
+                            let i2 = bb.bin(BinOp::Add, i, one);
+                            bb.define("__scod_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    xs = b.load(&cn).map_err(|e| alloc::format!("{}", e))?;
+                }
                 let mapped = emit_array_method(em, b, "map", xs, f)?;
                 // Sum as a double when any mapped value is a Float/Double (Kotlin sumOf { 1.5 }).
                 let tk = b.builtin(easy_lang_ir::B::TypeOf, &[mapped], Ty::Str);
