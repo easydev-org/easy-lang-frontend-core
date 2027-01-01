@@ -6474,7 +6474,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             | "trim" | "maxOrNull" | "minOrNull" | "elementAt" | "elementAtOrNull" | "single" | "singleOrNull" | "joinToString"
             | "replaceAfter" | "replaceBefore" | "replaceAfterLast" | "replaceBeforeLast" | "trimIndent" | "replaceIndent" | "prependIndent" | "toRegex"
             | "replaceRange" | "removeRange" | "subSequence" | "orEmpty"
-            | "firstOrNull" | "lastOrNull"
+            | "firstOrNull" | "lastOrNull" | "concatToString"
             => RecvKind::Str,
             "toMutableList" => RecvKind::List,
             "lineSequence" => RecvKind::List,
@@ -10241,6 +10241,9 @@ fn emit_builtin_method(
     match kind {
         RecvKind::Str => {
             match name {
+                "concatToString" if av.is_empty() && em.kotlin => {
+                    return Ok(Some(recv));
+                }
                 "count" | "size" | "length" | "Length" | "len" if av.is_empty() => {
                     return Ok(Some(b.coll_op(CollOp::Len, &[recv])));
                 }
@@ -13184,6 +13187,48 @@ fn emit_builtin_method(
         }
         RecvKind::List => {
             match name {
+                // Kotlin `CharArray.concatToString()` / `chars.concatToString(offset, length)`:
+                // join the code points into a String. When the value is actually a String
+                // (this model keeps `String.toCharArray()` as a String), return it unchanged.
+                "concatToString" if em.kotlin && av.len() <= 2 => {
+                    let chars = recv;
+                    let tk0 = b.builtin(B::TypeOf, &[chars], Ty::Str);
+                    let sk0 = b.const_str("str");
+                    let is_s0 = b.bin(BinOp::Eq, tk0, sk0);
+                    let n = b.coll_op(easy_lang_ir::CollOp::Len, &[chars]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    // `concatToString(startIndex, endIndex)` — both bounds are indices (end exclusive).
+                    let (start, end) = if av.len() == 2 {
+                        (av[0], av[1])
+                    } else { (z, n) };
+                    let outn = alloc::format!("__cts_o_{}", b.block_count());
+                    let empt = b.const_str("");
+                    b.define(&outn, empt);
+                    b.define("__cts_i", start);
+                    let on = outn.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__cts_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, end)) },
+                        |bb| {
+                            let i = bb.load("__cts_i").map_err(|e| alloc::format!("{}", e))?;
+                            let cp = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[chars, i]);
+                            // Elements may be code point ints or 1-char strings (`toCharArray()`).
+                            let tkx = bb.builtin(B::TypeOf, &[cp], Ty::Str);
+                            let skx = bb.const_str("str");
+                            let is_sx = bb.bin(BinOp::Eq, tkx, skx);
+                            let chx = bb.builtin(easy_lang_ir::B::StrFromCharCode, &[cp], Ty::Str);
+                            let ch = bb.if_else_value(is_sx, |_| Ok(cp), |_| Ok(chx)).map_err(|e| alloc::format!("{}", e))?;
+                            let cur = bb.load(&on).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.bin(BinOp::Add, cur, ch);
+                            bb.define(&on, nx);
+                            let i2 = bb.bin(BinOp::Add, i, one);
+                            bb.define("__cts_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let joined = b.load(&outn).map_err(|e| alloc::format!("{}", e))?;
+                    return b.if_else_value(is_s0, |_| Ok(chars), |_| Ok(joined)).map_err(|e| alloc::format!("{}", e)).map(Some);
+                }
                 // Numeric conversion methods on an integer result that was classified as a List
                 // value (e.g. `"abc".count().toLong()`): treat as a number -> integral identity.
                 "toLong" | "toInt" | "toShort" | "toByte" if av.is_empty() => {
@@ -36794,6 +36839,66 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
             // `String(x)` (JS/Python/Java-style conversion) — but not when the user declared a
             // struct named `String`.
+            if name == "String" && args.len() == 1 && em.kotlin
+                && matches!(&args[0], Expr::Call(n, _) if n == "charArrayOf" || n == "CharArray" || n == "toCharArray")
+            {
+                // Kotlin `String(charArrayOf('A', 'B'))` / `String(chars)`: concatenate the code points.
+                let chars = emit_expr(em, b, &args[0])?;
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[chars]);
+                let z = b.const_i64(0);
+                let one = b.const_i64(1);
+                let outn = alloc::format!("__cars_o_{}", b.block_count());
+                let empt = b.const_str("");
+                    b.define(&outn, empt);
+                b.define("__cars_i", z);
+                let on = outn.clone();
+                b.while_loop(
+                    |bb| { let i = bb.load("__cars_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__cars_i").map_err(|e| alloc::format!("{}", e))?;
+                        let cp = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[chars, i]);
+                        let ch = bb.builtin(easy_lang_ir::B::StrFromCharCode, &[cp], Ty::Str);
+                        let cur = bb.load(&on).map_err(|e| alloc::format!("{}", e))?;
+                        let nx = bb.bin(BinOp::Add, cur, ch);
+                        bb.define(&on, nx);
+                        let i2 = bb.bin(BinOp::Add, i, one);
+                        bb.define("__cars_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return b.load(&outn).map_err(|e| alloc::format!("{}", e));
+            }
+            if name == "String" && args.len() == 3 && em.kotlin
+                && matches!(&args[0], Expr::Call(n, _) if n == "charArrayOf" || n == "CharArray" || n == "toCharArray")
+            {
+                // Kotlin `String(chars, offset, length)`.
+                let chars = emit_expr(em, b, &args[0])?;
+                let off = emit_expr(em, b, &args[1])?;
+                let len = emit_expr(em, b, &args[2])?;
+                let z = b.const_i64(0);
+                let one = b.const_i64(1);
+                let end = b.bin(BinOp::Add, off, len);
+                let outn = alloc::format!("__cars3_o_{}", b.block_count());
+                let empt = b.const_str("");
+                    b.define(&outn, empt);
+                b.define("__cars3_i", off);
+                let on = outn.clone();
+                b.while_loop(
+                    |bb| { let i = bb.load("__cars3_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, end)) },
+                    |bb| {
+                        let i = bb.load("__cars3_i").map_err(|e| alloc::format!("{}", e))?;
+                        let cp = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[chars, i]);
+                        let ch = bb.builtin(easy_lang_ir::B::StrFromCharCode, &[cp], Ty::Str);
+                        let cur = bb.load(&on).map_err(|e| alloc::format!("{}", e))?;
+                        let nx = bb.bin(BinOp::Add, cur, ch);
+                        bb.define(&on, nx);
+                        let i2 = bb.bin(BinOp::Add, i, one);
+                        bb.define("__cars3_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return b.load(&outn).map_err(|e| alloc::format!("{}", e));
+            }
             if name == "String" && args.len() == 1 && !em.structs.contains_key("String") && !em.fns.contains_key("String") {
                 let v = emit_expr(em, b, &args[0])?;
                 return Ok(b.builtin(easy_lang_ir::B::Str, &[v], Ty::Str));
@@ -37593,7 +37698,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         if let Some(arg_e) = args.get(k) {
                             let is_exc = matches!(arg_e, Expr::Var(v) if matches!(em.var_types.borrow().get(v).map(|c| c.as_str()), Some(c) if is_std_class(c)))
                                 || matches!(arg_e, Expr::Call(n, _) if is_std_class(n.strip_prefix("__new_").unwrap_or(n)));
-                            if is_exc {
+                            if is_exc && !matches!(arg_e, Expr::Call(n, _) if n == "String" || n == "__new_String") {
                                 v = b.obj_get_typed(v, "__tostr", Ty::Str);
                             }
                         }
