@@ -39409,6 +39409,13 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         return Ok(b.builtin(easy_lang_ir::B::RegexHasMatch, &[text, rv], Ty::Bool));
                     }
                     "replace" if margs.len() == 2 && is_kt_regex(em, recv) => {
+                        // `Regex.replace(text) { match -> replacement }`: lambda replacement.
+                        if matches!(&margs[1], Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_)) {
+                            let rv = emit_expr(em, b, recv)?;
+                            let text = emit_expr(em, b, &margs[0])?;
+                            let f = emit_expr(em, b, &margs[1])?;
+                            return emit_regex_replace_lambda(em, b, text, rv, f, true);
+                        }
                         let rv = emit_expr(em, b, recv)?;
                         let text = emit_expr(em, b, &margs[0])?;
                         let repl = emit_expr(em, b, &margs[1])?;
@@ -39416,6 +39423,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         return Ok(b.builtin(easy_lang_ir::B::RegexReplace, &[rv, text, repl, one], Ty::Str));
                     }
                     "replaceFirst" if margs.len() == 2 && is_kt_regex(em, recv) => {
+                        if matches!(&margs[1], Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_)) {
+                            let rv = emit_expr(em, b, recv)?;
+                            let text = emit_expr(em, b, &margs[0])?;
+                            let f = emit_expr(em, b, &margs[1])?;
+                            return emit_regex_replace_lambda(em, b, text, rv, f, false);
+                        }
                         let rv = emit_expr(em, b, recv)?;
                         let text = emit_expr(em, b, &margs[0])?;
                         let repl = emit_expr(em, b, &margs[1])?;
