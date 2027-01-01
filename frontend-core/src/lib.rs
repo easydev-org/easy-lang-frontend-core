@@ -11391,7 +11391,20 @@ fn emit_builtin_method(
                     let pre = b.coll_op_ty(CollOp::Slice, &[recv, z, lim2], Ty::Str);
                     let has = b.builtin(B::Contains, &[pre, needle], Ty::Bool);
                     let idx = b.builtin(B::LastIndex, &[pre, needle], Ty::I64);
-                    return Ok(Some(b.if_else_value(has, |_| Ok(idx), |_| Ok(neg)).map_err(|e| alloc::format!("{}", e))?));
+                    let res = b.if_else_value(has, |_| Ok(idx), |_| Ok(neg)).map_err(|e| alloc::format!("{}", e))?;
+                    if em.kotlin {
+                        // Kotlin `lastIndexOf("", startIndex)`: clamp(startIndex, 0, len) when
+                        // startIndex >= 0, else -1.
+                        let nn = b.coll_op(CollOp::Len, &[needle]);
+                        let empty_needle = b.bin(BO::Eq, nn, z);
+                        let nonneg = b.bin(BO::Ge, av[1], z);
+                        // `min(startIndex, length)` (not startIndex+1).
+                        let lt_n = b.bin(BO::Lt, av[1], n);
+                        let clamped = b.if_else_value(lt_n, |_| Ok(av[1]), |_| Ok(n)).map_err(|e| alloc::format!("{}", e))?;
+                        let e_res = b.if_else_value(nonneg, |_| Ok(clamped), |_| Ok(neg)).map_err(|e| alloc::format!("{}", e))?;
+                        return b.if_else_value(empty_needle, |_| Ok(e_res), |_| Ok(res)).map_err(|e| alloc::format!("{}", e)).map(Some);
+                    }
+                    return Ok(Some(res));
                 }
                 "repeat" => {
                     if av.len() != 1 { return Ok(None); }
