@@ -6508,8 +6508,8 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
         Expr::Method(r, m, _) if matches!(m.as_str(), "filter" | "filterNot") && matches!(recv_kind_of(em, r), RecvKind::Dict) => RecvKind::Dict,
         Expr::Method(r, m, _) if matches!(m.as_str(), "maxByOrNull" | "minByOrNull" | "maxBy" | "minBy") && matches!(recv_kind_of(em, r), RecvKind::Dict) => RecvKind::List,
         Expr::Method(_, m, _) if matches!(m.as_str(), "maxByOrNull" | "minByOrNull" | "maxBy" | "minBy" | "maxOf" | "minOf" | "maxOfOrNull" | "minOfOrNull") => RecvKind::Unknown,
-        // `reversed()` on a String returns a String; on a list it returns a list.
-        Expr::Method(r, m, _) if m == "reversed" => match recv_kind_of(em, r) {
+        // `reversed()` / `asReversed()` on a String returns a String; on a list it returns a list.
+        Expr::Method(r, m, _) if matches!(m.as_str(), "reversed" | "asReversed") => match recv_kind_of(em, r) {
             RecvKind::Str => RecvKind::Str,
             _ => RecvKind::List,
         },
@@ -11437,7 +11437,7 @@ fn emit_builtin_method(
                     let en_v = b.load(&iend).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(b.coll_op_ty(CollOp::Slice, &[recv, z, en_v], Ty::Str)));
                 }
-                "reversed" => {
+                "reversed" | "asReversed" => {
                     // Kotlin `String.reversed()` -> reverse the characters.
                     let n = b.coll_op(CollOp::Len, &[recv]);
                     let out = b.const_str("");
@@ -16568,6 +16568,48 @@ fn emit_builtin_method(
                         return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
                     }
                     return Ok(Some(b.builtin(B::Sorted, &[recv], Ty::Unit)));
+                }
+                "reduceRightOrNull" | "reduceRightIndexedOrNull" if em.kotlin && av.len() == 1 => {
+                    let f = av[0];
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let empty = b.bin(BO::Eq, n, zero);
+                    let an = alloc::format!("__fron_a_{}", b.block_count());
+                    let rn = alloc::format!("__fron_r_{}", b.block_count());
+                    b.define(&rn, recv);
+                    let n1 = b.bin(BO::Sub, n, one);
+                    let last = b.coll_op(CollOp::ListGet, &[recv, n1]);
+                    let seeded = b.if_else_value(empty, |_| Ok(zero), |_| Ok(last)).map_err(|e| alloc::format!("{}", e))?;
+                    b.define(&an, seeded);
+                    let count = b.if_else_value(empty, |_| Ok(zero), |_| Ok(n1)).map_err(|e| alloc::format!("{}", e))?;
+                    let nn = alloc::format!("__fron_n_{}", b.block_count());
+                    b.define(&nn, count);
+                    b.define("__fron_i", zero);
+                    let rnc = rn.clone(); let anc = an.clone(); let nnc = nn.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__fron_i").map_err(|e| alloc::format!("{}", e))?; let nv = bb.load(&nnc).map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, nv)) },
+                        |bb| {
+                            let i = bb.load("__fron_i").map_err(|e| alloc::format!("{}", e))?;
+                            let nv = bb.load(&nnc).map_err(|e| alloc::format!("{}", e))?;
+                            let n1b = bb.bin(BO::Sub, nv, one);
+                            let idx = bb.bin(BO::Sub, n1b, i);
+                            let src = bb.load(&rnc).map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[src, idx]);
+                            let acc = bb.load(&anc).map_err(|e| alloc::format!("{}", e))?;
+                            let r = if name == "reduceRightIndexedOrNull" {
+                                bb.apply(f, &[idx, x, acc])
+                            } else {
+                                bb.call_ind2(f, x, acc)
+                            };
+                            bb.define(&anc, r);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__fron_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let res = b.load(&an).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.if_else_value(empty, |_| Ok(zero), |_| Ok(res)).map_err(|e| alloc::format!("{}", e))?));
                 }
                 "foldRightIndexed" | "reduceRightIndexed" if em.kotlin && ((name == "foldRightIndexed" && av.len() == 2) || (name == "reduceRightIndexed" && av.len() == 1)) => {
                     // Kotlin `foldRightIndexed(init) { i, x, acc -> }`: fold from the last element
