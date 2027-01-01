@@ -38705,6 +38705,42 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         let _ = margs;
                         return Ok(res);
                     }
+                    "digitToIntOrNull" if margs.len() <= 1 && em.kotlin => {
+                        // Kotlin `Char.digitToIntOrNull()` / `'5'.digitToIntOrNull(16)`: digit value,
+                        // or null (0) when the char is not a digit in the base (default 10).
+                        let rv = emit_expr(em, b, recv)?;
+                        let tk = b.builtin(easy_lang_ir::B::TypeOf, &[rv], Ty::Str);
+                        let strk = b.const_str("str");
+                        let is_s = b.bin(BinOp::Eq, tk, strk);
+                        let z0 = b.const_i64(0);
+                        let code = b.builtin(easy_lang_ir::B::StrCharCodeAt, &[rv, z0], Ty::I64);
+                        let cp = b.if_else_value(is_s, |_| Ok(code), |_| Ok(rv)).map_err(|e| alloc::format!("{}", e))?;
+                        let c48 = b.const_i64(48); let c57 = b.const_i64(57);
+                        let c65 = b.const_i64(65); let c90 = b.const_i64(90);
+                        let c97 = b.const_i64(97); let c122 = b.const_i64(122);
+                        let ca = b.const_i64(87);
+                        let cA = b.const_i64(55);
+                        let d_ge = b.bin(BinOp::Ge, cp, c48); let d_le = b.bin(BinOp::Le, cp, c57);
+                        let is_dig = b.bin(BinOp::And, d_ge, d_le);
+                        let a_ge = b.bin(BinOp::Ge, cp, c97); let a_le = b.bin(BinOp::Le, cp, c122);
+                        let is_alpha = b.bin(BinOp::And, a_ge, a_le);
+                        let u_ge = b.bin(BinOp::Ge, cp, c65); let u_le = b.bin(BinOp::Le, cp, c90);
+                        let is_upper = b.bin(BinOp::And, u_ge, u_le);
+                        let d = b.bin(BinOp::Sub, cp, c48);
+                        let a = b.bin(BinOp::Sub, cp, ca);
+                        let ua = b.bin(BinOp::Sub, cp, cA);
+                        let lower = b.if_else_value(is_alpha, |_| Ok(a), |_| Ok(d)).map_err(|e| alloc::format!("{}", e))?;
+                        let with_u = b.if_else_value(is_upper, |_| Ok(ua), |_| Ok(lower)).map_err(|e| alloc::format!("{}", e))?;
+                        let val = b.if_else_value(is_dig, |_| Ok(d), |_| Ok(with_u)).map_err(|e| alloc::format!("{}", e))?;
+                        let alpha_or_upper = b.bin(BinOp::Or, is_alpha, is_upper);
+                        let valid_kind = b.bin(BinOp::Or, is_dig, alpha_or_upper);
+                        let radix = if margs.len() == 1 { emit_expr(em, b, &margs[0])? } else { b.const_i64(10) };
+                        let in_radix = b.bin(BinOp::Lt, val, radix);
+                        let nonneg = b.bin(BinOp::Ge, val, z0);
+                        let rn = b.bin(BinOp::And, in_radix, nonneg);
+                        let ok = b.bin(BinOp::And, valid_kind, rn);
+                        return b.if_else_value(ok, |_| Ok(val), |_| Ok(z0)).map_err(|e| alloc::format!("{}", e));
+                    }
                     // Kotlin `"text".find(Regex(...))` / `"text".findAll(Regex(...))`: the String is
                     // the input text and the Regex is the pattern.
                     "find" if margs.len() == 1 && is_kt_regex(em, &margs[0]) => {
