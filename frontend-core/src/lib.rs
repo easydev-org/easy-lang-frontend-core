@@ -35396,6 +35396,25 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let one = b.const_i64(1);
                 return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[one, r]));
             }
+            // Prefix/postfix increment in expression position: `++x` returns the new value;
+            // `x++` updates the variable and yields the old value.
+            if name == "__pre_incdec" && args.len() == 2 {
+                let newv = emit_expr(em, b, &args[1])?;
+                if let Expr::Str(nm) = &args[0] {
+                    b.define(nm, newv);
+                }
+                return Ok(newv);
+            }
+            if name == "__post_incdec" && args.len() == 2 {
+                let oldv = if let Expr::Str(nm) = &args[0] {
+                    b.load(nm).map_err(|e| alloc::format!("{}", e))?
+                } else { b.const_i64(0) };
+                let newv = emit_expr(em, b, &args[1])?;
+                if let Expr::Str(nm) = &args[0] {
+                    b.define(nm, newv);
+                }
+                return Ok(oldv);
+            }
             // Kotlin `Char(code)` constructor: a Char is a code point int in this model.
             if em.kotlin && name == "Char" && args.len() == 1 && !em.fns.contains_key("Char") {
                 return emit_expr(em, b, &args[0]);

@@ -390,7 +390,7 @@ fn tokenize_with(src: &str, interp: bool, dart_single: bool) -> Result<Vec<Tk>, 
             match &b[i..i + 2] {
                 b"==" => Some("=="), b"!=" => Some("!="), b"<=" => Some("<="), b">=" => Some(">="),
                 b"&&" => Some("&&"), b"||" => Some("||"), b"+=" => Some("+="), b"-=" => Some("-="),
-                b"++" => Some("++"), b"--" => Some("--"), b"*=" => Some("*="), b"/=" => Some("/="),
+                b"++" => Some("++"), b"--" => Some("--"), b"*=" => Some("*="), b"/=" => Some("/="), b"%=" => Some("%="),
                 b"->" => Some("->"), b"=>" => Some("=>"), b"<-" => Some("<-"), b"::" => Some("::"), b".." => Some(".."),
                 b":=" => Some(":="), b"?." => Some("?."), b"?:" => Some("?:"), b"??" => Some("??"), b"!!" => Some("!!"),
                 b"~/" => Some("~/"),
@@ -3762,7 +3762,8 @@ impl P {
         let compound = if self.at_op("+=") { Some(BinOp::Add) }
             else if self.at_op("-=") { Some(BinOp::Sub) }
             else if self.at_op("*=") { Some(BinOp::Mul) }
-            else if self.at_op("/=") { Some(BinOp::Div) } else { None };
+            else if self.at_op("/=") { Some(BinOp::Div) }
+            else if self.at_op("%=") { Some(BinOp::Mod) } else { None };
         if self.at_op("=") || compound.is_some() {
             self.i += 1;
             let rhs0 = self.expr()?;
@@ -4310,7 +4311,8 @@ impl P {
         let compound = if self.at_op("+=") { Some(BinOp::Add) }
             else if self.at_op("-=") { Some(BinOp::Sub) }
             else if self.at_op("*=") { Some(BinOp::Mul) }
-            else if self.at_op("/=") { Some(BinOp::Div) } else { None };
+            else if self.at_op("/=") { Some(BinOp::Div) }
+            else if self.at_op("%=") { Some(BinOp::Mod) } else { None };
         if self.at_op("=") || compound.is_some() {
             self.i += 1;
             let rhs0 = self.expr()?;
@@ -4849,6 +4851,21 @@ impl P {
                     continue;
                 }
             }
+            if self.at_op("++") || self.at_op("--") {
+                // Postfix increment/decrement in expression position: `x++` yields the old value.
+                let inc = self.at_op("++");
+                self.i += 1;
+                if let Expr::Var(n) = &l {
+                    let op = if inc { BinOp::Add } else { BinOp::Sub };
+                    l = Expr::Call(
+                        String::from("__post_incdec"),
+                        alloc::vec![Expr::Str(n.clone()), Expr::Bin(op, Box::new(Expr::Var(n.clone())), Box::new(Expr::Int(1)))],
+                    );
+                } else {
+                    return Err("demo: bad ++ target".to_string());
+                }
+                continue;
+            }
             if self.syn.kotlin && self.at_op("..") {
                 self.i += 1;
                 let r = self.mul()?;
@@ -4934,6 +4951,20 @@ impl P {
             return Ok(Expr::Call(alloc::string::String::from("__try_expr"), alloc::vec![mk(tbody), mk(hbody)]));
         }
         if self.at_kw("await") { self.i += 1; if let Some(e) = self.try_lambda()? { return Ok(e); } return Ok(Expr::Call(alloc::string::String::from("__await"), alloc::vec![self.unary()?])); }
+        if self.at_op("++") || self.at_op("--") {
+            // Prefix increment/decrement in expression position: `++x` / `--x`.
+            let inc = self.at_op("++");
+            self.i += 1;
+            let target = self.unary()?;
+            if let Expr::Var(n) = &target {
+                let op = if inc { BinOp::Add } else { BinOp::Sub };
+                return Ok(Expr::Call(
+                    String::from("__pre_incdec"),
+                    alloc::vec![Expr::Str(n.clone()), Expr::Bin(op, Box::new(Expr::Var(n.clone())), Box::new(Expr::Int(1)))],
+                ));
+            }
+            return Err("demo: bad ++ target".to_string());
+        }
         if self.at_op("-") { self.i += 1; return Ok(Expr::Neg(Box::new(self.unary()?))); }
         if self.at_op("!") || self.at_kw("not") { self.i += 1; return Ok(Expr::Not(Box::new(self.unary()?))); }
         if self.at_op("&") || self.at_op("*") || self.at_op("~") { self.i += 1; return self.unary(); }
