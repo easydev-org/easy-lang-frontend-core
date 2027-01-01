@@ -6543,6 +6543,9 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
         Expr::Method(_, m, _) if matches!(m.as_str(), "onReceive" | "onAwait") => RecvKind::Unknown,
         // `"abc"[1]` yields a 1-char String in this model: chained String methods see Str kind.
         Expr::Index(a, _) if matches!(recv_kind_of(em, a), RecvKind::Str) => RecvKind::Str,
+        // Kotlin `"abc".first()` / `.last()` is a Char (code point int here): leave the kind
+        // Unknown so the generic Char methods (`.uppercase()`, `.isLetter()`, ...) handle it.
+        Expr::Method(r, m, _) if matches!(m.as_str(), "first" | "last") && matches!(recv_kind_of(em, r), RecvKind::Str) => RecvKind::Unknown,
         // Kotlin scope functions `x.apply { }` / `x.also { }` return the receiver.
         Expr::Method(r, m, _) if matches!(m.as_str(), "apply" | "also") => recv_kind_of(em, r),
         // `asIterable()` / `asSequence()` keep the receiver kind (String stays a Char sequence).
