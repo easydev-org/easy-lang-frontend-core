@@ -14142,14 +14142,15 @@ fn emit_builtin_method(
                     // Kotlin `asReversed()` returns the elements in reverse order in the eager model.
                     return Ok(Some(b.builtin(B::Reversed, &[recv], Ty::Unit)));
                 }
-                "maxWithOrNull" | "minWithOrNull" if av.len() == 1 && em.kotlin => {
-                    // Kotlin `maxWithOrNull(comparator)`: max/min by comparator lambda (a, b -> Int)
-                    // or compareBy selector.
-                    let f = match margs.first() {
-                        Some(Expr::Call(n2, a2)) if (n2 == "compareBy" || n2 == "compareByDescending") && a2.len() == 1 => emit_expr(em, b, &a2[0])?,
-                        _ => av[0],
+                "maxWith" | "minWith" | "maxWithOrNull" | "minWithOrNull" if av.len() == 1 && em.kotlin => {
+                    // Kotlin `maxWith(comparator)` / `minWith(comparator)` / `maxWithOrNull` /
+                    // `minWithOrNull`: max/min by comparator lambda (a, b -> Int) or compareBy selector.
+                    // A compareBy selector maps elements to keys: compare the keys directly.
+                    let (f, descending) = match margs.first() {
+                        Some(Expr::Call(n2, a2)) if (n2 == "compareBy" || n2 == "compareByDescending") && a2.len() == 1 => (emit_expr(em, b, &a2[0])?, n2 == "compareByDescending"),
+                        _ => (av[0], false),
                     };
-                    let is_max = name == "maxWithOrNull";
+                    let is_max = name.starts_with("max");
                     let n = b.coll_op(CollOp::Len, &[recv]);
                     let z = b.const_i64(0);
                     let one = b.const_i64(1);
@@ -14166,9 +14167,18 @@ fn emit_builtin_method(
                             let x = bb.coll_op(CollOp::ListGet, &[recv, i]);
                             let cur = bb.load(&rnc).map_err(|e| alloc::format!("{}", e))?;
                             // Kotlin comparator returns negative when `x` comes BEFORE `cur`.
-                            let c = bb.call_ind2(f, x, cur);
-                            let zz = bb.const_i64(0);
-                            let better = if is_max { bb.bin(BO::Gt, c, zz) } else { bb.bin(BO::Lt, c, zz) };
+                            // For compareBy selectors (single-arg key lambda) compare the keys.
+                            let is_sel = matches!(margs.first(), Some(Expr::Call(n2, a2)) if (n2 == "compareBy" || n2 == "compareByDescending") && a2.len() == 1);
+                            let better = if is_sel {
+                                let kx = bb.call_ind(f, x);
+                                let kc = bb.call_ind(f, cur);
+                                let want_gt = if descending { !is_max } else { is_max };
+                                if want_gt { bb.bin(BO::Gt, kx, kc) } else { bb.bin(BO::Lt, kx, kc) }
+                            } else {
+                                let c = bb.call_ind2(f, x, cur);
+                                let zz = bb.const_i64(0);
+                                if is_max { bb.bin(BO::Gt, c, zz) } else { bb.bin(BO::Lt, c, zz) }
+                            };
                             let nr = bb.if_else_value(better, |_| Ok(x), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
                             bb.define(&rnc, nr);
                             let inow = bb.load("__mw_i").map_err(|e| alloc::format!("{}", e))?;
