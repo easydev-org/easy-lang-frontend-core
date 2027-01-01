@@ -38493,6 +38493,28 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let m = Expr::Method(recv.clone(), mname.clone(), new_args);
                 return emit_expr(em, b, &m);
             }
+            // Kotlin named arguments on `padStart`/`padEnd`: `padStart(length = 5, padChar = '*')`.
+            if em.kotlin && matches!(mname.as_str(), "padStart" | "padEnd") && margs.iter().any(|a| matches!(a, Expr::Call(n, _) if n == "__named")) {
+                let mut len_e: Option<Expr> = None;
+                let mut pad_e: Option<Expr> = None;
+                for a in margs.iter() {
+                    if let Expr::Call(n, aa) = a {
+                        if n == "__named" && aa.len() == 2 {
+                            if let Expr::Str(key) = &aa[0] {
+                                match key.as_str() { "length" => len_e = Some(aa[1].clone()), "padChar" => pad_e = Some(aa[1].clone()), _ => {} }
+                                continue;
+                            }
+                        }
+                    }
+                    if len_e.is_none() { len_e = Some(a.clone()); }
+                    else if pad_e.is_none() { pad_e = Some(a.clone()); }
+                }
+                let mut new_args: Vec<Expr> = Vec::new();
+                if let Some(z) = len_e { new_args.push(z); }
+                if let Some(p) = pad_e { new_args.push(p); }
+                let m = Expr::Method(recv.clone(), mname.clone(), new_args);
+                return emit_expr(em, b, &m);
+            }
             // Kotlin named arguments on `windowed`/`chunked`: rewrite `windowed(2, partialWindows = true)`
             // / `windowed(2, step = 2, partialWindows = true)` into positional form before dispatch.
             if em.kotlin && mname == "windowed" && margs.iter().any(|a| matches!(a, Expr::Call(n, _) if n == "__named")) {
