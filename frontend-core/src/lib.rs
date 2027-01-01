@@ -13116,6 +13116,47 @@ fn emit_builtin_method(
                     ).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(b.load(&oname).map_err(|e| alloc::format!("{}", e))?));
                 }
+                "maxOf" | "minOf" | "maxOfOrNull" | "minOfOrNull" if av.len() == 1 && em.kotlin => {
+                    // Kotlin `"abc".maxOf { it.code }` / `minOf { ... }` over character code points.
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let is_max = matches!(name, "maxOf" | "maxOfOrNull");
+                    let nullable = matches!(name, "maxOfOrNull" | "minOfOrNull");
+                    let empty = b.bin(BO::Eq, n, z);
+                    let first_c = b.builtin(B::StrCharCodeAt, &[recv, z], Ty::I64);
+                    let first_k = b.call_ind(av[0], first_c);
+                    let bn = alloc::format!("__smo_b_{}", b.block_count());
+                    let bkn = alloc::format!("__smo_k_{}", b.block_count());
+                    b.define(&bn, first_k);
+                    b.define(&bkn, first_k);
+                    b.define("__smo_i", one);
+                    let sn = alloc::format!("__smo_s_{}", b.block_count());
+                    b.define(&sn, recv);
+                    let bnc = bn.clone(); let bknc = bkn.clone(); let snc = sn.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__smo_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__smo_i").map_err(|e| alloc::format!("{}", e))?;
+                            let s2 = bb.load(&snc).map_err(|e| alloc::format!("{}", e))?;
+                            let ch = bb.builtin(B::StrCharCodeAt, &[s2, i], Ty::I64);
+                            let k = bb.call_ind(av[0], ch);
+                            let bk = bb.load(&bknc).map_err(|e| alloc::format!("{}", e))?;
+                            let better = if is_max { bb.bin(BO::Gt, k, bk) } else { bb.bin(BO::Lt, k, bk) };
+                            let old_b = bb.load(&bnc).map_err(|e| alloc::format!("{}", e))?;
+                            let nb = bb.if_else_value(better, |_| Ok(k), |_| Ok(old_b)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&bnc, nb);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__smo_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let best = b.load(&bn).map_err(|e| alloc::format!("{}", e))?;
+                    if nullable {
+                        return b.if_else_value(empty, |_| Ok(z), |_| Ok(best)).map_err(|e| alloc::format!("{}", e)).map(Some);
+                    }
+                    return Ok(Some(best));
+                }
                 "forEach" | "onEach" if av.len() == 1 => {
                     // Kotlin `String.forEach` -> Unit, `onEach` -> the original String.
                     let n = b.coll_op(CollOp::Len, &[recv]);
