@@ -10295,6 +10295,33 @@ fn emit_regex_replace_lambda(
 /// Builtin methods on a receiver of a known kind (`Str` / `List` / `Dict` / `StrBuilder`).
 /// `recv` is the already-emitted receiver register; `av` holds the argument registers.
 /// Returns `Ok(Some(v))` when handled, `Ok(None)` when the method is not a builtin of this kind.
+/// Store the updated value of a collection receiver back to its storage: a local variable is
+/// rebound; a field of the current class (`items.remove(x)` / `this.items.remove(x)`) is written
+/// through `this` so the mutation persists.
+fn store_recv_value(em: &Emitter, b: &mut FnBuilder, recv_expr: &Expr, val: u32) {
+    match recv_expr {
+        Expr::Var(v) => {
+            let cls = em.cur_class.borrow().clone();
+            let is_field = !cls.is_empty()
+                && em.structs.get(&cls).map(|sd| sd.fields.iter().any(|(n, _)| n == v)).unwrap_or(false);
+            let is_local = b.load(v).is_ok();
+            if is_field && !is_local {
+                if let Ok(tv) = b.load("this") {
+                    if ref_objects(em.memory) { b.obj_set(tv, v, val); } else { let _ = b.field_set(tv, v, val); }
+                    return;
+                }
+            }
+            b.define(v, val);
+        }
+        Expr::Field(base, fname) => {
+            if let Ok(bv) = emit_expr(em, b, base) {
+                if ref_objects(em.memory) { b.obj_set(bv, fname, val); } else { let _ = b.field_set(bv, fname, val); }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn emit_builtin_method(
     em: &Emitter, b: &mut FnBuilder, kind: RecvKind, name: &str,
     recv: u32, recv_expr: &Expr, av: &[u32], margs: &[Expr],
@@ -13356,7 +13383,7 @@ fn emit_builtin_method(
                         },
                     ).map_err(|e| alloc::format!("{}", e))?;
                     let res = b.load("__rif_out").map_err(|e| alloc::format!("{}", e))?;
-                    if let Expr::Var(v) = recv_expr { b.define(v, res); }
+                    store_recv_value(em, b, recv_expr, res);
                     return Ok(Some(b.const_bool(true)));
                 }
                 // jamo: List.replaceAll(unary) — replace each element with fn(element).
@@ -13383,13 +13410,13 @@ fn emit_builtin_method(
                         },
                     ).map_err(|e| alloc::format!("{}", e))?;
                     let res = b.load("__ral_out").map_err(|e| alloc::format!("{}", e))?;
-                    if let Expr::Var(v) = recv_expr { b.define(v, res); }
+                    store_recv_value(em, b, recv_expr, res);
                     return Ok(Some(b.const_i64(0)));
                 }
                 // jamo: List.sort(comparator) — insertion sort using the comparator closure.
                 "sort" if av.len() == 1 && em.host_jvm && !em.kotlin && matches!(margs.first(), Some(Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_))) => {
                     let sorted = emit_list_sort_cmp(em, b, recv, av[0])?;
-                    if let Expr::Var(v) = recv_expr { b.define(v, sorted); }
+                    store_recv_value(em, b, recv_expr, sorted);
                     return Ok(Some(sorted));
                 }
                 "sort" if av.len() == 1 && em.host_jvm && !em.kotlin => {
@@ -13397,7 +13424,7 @@ fn emit_builtin_method(
                         let mut keys = Vec::new();
                         for ke in &key_exprs { keys.push(emit_expr(em, b, ke)?); }
                         let sorted = emit_list_sort_comparing(em, b, recv, &keys, rev)?;
-                        if let Expr::Var(v) = recv_expr { b.define(v, sorted); }
+                        store_recv_value(em, b, recv_expr, sorted);
                         return Ok(Some(sorted));
                     }
                     return Ok(None);
@@ -13418,7 +13445,7 @@ fn emit_builtin_method(
                     let z = b.const_i64(0);
                     let elem = b.coll_op(easy_lang_ir::CollOp::ListGet, &[recv, z]);
                     let rest = b.coll_op(easy_lang_ir::CollOp::Slice, &[recv, one, n]);
-                    if let Expr::Var(v) = recv_expr { b.define(v, rest); }
+                    store_recv_value(em, b, recv_expr, rest);
                     return Ok(Some(elem));
                 }
                 "add" | "push" | "append" | "Add" | "push_back" | "pushBack" | "AddLast" | "addLast" | "push_front" | "pushFront" | "addFirst" | "Push" | "Enqueue" => {
@@ -13432,7 +13459,7 @@ fn emit_builtin_method(
                         let mid = b.coll_op(CollOp::NewList, &[av[1]]);
                         let t = b.coll_op(CollOp::Concat, &[pre, mid]);
                         let out = b.coll_op(CollOp::Concat, &[t, suf]);
-                        if let Expr::Var(v) = recv_expr { b.define(v, out); }
+                        store_recv_value(em, b, recv_expr, out);
                         return Ok(Some(b.const_i64(0)));
                     }
                     if av.len() != 1 { return Ok(None); }
@@ -13445,7 +13472,7 @@ fn emit_builtin_method(
                             let z = b.const_i64(0);
                             let absent = b.bin(BO::Eq, has, z);
                             let out = b.if_else_value(absent, |bb2| Ok(bb2.builtin(B::Append, &[recv, av[0]], Ty::Unit)), |_| Ok(recv)).map_err(|e| alloc::format!("{}", e))?;
-                            if let Expr::Var(v) = recv_expr { b.define(v, out); }
+                            store_recv_value(em, b, recv_expr, out);
                             return Ok(Some(b.bin(BO::Ne, has, z)));
                         }
                     }
@@ -13458,7 +13485,7 @@ fn emit_builtin_method(
                             let z = b.const_i64(0);
                             let absent = b.bin(BO::Eq, has, z);
                             let out = b.if_else_value(absent, |bb2| Ok(bb2.builtin(B::Append, &[recv, av[0]], Ty::Unit)), |_| Ok(recv)).map_err(|e| alloc::format!("{}", e))?;
-                            if let Expr::Var(v) = recv_expr { b.define(v, out); }
+                            store_recv_value(em, b, recv_expr, out);
                             return Ok(Some(b.bin(BO::Ne, has, z)));
                         }
                     }
@@ -13466,7 +13493,7 @@ fn emit_builtin_method(
                         // C++ deque push_front / Kotlin addFirst: prepend and rebind the receiver var.
                         let one = b.coll_op(CollOp::NewList, &[av[0]]);
                         let out = b.coll_op(CollOp::Concat, &[one, recv]);
-                        if let Expr::Var(v) = recv_expr { b.define(v, out); }
+                        store_recv_value(em, b, recv_expr, out);
                         return Ok(Some(out));
                     }
                     return Ok(Some(b.builtin(B::Append, &[recv, av[0]], Ty::Unit)));
@@ -13482,7 +13509,7 @@ fn emit_builtin_method(
                     let elem = b.coll_op(CollOp::ListGet, &[recv, idx]);
                     if name == "removeFirst" {
                         let rest = b.coll_op(CollOp::Slice, &[recv, one, n]);
-                        if let Expr::Var(v) = recv_expr { b.define(v, rest); }
+                        store_recv_value(em, b, recv_expr, rest);
                     } else {
                         let out = b.coll_op(CollOp::NewList, &[]);
                         b.define("__ql_out", out);
@@ -13501,7 +13528,7 @@ fn emit_builtin_method(
                             },
                         ).map_err(|e| alloc::format!("{}", e))?;
                         let res = b.load("__ql_out").map_err(|e| alloc::format!("{}", e))?;
-                        if let Expr::Var(v) = recv_expr { b.define(v, res); }
+                        store_recv_value(em, b, recv_expr, res);
                     }
                     return Ok(Some(elem));
                 }
@@ -13529,7 +13556,7 @@ fn emit_builtin_method(
                         },
                     ).map_err(|e| alloc::format!("{}", e))?;
                     out = b.load("__af_out").map_err(|e| alloc::format!("{}", e))?;
-                    if let Expr::Var(v) = recv_expr { b.define(v, out); }
+                    store_recv_value(em, b, recv_expr, out);
                     return Ok(Some(out));
                 }
                 // C# `HashSet<T>` (list-backed): Add dedups, Contains/Remove/Count work via List.
@@ -13548,12 +13575,12 @@ fn emit_builtin_method(
                         let last = b.bin(BinOp::Sub, n, one);
                         let elem = b.coll_op(CollOp::ListGet, &[recv, last]);
                         let rest = b.coll_op(CollOp::Slice, &[recv, z, last]);
-                        if let Expr::Var(v) = recv_expr { b.define(v, rest); }
+                        store_recv_value(em, b, recv_expr, rest);
                         return Ok(Some(elem));
                     }
                     let elem = b.coll_op(CollOp::ListGet, &[recv, z]);
                     let rest = b.coll_op(CollOp::Slice, &[recv, one, n]);
-                    if let Expr::Var(v) = recv_expr { b.define(v, rest); }
+                    store_recv_value(em, b, recv_expr, rest);
                     return Ok(Some(elem));
                 }
                 "Peek" if em.host_clr && av.is_empty() => {
@@ -13639,7 +13666,7 @@ fn emit_builtin_method(
                             },
                         ).map_err(|e| alloc::format!("{}", e))?;
                         let res = b.load(&on).map_err(|e| alloc::format!("{}", e))?;
-                        if let Expr::Var(v) = recv_expr { b.define(v, res); }
+                        store_recv_value(em, b, recv_expr, res);
                         let fv = b.load(&foundn).map_err(|e| alloc::format!("{}", e))?;
                         let z2 = b.const_i64(0);
                         return Ok(Some(b.bin(BO::Gt, fv, z2)));
@@ -13671,7 +13698,7 @@ fn emit_builtin_method(
                         },
                     ).map_err(|e| alloc::format!("{}", e))?;
                     let res = b.load("__rm_out").map_err(|e| alloc::format!("{}", e))?;
-                    if let Expr::Var(v) = recv_expr { b.define(v, res); }
+                    store_recv_value(em, b, recv_expr, res);
                     return Ok(Some(res));
                 }
                 "pop_back" | "popBack" | "pop" => {
@@ -13698,7 +13725,7 @@ fn emit_builtin_method(
                         },
                     ).map_err(|e| alloc::format!("{}", e))?;
                     let res = b.load("__pp_out").map_err(|e| alloc::format!("{}", e))?;
-                    if let Expr::Var(v) = recv_expr { b.define(v, res); }
+                    store_recv_value(em, b, recv_expr, res);
                     return Ok(Some(last));
                 }
                 "insert" if av.len() == 2 && em.dart => {
@@ -13732,7 +13759,7 @@ fn emit_builtin_method(
                     let res = b.if_else_value(at_end,
                         |bb2| Ok(bb2.builtin(B::Append, &[cur, av[1]], Ty::Unit)),
                         |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
-                    if let Expr::Var(v) = recv_expr { b.define(v, res); }
+                    store_recv_value(em, b, recv_expr, res);
                     return Ok(Some(b.const_i64(0)));
                 }
                 "insert" => {
@@ -13741,7 +13768,7 @@ fn emit_builtin_method(
                     let has = b.builtin(B::Contains, &[recv, av[0]], Ty::Bool);
                     let cur = recv;
                     let out = b.if_else_value(has, |_| Ok(cur), |bb2| Ok(bb2.builtin(B::Append, &[cur, av[0]], Ty::Unit))).map_err(|e| alloc::format!("{}", e))?;
-                    if let Expr::Var(v) = recv_expr { b.define(v, out); }
+                    store_recv_value(em, b, recv_expr, out);
                     return Ok(Some(out));
                 }
                 "get" | "Get" | "elementAt" => {
@@ -14366,7 +14393,7 @@ fn emit_builtin_method(
                     // Kotlin `MutableList.sortBy { key }`: in-place sort by key, rebind receiver.
                     let sorted = emit_builtin_method(em, b, RecvKind::List, "OrderBy", recv, recv_expr, av, margs)?;
                     if let Some(v) = sorted {
-                        if let Expr::Var(vn) = recv_expr { b.define(vn, v); }
+                        store_recv_value(em, b, recv_expr, v);
                         return Ok(Some(v));
                     }
                     return Ok(None);
@@ -14375,7 +14402,7 @@ fn emit_builtin_method(
                     let sorted = emit_builtin_method(em, b, RecvKind::List, "OrderBy", recv, recv_expr, av, margs)?;
                     if let Some(v) = sorted {
                         let r = b.builtin(B::Reversed, &[v], Ty::Unit);
-                        if let Expr::Var(vn) = recv_expr { b.define(vn, r); }
+                        store_recv_value(em, b, recv_expr, r);
                         return Ok(Some(r));
                     }
                     return Ok(None);
@@ -14384,14 +14411,14 @@ fn emit_builtin_method(
                     // Kotlin `MutableList.sortDescending()`: in-place descending sort, rebind receiver.
                     let sorted = b.builtin(B::Sorted, &[recv], Ty::Unit);
                     let rev = b.builtin(B::Reversed, &[sorted], Ty::Unit);
-                    if let Expr::Var(vn) = recv_expr { b.define(vn, rev); }
+                    store_recv_value(em, b, recv_expr, rev);
                     return Ok(Some(rev));
                 }
                 "sortWith" if av.len() == 1 && em.kotlin => {
                     // Kotlin `MutableList.sortWith(comparator)`: in-place variant of sortedWith.
                     let sorted = emit_builtin_method(em, b, RecvKind::List, "sortedWith", recv, recv_expr, av, margs)?;
                     if let Some(v) = sorted {
-                        if let Expr::Var(vn) = recv_expr { b.define(vn, v); }
+                        store_recv_value(em, b, recv_expr, v);
                         return Ok(Some(v));
                     }
                     return Ok(None);
@@ -14452,7 +14479,7 @@ fn emit_builtin_method(
                         },
                     ).map_err(|e| alloc::format!("{}", e))?;
                     let res = b.load(&on).map_err(|e| alloc::format!("{}", e))?;
-                    if let Expr::Var(vn) = recv_expr { b.define(vn, res); }
+                    store_recv_value(em, b, recv_expr, res);
                     return Ok(Some(res));
                 }
                 "retainAll" if av.len() == 1 && em.kotlin && matches!(margs.first(), Some(Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_))) => {
@@ -14485,7 +14512,7 @@ fn emit_builtin_method(
                         },
                     ).map_err(|e| alloc::format!("{}", e))?;
                     let res = b.load(&on).map_err(|e| alloc::format!("{}", e))?;
-                    if let Expr::Var(vn) = recv_expr { b.define(vn, res); }
+                    store_recv_value(em, b, recv_expr, res);
                     return Ok(Some(res));
                 }
                 "retainAll" if av.len() == 1 && em.kotlin => {
@@ -14516,7 +14543,7 @@ fn emit_builtin_method(
                         },
                     ).map_err(|e| alloc::format!("{}", e))?;
                     let res = b.load(&on).map_err(|e| alloc::format!("{}", e))?;
-                    if let Expr::Var(vn) = recv_expr { b.define(vn, res); }
+                    store_recv_value(em, b, recv_expr, res);
                     return Ok(Some(res));
                 }
                 "sortedByDescending" => {
@@ -14529,7 +14556,7 @@ fn emit_builtin_method(
                     // In-place ascending sort: returns the sorted list value and rebinds the receiver
                     // variable (arrays are passed by reference to the same list cell on most targets).
                     let sorted = b.builtin(B::Sorted, &[recv], Ty::Unit);
-                    if let Expr::Var(v) = recv_expr { b.define(v, sorted); }
+                    store_recv_value(em, b, recv_expr, sorted);
                     return Ok(Some(sorted));
                 }
                 "binarySearch" if em.kotlin && (av.len() == 2 || (av.len() == 1 && matches!(margs.first(), Some(Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..)))) ) => {
@@ -14649,12 +14676,12 @@ fn emit_builtin_method(
                     let sorted = emit_builtin_method(em, b, RecvKind::List, "sortedWith", recv, recv_expr, av, margs)?;
                     if let Some(v) = sorted { return Ok(Some(v)); }
                     let sorted = b.builtin(B::Sorted, &[recv], Ty::Unit);
-                    if let Expr::Var(v) = recv_expr { b.define(v, sorted); }
+                    store_recv_value(em, b, recv_expr, sorted);
                     return Ok(Some(sorted));
                 }
                 "reverse" | "Reverse" => {
                     let r = b.builtin(B::Reversed, &[recv], Ty::Unit);
-                    if let Expr::Var(v) = recv_expr { b.define(v, r); }
+                    store_recv_value(em, b, recv_expr, r);
                     return Ok(Some(r));
                 }
                 "isEmpty" => {
@@ -14990,7 +15017,7 @@ fn emit_builtin_method(
                         },
                     ).map_err(|e| alloc::format!("{}", e))?;
                     let res = b.load(&on).map_err(|e| alloc::format!("{}", e))?;
-                    if let Expr::Var(v) = recv_expr { b.define(v, res); }
+                    store_recv_value(em, b, recv_expr, res);
                     return Ok(Some(b.const_i64(0)));
                 }
                 "addAll" if av.len() == 1 => {
@@ -15019,12 +15046,12 @@ fn emit_builtin_method(
                         },
                     ).map_err(|e| alloc::format!("{}", e))?;
                     let res = b.load(&cur_name).map_err(|e| alloc::format!("{}", e))?;
-                    if let Expr::Var(v) = recv_expr { b.define(v, res); }
+                    store_recv_value(em, b, recv_expr, res);
                     return Ok(Some(b.const_i64(0)));
                 }
                 "clear" => {
                     let empty = b.coll_op(CollOp::NewList, &[]);
-                    if let Expr::Var(v) = recv_expr { b.define(v, empty); }
+                    store_recv_value(em, b, recv_expr, empty);
                     return Ok(Some(b.const_i64(0)));
                 }
                 "drop" => {
@@ -15616,7 +15643,7 @@ fn emit_builtin_method(
                         },
                     ).map_err(|e| alloc::format!("{}", e))?;
                     let res = b.load(&on).map_err(|e| alloc::format!("{}", e))?;
-                    if let Expr::Var(v) = recv_expr { b.define(v, res); }
+                    store_recv_value(em, b, recv_expr, res);
                     return Ok(Some(res));
                 }
                 "removeIf" | "removeAll" if av.len() == 1 && em.kotlin => {
@@ -15649,7 +15676,7 @@ fn emit_builtin_method(
                         },
                     ).map_err(|e| alloc::format!("{}", e))?;
                     let res = b.load(&on).map_err(|e| alloc::format!("{}", e))?;
-                    if let Expr::Var(v) = recv_expr { b.define(v, res); }
+                    store_recv_value(em, b, recv_expr, res);
                     return Ok(Some(b.const_bool(true)));
                 }
                 "removeFirstOrNull" | "removeLastOrNull" if av.is_empty() && em.kotlin => {
@@ -15670,7 +15697,7 @@ fn emit_builtin_method(
                         Ok(bb.coll_op(CollOp::Concat, &[pre, suf]))
                     }, |_| Ok(recv)).map_err(|e| alloc::format!("{}", e))?;
                     let res_val = b.if_else_value(nz, |_| Ok(val), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?;
-                    if let Expr::Var(v) = recv_expr { b.define(v, out_list); }
+                    store_recv_value(em, b, recv_expr, out_list);
                     return Ok(Some(res_val));
                 }
                 "getOrNull" if av.len() == 1 && em.kotlin => {
@@ -15771,7 +15798,7 @@ fn emit_builtin_method(
                     let mid = b.coll_op(CollOp::NewList, &[av[1]]);
                     let t = b.coll_op(CollOp::Concat, &[pre, mid]);
                     let out = b.coll_op(CollOp::Concat, &[t, suf]);
-                    if let Expr::Var(v) = recv_expr { b.define(v, out); }
+                    store_recv_value(em, b, recv_expr, out);
                     return Ok(Some(b.const_i64(0)));
                 }
                 "set" if av.len() == 2 && em.kotlin => {
@@ -15787,7 +15814,7 @@ fn emit_builtin_method(
                     let mid = b.coll_op(CollOp::NewList, &[av[1]]);
                     let t = b.coll_op(CollOp::Concat, &[pre, mid]);
                     let out = b.coll_op(CollOp::Concat, &[t, suf]);
-                    if let Expr::Var(v) = recv_expr { b.define(v, out); }
+                    store_recv_value(em, b, recv_expr, out);
                     return Ok(Some(old));
                 }
                 "takeLastWhile" | "dropLastWhile" if av.len() == 1 && em.kotlin => {
@@ -16080,7 +16107,7 @@ fn emit_builtin_method(
                     let after = b.bin(BO::Add, idx, one);
                     let suf = b.coll_op(CollOp::Slice, &[recv, after, n]);
                     let joined = b.bin(BO::Add, pre, suf);
-                    if let Expr::Var(v) = recv_expr { b.define(v, joined); }
+                    store_recv_value(em, b, recv_expr, joined);
                     return Ok(Some(elem));
                 }
                 "average" if av.is_empty() && em.kotlin => {
@@ -16620,7 +16647,7 @@ fn emit_builtin_method(
                         Ok(val)
                     }).map_err(|e| alloc::format!("{}", e))?;
                     let lfin = b.load(&lname).map_err(|e| alloc::format!("{}", e))?;
-                    if let Expr::Var(v) = recv_expr { b.define(v, lfin); }
+                    store_recv_value(em, b, recv_expr, lfin);
                     return Ok(Some(rr));
                 }
                 "mapIndexed" if (av.len() == 1 || av.len() == 2) && em.kotlin => {
@@ -16842,7 +16869,7 @@ fn emit_builtin_method(
                     };
                     let t = b.coll_op(CollOp::Concat, &[pre, middle]);
                     let out = b.coll_op(CollOp::Concat, &[t, suf]);
-                    if let Expr::Var(v) = recv_expr { b.define(v, out); }
+                    store_recv_value(em, b, recv_expr, out);
                     return Ok(Some(mid));
                 }
                 "subList" if em.kotlin && av.len() == 2 => {
@@ -17236,7 +17263,7 @@ fn emit_builtin_method(
                         },
                     ).map_err(|e| alloc::format!("{}", e))?;
                     let res = b.load("__fill_out").map_err(|e| alloc::format!("{}", e))?;
-                    if let Expr::Var(v) = recv_expr { b.define(v, res); }
+                    store_recv_value(em, b, recv_expr, res);
                     return Ok(Some(res));
                 }
                 "reduceRight" => {
@@ -18436,7 +18463,7 @@ fn emit_builtin_method(
                     let fill = b.bin(BO::Mul, sp, need);
                     let padded = b.bin(BO::Add, recv, fill);
                     let out = b.if_else_value(lt, |_| Ok(trunc), |_| Ok(padded)).map_err(|e| alloc::format!("{}", e))?;
-                    if let Expr::Var(vn) = recv_expr { b.define(vn, out); }
+                    store_recv_value(em, b, recv_expr, out);
                     return Ok(Some(out));
                 }
                 "appendLine" if av.len() <= 1 => {
@@ -18448,7 +18475,7 @@ fn emit_builtin_method(
                         cur = b.bin(BO::Add, cur, sv);
                     }
                     let line = b.bin(BO::Add, cur, nl);
-                    if let Expr::Var(v) = recv_expr { b.define(v, line); }
+                    store_recv_value(em, b, recv_expr, line);
                     return Ok(Some(line));
                 }
                 "toString" | "ToString" => return Ok(Some(b.builtin(B::Str, &[recv], Ty::Str))),
@@ -41196,6 +41223,19 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         if av.len() == 2 { return Ok(b.call_ind2(rv, av[0], av[1])); }
                         return Ok(b.apply(rv, &av));
                     }
+                }
+                // Kotlin List mutation methods on a receiver of unknown static kind (e.g. a
+                // class field `items` inside a method that is itself named `add`): when the
+                // receiver is not an instance of a user class, route to the List builtin rather
+                // than falling through to the Call path (which would resolve to the enclosing
+                // method and recurse forever).
+                if em.kotlin && receiver_class_of(em, recv).is_none()
+                    && matches!(mname.as_str(), "add" | "addAll" | "clear" | "removeAt" | "remove" | "set" | "retainAll" | "removeIf" | "replaceAll")
+                {
+                    let rv = emit_expr(em, b, recv)?;
+                    let mut av = Vec::new();
+                    for a in margs { av.push(emit_expr(em, b, a)?); }
+                    if let Some(v) = emit_builtin_method(em, b, RecvKind::List, mname, rv, recv, &av, margs)? { return Ok(v); }
                 }
                 let mut c = alloc::vec![(**recv).clone()];
                 c.extend(margs.iter().cloned());
