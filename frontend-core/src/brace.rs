@@ -5626,10 +5626,11 @@ impl P {
                         let v = self.parse_when_arm_value()?;
                         default = Some(v);
                     } else {
-                        let pat_e = self.primary()?;
+                        // Patterns may be qualified expressions (`E.A`, `Color.RED`) or literals.
+                        let pat_e = self.expr()?;
                         if self.at_op("->") { self.i += 1; } else {
                             let mut pats = alloc::vec![pat_e];
-                            while self.at_op(",") { self.i += 1; pats.push(self.primary()?); }
+                            while self.at_op(",") { self.i += 1; pats.push(self.expr()?); }
                             if self.at_op("->") { self.i += 1; }
                             let v = self.parse_when_arm_value()?;
                             for pp in pats { items.push(pp); items.push(v.clone()); }

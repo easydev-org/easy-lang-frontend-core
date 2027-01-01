@@ -20292,6 +20292,25 @@ fn emit_arm_dispatch(
 
 /// Emit a lazy `when` chain: `if cond_i { arm_i } else { if cond_{i+1} ... else default }`.
 /// The result is bound to `res_name` (threaded through `if_else` block parameters).
+/// Ordinal of an enum-constant expression (`E.A` parses to `__new_E(0)`), if it is one.
+fn enum_const_ordinal(em: &Emitter, e: &Expr) -> Option<i64> {
+    if let Expr::Call(n, a) = e {
+        if let Some(en) = n.strip_prefix("__new_") {
+            if em.enums.iter().any(|(nm, _)| nm == en) {
+                if let Some(Expr::Int(k)) = a.first() { return Some(*k); }
+            }
+        }
+    }
+    if let Expr::Field(base, f) = e {
+        if let Expr::Var(v) = &**base {
+            if let Some((_, c)) = em.enums.iter().find(|(nm, _)| nm == v) {
+                if let Some(k) = c.iter().position(|x| x == f) { return Some(k as i64); }
+            }
+        }
+    }
+    None
+}
+
 fn when_chain(em: &Emitter, b: &mut FnBuilder, items: &[Expr], default: &Expr, res_name: &str, sv: u32, idx: usize) -> Result<(), String> {
     let n_arms = (items.len() - 1) / 2;
     if idx >= n_arms {
@@ -20314,10 +20333,19 @@ fn when_chain(em: &Emitter, b: &mut FnBuilder, items: &[Expr], default: &Expr, r
             let cv = emit_expr(em, b, &ca[0])?;
             let z = b.const_i64(0);
             b.bin(BinOp::Ne, cv, z)
+        } else if let Some(k) = enum_const_ordinal(em, pat_e) {
+            // Enum constant pattern `E.A`: compare the subject's `ord` field against the ordinal.
+            let z0 = b.const_i64(k);
+            let so = b.obj_get(sv, "ord");
+            b.bin(BinOp::Eq, so, z0)
         } else {
             let pat = emit_expr(em, b, pat_e)?;
             b.bin(BinOp::Eq, sv, pat)
         }
+    } else if let Some(k) = enum_const_ordinal(em, pat_e) {
+        let z0 = b.const_i64(k);
+        let so = b.obj_get(sv, "ord");
+        b.bin(BinOp::Eq, so, z0)
     } else {
         let pat = emit_expr(em, b, pat_e)?;
         b.bin(BinOp::Eq, sv, pat)
@@ -25758,13 +25786,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     if let Some(cls) = receiver_class_of(em, e) {
                         if em.enums.iter().any(|(n, _)| *n == cls) { return true; }
                     }
-                    false
+                    enum_const_ordinal(em, e).is_some()
                 };
                 if is_enum_expr(l) || is_enum_expr(r) {
                     let lv = emit_expr(em, b, l)?;
                     let rv = emit_expr(em, b, r)?;
-                    let lo = b.obj_get(lv, "ord");
-                    let ro = b.obj_get(rv, "ord");
+                    // An enum constant written as `E.A` emits its ordinal directly; an enum
+                    // instance (including bare `this`) stores the ordinal in its `ord` field.
+                    let lo = if enum_const_ordinal(em, l).is_some() { lv } else { b.obj_get(lv, "ord") };
+                    let ro = if enum_const_ordinal(em, r).is_some() { rv } else { b.obj_get(rv, "ord") };
                     let eq = b.bin(BinOp::Eq, lo, ro);
                     return Ok(if *op == BinOp::Ne { b.not(eq) } else { eq });
                 }
@@ -25978,6 +26008,17 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             b.load(&res_name).map_err(|e| alloc::format!("{}", e))?
         }
         Expr::Call(name, args) => {
+            // Kotlin enum helper rewrites `name` inside an enum method to `this.name()`, which
+            // parses as a dotted Call `this.name`: route `this.<method>(args)` to method call.
+            if em.kotlin && name.starts_with("this.") {
+                let m = name["this.".len()..].to_string();
+                let tv = b.load("this").map_err(|_| alloc::format!("demo: undefined var `this`"))?;
+                let mut av = alloc::vec![tv];
+                for a in args { av.push(emit_expr(em, b, a)?); }
+                let mut recv_args = alloc::vec![Expr::Var(String::from("this"))];
+                recv_args.extend(args.iter().cloned());
+                return emit_method_call(em, b, &m, &mut av, &recv_args);
+            }
             // C++ `catch (std::exception& e) { e.what() }`: the catch block binds `e__msg` with
             // the caught message; `what()` (parsed as a method-style Call with the receiver first)
             // returns it.
@@ -41493,6 +41534,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // Member references (String.CASE_INSENSITIVE_ORDER) used as comparator values.
             if em.kotlin && matches!(&**a, Expr::Var(v) if v == "String") && fname == "CASE_INSENSITIVE_ORDER" {
                 return Ok(b.const_i64(0));
+            }
+            // Kotlin enum constant `Color.RED` written as a field access: ordinal value.
+            if matches!(&**a, Expr::Var(v) if em.enums.iter().any(|(n, c)| n == v && c.iter().any(|x| x == fname))) {
+                if let Expr::Var(v) = &**a {
+                    if let Some((_, c)) = em.enums.iter().find(|(n, _)| n == v) {
+                        if let Some(k) = c.iter().position(|x| x == fname) { return Ok(b.const_i64(k as i64)); }
+                    }
+                }
             }
             // Dart `'abc'.codeUnits` / `'abc'.runes`: code point list of a string.
             if em.dart && (fname == "codeUnits" || fname == "runes") {
