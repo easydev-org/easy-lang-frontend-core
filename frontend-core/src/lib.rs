@@ -6502,7 +6502,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
         // operates on a list.
         Expr::Method(_, m, _) if matches!(m.as_str(), "sortedWith" | "sorted" | "sortedBy" | "sortedByDescending" | "sortedDescending" | "orderBy" | "orderByDescending") => RecvKind::List,
         // Kotlin map-returning helpers: `m.toSortedMap().keys` / `m.mapValues{}.keys`.
-        Expr::Method(_, m, _) if matches!(m.as_str(), "toSortedMap" | "toMutableMap" | "mapValues" | "mapKeys" | "filterKeys" | "filterValues") => RecvKind::Dict,
+        Expr::Method(_, m, _) if matches!(m.as_str(), "toSortedMap" | "toMutableMap" | "toMap" | "mapValues" | "mapKeys" | "filterKeys" | "filterValues") => RecvKind::Dict,
         // `filter`/`filterNot` follow the receiver: a map filter stays a map, a flow/list
         // filter stays as before (Unknown/List).
         Expr::Method(r, m, _) if matches!(m.as_str(), "filter" | "filterNot") && matches!(recv_kind_of(em, r), RecvKind::Dict) => RecvKind::Dict,
@@ -18294,7 +18294,37 @@ fn emit_builtin_method(
                     return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
                 }
                 "toList" | "toMutableMap" | "toMap" if av.is_empty() && em.kotlin => {
-                    if name != "toList" { return Ok(Some(recv)); }
+                    if name != "toList" {
+                        // Kotlin `Map.toMutableMap()` / `toMap()`: a fresh copy (later writes to
+                        // the copy must not affect the original).
+                        let ks = b.builtin(B::Keys, &[recv], Ty::Unit);
+                        let n = b.coll_op(CollOp::Len, &[ks]);
+                        let out = b.coll_op(CollOp::NewDict, &[]);
+                        let z = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        let sn = alloc::format!("__tmm_s_{}", b.block_count());
+                        let on = alloc::format!("__tmm_o_{}", b.block_count());
+                        let rn = alloc::format!("__tmm_r_{}", b.block_count());
+                        b.define(&sn, ks); b.define(&on, out); b.define(&rn, recv); b.define("__tmm_i", z);
+                        let sc = sn.clone(); let oc = on.clone(); let rc = rn.clone();
+                        b.while_loop(
+                            |bb| { let i = bb.load("__tmm_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                            |bb| {
+                                let i = bb.load("__tmm_i").map_err(|e| alloc::format!("{}", e))?;
+                                let sv = bb.load(&sc).map_err(|e| alloc::format!("{}", e))?;
+                                let k = bb.coll_op(CollOp::ListGet, &[sv, i]);
+                                let mv = bb.load(&rc).map_err(|e| alloc::format!("{}", e))?;
+                                let v = bb.coll_op(CollOp::DictGet, &[mv, k]);
+                                let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                                let nx = bb.coll_op(CollOp::DictSet, &[cur, k, v]);
+                                bb.define(&oc, nx);
+                                let i2 = bb.bin(BO::Add, i, one);
+                                bb.define("__tmm_i", i2);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                    }
                     // Kotlin `Map.toList()` -> list of `[key, value]` pairs (same as entries).
                     let ks = b.builtin(B::Keys, &[recv], Ty::Unit);
                     let n = b.coll_op(CollOp::Len, &[ks]);
