@@ -2292,6 +2292,18 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
                     Stmt::Return(call("__cmp_vals_order", alloc::vec![v("__m1"), v("__m2"), v("d2")])),
                 ])),
             ]));
+            // __cmp_chain_cmp(c1, f2, d2) -> comparator lambda (a, b) -> Int: apply the existing
+            // 2-arg comparator c1 first; when equal compare f2(a) vs f2(b) (flipped when d2 != 0).
+            // Used by chained `compareBy { }.thenBy { }.thenBy { }` (3+ keys).
+            ordered.push(mkfn("__cmp_chain_cmp", alloc::vec![("c1", Ty::I64), ("f2", Ty::I64), ("d2", Ty::I64)], alloc::vec![
+                Stmt::Return(E::Lambda(alloc::vec![String::from("a"), String::from("b")], alloc::vec![
+                    Stmt::Let(String::from("__c1"), None, call("__apply", alloc::vec![v("c1"), v("a"), v("b")])),
+                    Stmt::If(E::Bin(BinOp::Ne, Box::new(v("__c1")), Box::new(iv(0))), alloc::vec![Stmt::Return(v("__c1"))], alloc::vec![]),
+                    Stmt::Let(String::from("__m1"), None, call("__apply", alloc::vec![v("f2"), v("a")])),
+                    Stmt::Let(String::from("__m2"), None, call("__apply", alloc::vec![v("f2"), v("b")])),
+                    Stmt::Return(call("__cmp_vals_order", alloc::vec![v("__m1"), v("__m2"), v("d2")])),
+                ])),
+            ]));
             // __cmp_vals_order(a, b, desc) -> -1/0/1: compare values, flipped when desc != 0.
             ordered.push(mkfn("__cmp_vals_order", alloc::vec![("a", Ty::I64), ("b", Ty::I64), ("desc", Ty::I64)], alloc::vec![
                 Stmt::If(E::Bin(BinOp::Lt, Box::new(v("a")), Box::new(v("b"))), alloc::vec![Stmt::If(E::Bin(BinOp::Ne, Box::new(v("desc")), Box::new(iv(0))), alloc::vec![Stmt::Return(iv(1))], alloc::vec![]), Stmt::Return(iv(-1))], alloc::vec![]),
@@ -16582,6 +16594,16 @@ fn emit_builtin_method(
                             },
                         ).map_err(|e| alloc::format!("{}", e))?;
                         return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                    }
+                    // Kotlin `compareBy { }.thenBy { }.reversed()` (chained comparator reversed):
+                    // sort with the inner chain, then reverse the resulting list.
+                    if let Some(Expr::Method(inner, m2, a3)) = margs.first() {
+                        if m2 == "reversed" && a3.is_empty()
+                            && matches!(&**inner, Expr::Method(_, mm2, _) if matches!(mm2.as_str(), "thenBy" | "thenByDescending"))
+                        {
+                            let sorted = emit_expr(em, b, &Expr::Method(Box::new(recv_expr.clone()), name.to_string(), alloc::vec![(**inner).clone()]))?;
+                            return Ok(Some(b.builtin(B::Reversed, &[sorted], Ty::Unit)));
+                        }
                     }
                     let mut desc = false;
                     let keyf: Option<u32> = match margs.first() {
@@ -41471,6 +41493,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     if n2 == "compareByDescending" { let one = b.const_i64(1); d1v = one; }
                 }
                 let d2 = if mname == "thenByDescending" { b.const_i64(1) } else { b.const_i64(0) };
+                // When the receiver is itself a comparator (a chained thenBy or a multi-arg
+                // compareBy), compose with the 2-arg comparator helper instead of treating it as
+                // a single key selector.
+                let is_cmp_recv = matches!(&**recv,
+                    Expr::Method(_, mm, _) if matches!(mm.as_str(), "thenBy" | "thenByDescending"))
+                    || matches!(&**recv, Expr::Call(n2, a2) if n2 == "__cmp_chain" || (matches!(n2.as_str(), "compareBy" | "compareByDescending") && a2.len() >= 2));
+                if is_cmp_recv {
+                    return Ok(b.call(helper_index(em, "__cmp_chain_cmp"), &[first, second, d2], Ty::I64));
+                }
                 return Ok(b.call(helper_index(em, "__cmp_chain"), &[first, second, d1v, d2], Ty::I64));
             }
             // Kotlin `kotlin.math.abs(x)` / `kotlin.math.max(a, b)`: qualified top-level calls
