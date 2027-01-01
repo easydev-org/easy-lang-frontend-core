@@ -35170,7 +35170,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let la = b.builtin(easy_lang_ir::B::Lower, &[a], Ty::Str);
                 let lc = b.builtin(easy_lang_ir::B::Lower, &[c], Ty::Str);
                 if name == "__ci_contains" {
-                    return Ok(b.builtin(easy_lang_ir::B::Contains, &[la, lc], Ty::Bool));
+                    if matches!(args.get(1), Some(Expr::Var(v)) if v == "____no_ignore") { return Ok(b.builtin(easy_lang_ir::B::Contains, &[a, c], Ty::Bool)); }
+                    let cf = if em.kotlin && !expr_is_str(em, &args[1]) {
+                        b.builtin(easy_lang_ir::B::StrFromCharCode, &[c], Ty::Str)
+                    } else { c };
+                    let lcf = b.builtin(easy_lang_ir::B::Lower, &[cf], Ty::Str);
+                    return Ok(b.builtin(easy_lang_ir::B::Contains, &[la, lcf], Ty::Bool));
                 }
                 return Ok(b.bin(BinOp::Eq, la, lc));
             }
@@ -37813,6 +37818,36 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
         Expr::Method(recv, mname, margs) => {
             // Kotlin `ignoreCase = true` named argument on string search/replace methods:
             // normalize `s.contains(x, ignoreCase = true)` etc. to `__ci_<m>(s, ...)` calls.
+            // Kotlin `s.contains(other, ignoreCase)` positional bool -> same helper as the named form.
+            if em.kotlin && matches!(mname.as_str(), "contains" | "equals" | "indexOf" | "lastIndexOf")
+                && margs.len() == 2 && matches!(margs[1], Expr::Bool(_) | Expr::Var(_)) && !matches!(&margs[0], Expr::Bool(_))
+            {
+                let helper = match mname.as_str() { "contains" => "__ci_contains", "equals" => "__ci_equals", "indexOf" => "__ci_indexOf", _ => "__ci_lastIndexOf" };
+                let flag = emit_expr(em, b, &margs[1])?;
+                let rvx = emit_expr(em, b, recv)?;
+                let other = emit_expr(em, b, &margs[0])?;
+                let lx = b.builtin(easy_lang_ir::B::Lower, &[rvx], Ty::Str);
+                let ox = if em.kotlin && !expr_is_str(em, &margs[0]) { b.builtin(easy_lang_ir::B::StrFromCharCode, &[other], Ty::Str) } else { other };
+                let lox = b.builtin(easy_lang_ir::B::Lower, &[ox], Ty::Str);
+                let res = match mname.as_str() {
+                    "contains" => b.builtin(easy_lang_ir::B::Contains, &[lx, lox], Ty::Bool),
+                    "equals" => b.bin(BinOp::Eq, lx, lox),
+                    _ => {
+                        let has = b.builtin(easy_lang_ir::B::Contains, &[lx, lox], Ty::Bool);
+                        let op = if mname == "indexOf" { easy_lang_ir::B::Find } else { easy_lang_ir::B::LastIndex };
+                        let idx = b.builtin(op, &[lx, lox], Ty::I64);
+                        let neg = b.const_i64(-1);
+                        let case_ins = b.if_else_value(has, |_| Ok(idx), |_| Ok(neg)).map_err(|e| alloc::format!("{}", e))?;
+                        let exact = b.builtin(op, &[rvx, ox], Ty::I64);
+                        return b.if_else_value(flag, |_| Ok(case_ins), |_| Ok(exact)).map_err(|e| alloc::format!("{}", e));
+                    }
+                };
+                let exact_res = match mname.as_str() {
+                    "contains" => b.builtin(easy_lang_ir::B::Contains, &[rvx, ox], Ty::Bool),
+                    _ => b.bin(BinOp::Eq, rvx, ox),
+                };
+                return b.if_else_value(flag, |_| Ok(res), |_| Ok(exact_res)).map_err(|e| alloc::format!("{}", e));
+            }
             if em.kotlin && matches!(mname.as_str(), "contains" | "equals" | "indexOf" | "lastIndexOf" | "replace" | "replaceFirst")
                 && margs.iter().any(|a| matches!(a, Expr::Call(n, aa) if n == "__named" && aa.len() == 2 && matches!(&aa[0], Expr::Str(k) if k == "ignoreCase")))
             {
