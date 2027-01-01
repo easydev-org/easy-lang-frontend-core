@@ -5901,6 +5901,15 @@ fn record_var_class(em: &Emitter, var: &str, rhs: &Expr) {
 }
 
 fn record_var_class_inner(em: &Emitter, var: &str, rhs: &Expr) {
+    // Kotlin `val sb = StringBuilder()` / `StringBuffer()`: record the builder class so a lambda
+    // capturing `sb` (e.g. `list.forEach { sb.append(it) }`) keeps the builder kind.
+    if em.kotlin {
+        if let Expr::Call(n, _) = rhs {
+            if matches!(n.as_str(), "StringBuilder" | "StringBuffer") {
+                em.var_types.borrow_mut().insert(var.to_string(), String::from("StringBuilder"));
+            }
+        }
+    }
     // Kotlin `val q = p.copy(...)` (data class copy): the result keeps the receiver's class.
     if em.kotlin {
         if let Expr::Method(r, m, _) = rhs {
@@ -5932,7 +5941,8 @@ fn record_var_class_inner(em: &Emitter, var: &str, rhs: &Expr) {
                         // `AtomicInteger` captured by `thread { n.incrementAndGet() }`) must keep
                         // their class inside the lambda body so their ops lower correctly.
                         let kt_shim = matches!(simple, "Atomic" | "Lazy" | "Thread" | "KtThread" | "ThreadLocal"
-                            | "KtStateFlow" | "KtSharedFlow" | "KtChannel" | "Deferred" | "CoroutineDispatcher" | "CoroutineName");
+                            | "KtStateFlow" | "KtSharedFlow" | "KtChannel" | "Deferred" | "CoroutineDispatcher" | "CoroutineName"
+                            | "StringBuilder" | "StringBuffer");
                         if is_lib_class(simple) || cls.contains('/') || kt_shim {
                             captured.push(alloc::format!("{}:{}", c, cls));
                         }
@@ -25839,10 +25849,11 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 if is_enum_expr(l) || is_enum_expr(r) {
                     let lv = emit_expr(em, b, l)?;
                     let rv = emit_expr(em, b, r)?;
-                    // An enum constant written as `E.A` emits its ordinal directly; an enum
-                    // instance (including bare `this`) stores the ordinal in its `ord` field.
-                    let lo = if enum_const_ordinal(em, l).is_some() { lv } else { b.obj_get(lv, "ord") };
-                    let ro = if enum_const_ordinal(em, r).is_some() { rv } else { b.obj_get(rv, "ord") };
+                    // A `Color.RED` field access emits its ordinal directly; an enum instance
+                    // (including bare `this` and `__new_Color(ord)`) stores the ordinal in `ord`.
+                    let is_const_field = |e: &Expr| matches!(e, Expr::Field(..)) && enum_const_ordinal(em, e).is_some();
+                    let lo = if is_const_field(l) { lv } else { b.obj_get(lv, "ord") };
+                    let ro = if is_const_field(r) { rv } else { b.obj_get(rv, "ord") };
                     let eq = b.bin(BinOp::Eq, lo, ro);
                     return Ok(if *op == BinOp::Ne { b.not(eq) } else { eq });
                 }
@@ -26023,7 +26034,8 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     if let Some(cls) = vt.get(c) {
                         let simple = cls.rsplit('/').next().unwrap_or(cls);
                         let kt_shim = matches!(simple, "Atomic" | "Lazy" | "Thread" | "KtThread" | "ThreadLocal"
-                            | "KtStateFlow" | "KtSharedFlow" | "KtChannel" | "Deferred" | "CoroutineDispatcher" | "CoroutineName");
+                            | "KtStateFlow" | "KtSharedFlow" | "KtChannel" | "Deferred" | "CoroutineDispatcher" | "CoroutineName"
+                            | "StringBuilder" | "StringBuffer");
                         if is_lib_class(simple) || cls.contains('/') || kt_shim {
                             hints.push(alloc::format!("{}:{}", c, cls));
                         }
