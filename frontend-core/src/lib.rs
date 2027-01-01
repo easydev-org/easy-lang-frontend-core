@@ -6543,6 +6543,9 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
         Expr::Method(r, m, _) if matches!(m.as_str(), "filter" | "filterNot") && matches!(recv_kind_of(em, r), RecvKind::Dict) => RecvKind::Dict,
         // Kotlin `String.filter { }` / `filterNot { }` return a String (chained `.lowercase()` etc.).
         Expr::Method(r, m, _) if matches!(m.as_str(), "filter" | "filterNot") && matches!(recv_kind_of(em, r), RecvKind::Str) => RecvKind::Str,
+        // Kotlin `groupingBy { }.fold { }` / `.reduce { }`: the grouped-map receiver yields a map
+        // (key -> folded value), so the variable keeps Dict kind (`a.keys` works).
+        Expr::Method(r, m, _) if matches!(m.as_str(), "fold" | "reduce") && matches!(recv_kind_of(em, r), RecvKind::Dict) => RecvKind::Dict,
         Expr::Method(r, m, _) if matches!(m.as_str(), "maxByOrNull" | "minByOrNull" | "maxBy" | "minBy") && matches!(recv_kind_of(em, r), RecvKind::Dict) => RecvKind::List,
         Expr::Method(_, m, _) if matches!(m.as_str(), "maxByOrNull" | "minByOrNull" | "maxBy" | "minBy" | "maxOf" | "minOf" | "maxOfOrNull" | "minOfOrNull") => RecvKind::Unknown,
         // `reversed()` / `asReversed()` on a String returns a String; on a list it returns a list.
@@ -10467,6 +10470,10 @@ fn emit_builtin_method(
     match kind {
         RecvKind::Str => {
             match name {
+                "groupingBy" if av.len() == 1 && em.kotlin => {
+                    // Kotlin `"abc".groupingBy { key }`: same grouped-map shape as String.groupBy.
+                    return emit_builtin_method(em, b, RecvKind::Str, "groupBy", recv, recv_expr, av, margs);
+                }
                 "concatToString" if av.is_empty() && em.kotlin => {
                     return Ok(Some(recv));
                 }
@@ -18594,6 +18601,123 @@ fn emit_builtin_method(
                             bb.define(&onc, nx);
                             let i2 = bb.bin(BO::Add, i, one);
                             bb.define("__mv_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "fold" if av.len() == 2 && em.kotlin => {
+                    // Kotlin `Grouping.fold(initialValue) { acc, element -> ... }`: for each group
+                    // (key -> [elements]) fold its elements starting from `initialValue`; result is
+                    // a map key -> accumulated value.
+                    let init = av[0];
+                    let f = av[1];
+                    let ks = b.builtin(B::Keys, &[recv], Ty::Unit);
+                    let n = b.coll_op(CollOp::Len, &[ks]);
+                    let out = b.coll_op(CollOp::NewDict, &[]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let kn = alloc::format!("__gf_k_{}", b.block_count());
+                    let mn = alloc::format!("__gf_m_{}", b.block_count());
+                    let on = alloc::format!("__gf_o_{}", b.block_count());
+                    b.define(&kn, ks); b.define(&mn, recv); b.define(&on, out); b.define("__gf_i", z);
+                    let kc = kn.clone(); let mc = mn.clone(); let oc = on.clone();
+                    let an = alloc::format!("__gf_a_{}", b.block_count());
+                    let xc = alloc::format!("__gf_x_{}", b.block_count());
+                    let anc = an.clone(); let xcc = xc.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__gf_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__gf_i").map_err(|e| alloc::format!("{}", e))?;
+                            let kv = bb.load(&kc).map_err(|e| alloc::format!("{}", e))?;
+                            let k = bb.coll_op(CollOp::ListGet, &[kv, i]);
+                            let mv = bb.load(&mc).map_err(|e| alloc::format!("{}", e))?;
+                            let xs = bb.coll_op(CollOp::DictGet, &[mv, k]);
+                            let ln = bb.coll_op(CollOp::Len, &[xs]);
+                            let z0 = bb.const_i64(0);
+                            let o0 = bb.const_i64(1);
+                            bb.define(&an, init);
+                            bb.define(&xc, xs);
+                            bb.define("__gf_j", z0);
+                            bb.while_loop(
+                                |b2| { let j = b2.load("__gf_j").map_err(|e| alloc::format!("{}", e))?; Ok(b2.bin(BO::Lt, j, ln)) },
+                                |b2| {
+                                    let j = b2.load("__gf_j").map_err(|e| alloc::format!("{}", e))?;
+                                    let xv = b2.load(&xcc).map_err(|e| alloc::format!("{}", e))?;
+                                    let x = b2.coll_op(CollOp::ListGet, &[xv, j]);
+                                    let acc = b2.load(&anc).map_err(|e| alloc::format!("{}", e))?;
+                                    let r = b2.call_ind2(f, acc, x);
+                                    b2.define(&anc, r);
+                                    let j1 = b2.bin(BO::Add, j, o0);
+                                    b2.define("__gf_j", j1);
+                                    Ok(())
+                                },
+                            ).map_err(|e| alloc::format!("{}", e))?;
+                            let accv = bb.load(&an).map_err(|e| alloc::format!("{}", e))?;
+                            let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.coll_op(CollOp::DictSet, &[cur, k, accv]);
+                            bb.define(&oc, nx);
+                            let i1 = bb.bin(BO::Add, i, one);
+                            bb.define("__gf_i", i1);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "reduce" if av.len() == 1 && em.kotlin => {
+                    // Kotlin `Grouping.reduce { acc, element -> ... }`: per group reduce from the
+                    // first element; result is a map key -> reduced value.
+                    let f = av[0];
+                    let ks = b.builtin(B::Keys, &[recv], Ty::Unit);
+                    let n = b.coll_op(CollOp::Len, &[ks]);
+                    let out = b.coll_op(CollOp::NewDict, &[]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let kn = alloc::format!("__gr_k_{}", b.block_count());
+                    let mn = alloc::format!("__gr_m_{}", b.block_count());
+                    let on = alloc::format!("__gr_o_{}", b.block_count());
+                    b.define(&kn, ks); b.define(&mn, recv); b.define(&on, out); b.define("__gr_i", z);
+                    let kc = kn.clone(); let mc = mn.clone(); let oc = on.clone();
+                    let an = alloc::format!("__gr_a_{}", b.block_count());
+                    let xc = alloc::format!("__gr_x_{}", b.block_count());
+                    let anc = an.clone(); let xcc = xc.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__gr_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__gr_i").map_err(|e| alloc::format!("{}", e))?;
+                            let kv = bb.load(&kc).map_err(|e| alloc::format!("{}", e))?;
+                            let k = bb.coll_op(CollOp::ListGet, &[kv, i]);
+                            let mv = bb.load(&mc).map_err(|e| alloc::format!("{}", e))?;
+                            let xs = bb.coll_op(CollOp::DictGet, &[mv, k]);
+                            let ln = bb.coll_op(CollOp::Len, &[xs]);
+                            let z0 = bb.const_i64(0);
+                            let o0 = bb.const_i64(1);
+                            let first = bb.coll_op(CollOp::ListGet, &[xs, z0]);
+                            bb.define(&an, first);
+                            bb.define(&xc, xs);
+                            bb.define("__gr_j", o0);
+                            bb.while_loop(
+                                |b2| { let j = b2.load("__gr_j").map_err(|e| alloc::format!("{}", e))?; Ok(b2.bin(BO::Lt, j, ln)) },
+                                |b2| {
+                                    let j = b2.load("__gr_j").map_err(|e| alloc::format!("{}", e))?;
+                                    let xv = b2.load(&xcc).map_err(|e| alloc::format!("{}", e))?;
+                                    let x = b2.coll_op(CollOp::ListGet, &[xv, j]);
+                                    let acc = b2.load(&anc).map_err(|e| alloc::format!("{}", e))?;
+                                    // Kotlin Grouping.reduce lambda receives (key, acc, element).
+                                    let kc2 = k;
+                                    let r = b2.apply(f, &[kc2, acc, x]);
+                                    b2.define(&anc, r);
+                                    let j1 = b2.bin(BO::Add, j, o0);
+                                    b2.define("__gr_j", j1);
+                                    Ok(())
+                                },
+                            ).map_err(|e| alloc::format!("{}", e))?;
+                            let accv = bb.load(&an).map_err(|e| alloc::format!("{}", e))?;
+                            let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                            let nx = bb.coll_op(CollOp::DictSet, &[cur, k, accv]);
+                            bb.define(&oc, nx);
+                            let i1 = bb.bin(BO::Add, i, one);
+                            bb.define("__gr_i", i1);
                             Ok(())
                         },
                     ).map_err(|e| alloc::format!("{}", e))?;
