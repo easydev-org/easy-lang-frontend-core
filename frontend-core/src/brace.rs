@@ -5463,6 +5463,8 @@ impl P {
                         let n = if n == self.syn.print_builtin { alloc::string::String::from("print") } else { n };
                         Expr::Call(n, args)
                     }
+                    // Kotlin direct call through a function reference `::shout("hi")`.
+                    Expr::FnRef(n) => Expr::Call(n, args),
                     other => return Err(alloc::format!("demo: cannot call {:?}", other)),
                 };
             } else { break; }
@@ -5471,6 +5473,11 @@ impl P {
     }
     fn primary(&mut self) -> Result<Expr, String> {
         match self.bump() {
+            // Kotlin function reference `::double` (top-level function value).
+            Tk::Op("::") => {
+                let f = self.ident()?;
+                Ok(Expr::FnRef(f))
+            }
             Tk::Num(n) => Ok(Expr::Int(n)),
             Tk::Str(s) => {
                 if let Some(f) = s.strip_prefix("#f") { Ok(Expr::Float(f.parse::<f64>().map_err(|_| "float")?)) }
