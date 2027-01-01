@@ -35127,6 +35127,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 return b.if_else_value(inb, |_| Ok(ch), |_| Ok(dv)).map_err(|e| alloc::format!("{}", e));
             }
             // Kotlin `generateSequence(seed) { next }`: eager finite prefix until null (0).
+            if em.kotlin && matches!(name.as_ref(), "Regex.escape") && args.len() == 1 {
+                // Kotlin `Regex.escape(s)`: quote every character (`\Q...\E`).
+                let v = emit_expr(em, b, &args[0])?;
+                let q = b.const_str("\\Q");
+                let e = b.const_str("\\E");
+                let l = b.bin(BinOp::Add, q, v);
+                return Ok(b.bin(BinOp::Add, l, e));
+            }
             if em.kotlin && name == "generateSequence" && args.len() == 2 {
                 let seed = emit_expr(em, b, &args[0])?;
                 let f = emit_expr(em, b, &args[1])?;
@@ -41040,6 +41048,18 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let mut cargs = alloc::vec![(**recv).clone()];
                 cargs.extend(margs.iter().cloned());
                 return emit_expr(em, b, &Expr::Call(String::from("String.format"), cargs));
+            }
+            // Kotlin `Regex.escape(s)` parsed as a method on the Regex companion: return `\Q...\E`.
+            if em.kotlin && mname == "escape" && margs.len() == 1 {
+                if let Expr::Var(cls) = &**recv {
+                    if cls == "Regex" {
+                        let v = emit_expr(em, b, &margs[0])?;
+                        let q = b.const_str("\\Q");
+                        let e = b.const_str("\\E");
+                        let l = b.bin(BinOp::Add, q, v);
+                        return Ok(b.bin(BinOp::Add, l, e));
+                    }
+                }
             }
             // Kotlin `Result.success(v)` / `Result.failure(e)` parsed as methods on `Result`.
             if em.kotlin && matches!(mname.as_str(), "success" | "failure") {
