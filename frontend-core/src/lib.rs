@@ -364,6 +364,11 @@ impl Ast {
 // --------------------------------------------------------------------------------------------
 
 struct Emitter {
+    /// True when the program contains any floating-point literal; the dynamic float
+    /// promotion for lambda arithmetic is only emitted in programs that can hold floats
+    /// (backends without floating point / TypeOf support, like the wasm MIR target, must
+    /// keep compiling pure-integer programs).
+    has_float: bool,
     funcs: Vec<Func>,          // flattened: non-template + instantiated template instances
     fns: BTreeMap<String, u16>,
     structs: BTreeMap<String, StructDecl>,
@@ -685,6 +690,51 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
     // by a statically-typed demo, accepted by a dynamic one.
     crate::typecheck::check(ast)?;
     let mut em = Emitter {
+        has_float: {
+            fn walk_expr(e: &Expr) -> bool {
+                match e {
+                    Expr::Float(_) => true,
+                    Expr::Bin(_, a, b) => walk_expr(a) || walk_expr(b),
+                    Expr::Neg(a) | Expr::Not(a) => walk_expr(a),
+                    Expr::Call(_, a) => a.iter().any(walk_expr),
+                    Expr::Method(r, _, a) => walk_expr(r) || a.iter().any(walk_expr),
+                    Expr::Index(a, b) => walk_expr(a) || walk_expr(b),
+                    Expr::List(a) => a.iter().any(walk_expr),
+                    Expr::Record(fs) => fs.iter().any(|(_, x)| walk_expr(x)),
+                    Expr::Dict(fs) => fs.iter().any(|(k, v)| walk_expr(k) || walk_expr(v)),
+                    Expr::Field(a, _) => walk_expr(a),
+                    Expr::Lambda(_, b) => walk_stmts(b),
+                    Expr::NamedLambda(_, _, b) => walk_stmts(b),
+                    _ => false,
+                }
+            }
+            fn walk_stmts(b: &[Stmt]) -> bool {
+                b.iter().any(|st| match st {
+                    Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => walk_expr(e),
+                    Stmt::FieldAssign(r, _, e) => walk_expr(r) || walk_expr(e),
+                    Stmt::IndexAssign(r, i, e) => walk_expr(r) || walk_expr(i) || walk_expr(e),
+                    Stmt::If(c, t, e) => walk_expr(c) || walk_stmts(t) || walk_stmts(e),
+                    Stmt::While(c, bb) => walk_expr(c) || walk_stmts(bb),
+                    Stmt::ForEach(_, it, bb) => walk_expr(it) || walk_stmts(bb),
+                    Stmt::Block(bb) => walk_stmts(bb),
+                    Stmt::Labeled(_, inner) => walk_stmts(core::slice::from_ref(&**inner)),
+                    _ => false,
+                })
+            }
+            let mut any = false;
+            for f in &ast.funcs {
+                if walk_stmts(&f.body) { any = true; break; }
+            }
+            if !any {
+                for sd in &ast.structs {
+                    for m in &sd.methods {
+                        if walk_stmts(&m.body) { any = true; break; }
+                    }
+                    if any { break; }
+                }
+            }
+            any
+        },
         funcs: Vec::new(),
         fns: BTreeMap::new(),
         structs: BTreeMap::new(),
@@ -6428,7 +6478,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             "keySet" | "values" | "entrySet" | "toArray" | "asList" | "subList" => RecvKind::List,
             "stream" | "filter" | "map" | "mapToInt" | "mapToLong" | "mapToDouble" | "sorted"
             | "reversed" | "toList" | "toSet" | "toHashSet" | "toMutableSet" | "toMap" | "toMutableMap" | "contentEquals" | "where" | "every" | "any" | "count" | "fold" | "joinToString"
-            | "first" | "last" | "take" | "drop" | "skip" | "sublist" | "firstWhere" | "addAll" | "clear" | "distinct" | "OrderBy" | "orderBy" | "sortedBy" | "OrderByDescending" | "orderByDescending"
+            | "first" | "last" | "take" | "drop" | "skip" | "sublist" | "firstWhere" | "addAll" | "clear" | "containsAll" | "distinct" | "OrderBy" | "orderBy" | "sortedBy" | "OrderByDescending" | "orderByDescending"
             | "sortedDescending" | "takeLast" | "lastIndexOf" | "removeAt" | "filterNot" | "takeWhile" | "dropWhile" | "skipWhile" | "indexWhere"
             | "sortBy" | "sortByDescending" | "sortWith" | "sortDescending" | "replaceAll" | "contentToString" | "retainAll"
             | "split" | "Split" | "splitlines" | "toSet" | "toList" | "reversed"
@@ -6437,7 +6487,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             | "Skip" | "Take" | "Where" | "Select" | "TakeLast" | "SkipLast" | "OrderBy" | "OrderByDescending"
             | "flat" | "flatMap" | "fill" | "reduceRight"
             | "mapIndexed" | "filterIndexed" | "asFlow" | "onEach" | "onStart" | "onCompletion" | "onEmpty" | "retry" | "buffer" | "distinctUntilChanged" | "single" | "singleOrNull"
-            | "firstOrNull" | "lastOrNull" | "flatMapConcat" | "flatMapMerge" | "zip" | "chunked" | "scan" | "runningFold" | "sortedByDescending" | "maxOrNull" | "minOrNull" | "maxOfOrNull" | "minOfOrNull" | "maxBy" | "minBy" | "flatMapIndexed" | "windowed"
+            | "firstOrNull" | "lastOrNull" | "flatMapConcat" | "flatMapMerge" | "zip" | "chunked" | "scan" | "runningFold" | "scanIndexed" | "sortedByDescending" | "maxOrNull" | "minOrNull" | "maxOfOrNull" | "minOfOrNull" | "maxBy" | "minBy" | "flatMapIndexed" | "windowed"
             | "collectIndexed" | "collect" | "emptyFlow" | "reduce" | "catch" | "flowOn" | "conflate"
             | "firstOrNull" | "toMutableList" | "toTypedArray" | "deferred" | "expand" | "dropLast" | "zipWithNext" | "runningReduce" | "indexOfFirst" | "indexOfLast" | "foldIndexed" | "reduceIndexed" | "partition" | "takeLastWhile" | "dropLastWhile" | "getOrNull" | "getOrElse" | "toMutableList" | "toTypedArray" | "elementAtOrNull" | "filterNotNull" | "mapNotNull"
             | "removeFirstOrNull" | "removeLastOrNull" | "flatten" | "asSequence" | "sequenceOf" | "toCharArray" | "toIntArray" | "toLongArray" | "toDoubleArray" | "toFloatArray" | "toBooleanArray" | "toTypedArray" | "withIndex" | "toList" | "toMutableList" => RecvKind::List,
@@ -14113,6 +14163,33 @@ fn emit_builtin_method(
                     }
                     return Ok(None);
                 }
+                "containsAll" if av.len() == 1 && em.kotlin => {
+                    // Kotlin `xs.containsAll(other)`: true when every element of `other` is contained.
+                    let n = b.coll_op(CollOp::Len, &[av[0]]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let hits = alloc::format!("__cal_h_{}", b.block_count());
+                    let on = alloc::format!("__cal_o_{}", b.block_count());
+                    b.define(&hits, z); b.define(&on, av[0]); b.define("__cal_i", z);
+                    let oc = on.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__cal_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__cal_i").map_err(|e| alloc::format!("{}", e))?;
+                            let o = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[o, i]);
+                            let has = bb.builtin(B::Contains, &[recv, x], Ty::Bool);
+                            let h = bb.load(&hits).map_err(|e| alloc::format!("{}", e))?;
+                            let nh = bb.if_else_value(has, |b2| Ok(b2.bin(BO::Add, h, one)), |_| Ok(h)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&hits, nh);
+                            let i1 = bb.bin(BO::Add, i, one);
+                            bb.define("__cal_i", i1);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let hs = b.load(&hits).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.bin(BO::Eq, hs, n)));
+                }
                 "removeAll" if av.len() == 1 && em.kotlin && !matches!(margs.first(), Some(Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_))) => {
                     // Kotlin `MutableList.removeAll(collection)`: remove all elements contained in it.
                     let n = b.coll_op(CollOp::Len, &[recv]);
@@ -17442,7 +17519,7 @@ fn emit_builtin_method(
                     ).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(b.load("__ent_out").map_err(|e| alloc::format!("{}", e))?));
                 }
-                "size" | "Size" | "len" | "length" | "count" => return Ok(Some(b.coll_op(CollOp::Len, &[recv]))),
+                "size" | "Size" | "len" | "length" | "count" if av.is_empty() => return Ok(Some(b.coll_op(CollOp::Len, &[recv]))),
                 "isEmpty" => {
                     let n = b.coll_op(CollOp::Len, &[recv]);
                     let z = b.const_i64(0);
@@ -17509,6 +17586,84 @@ fn emit_builtin_method(
                         },
                     ).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(b.const_i64(0)));
+                }
+                "count" if av.len() == 1 && em.kotlin => {
+                    // Kotlin `Map.count { (k, v) -> bool }`: count entries whose predicate is true.
+                    let f = av[0];
+                    if let Some(Expr::ClosureRef(fname, _)) = margs.first() {
+                        if let Some(lf) = em.funcs.iter().find(|ff| &ff.name == fname) {
+                            for (pn, _) in lf.params.iter() { em.var_kinds.borrow_mut().insert(pn.clone(), RecvKind::List); }
+                        }
+                    }
+                    let ks = b.builtin(B::Keys, &[recv], Ty::Unit);
+                    let n = b.coll_op(CollOp::Len, &[ks]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let hitn = alloc::format!("__mcnt_h_{}", b.block_count());
+                    let kn = alloc::format!("__mcnt_k_{}", b.block_count());
+                    let mn = alloc::format!("__mcnt_m_{}", b.block_count());
+                    b.define(&hitn, z); b.define(&kn, ks); b.define(&mn, recv); b.define("__mcnt_i", z);
+                    let hc = hitn.clone(); let kc = kn.clone(); let mc = mn.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__mcnt_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__mcnt_i").map_err(|e| alloc::format!("{}", e))?;
+                            let kv = bb.load(&kc).map_err(|e| alloc::format!("{}", e))?;
+                            let k = bb.coll_op(CollOp::ListGet, &[kv, i]);
+                            let mv = bb.load(&mc).map_err(|e| alloc::format!("{}", e))?;
+                            let v = bb.coll_op(CollOp::DictGet, &[mv, k]);
+                            let pair = bb.coll_op(CollOp::NewList, &[k, v]);
+                            let r = bb.call_ind(f, pair);
+                            let zz = bb.const_i64(0);
+                            let truthy = bb.bin(BO::Ne, r, zz);
+                            let cur = bb.load(&hc).map_err(|e| alloc::format!("{}", e))?;
+                            let inc = bb.bin(BO::Add, cur, one);
+                            let nx = bb.if_else_value(truthy, |_| Ok(inc), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&hc, nx);
+                            let i1 = bb.bin(BO::Add, i, one);
+                            bb.define("__mcnt_i", i1);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&hitn).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "sumOf" if av.len() == 1 && em.kotlin => {
+                    // Kotlin `Map.sumOf { (k, v) -> num }`: sum the selector results over entries
+                    // (float when the selector produces float values).
+                    let f = av[0];
+                    if let Some(Expr::ClosureRef(fname, _)) = margs.first() {
+                        if let Some(lf) = em.funcs.iter().find(|ff| &ff.name == fname) {
+                            for (pn, _) in lf.params.iter() { em.var_kinds.borrow_mut().insert(pn.clone(), RecvKind::List); }
+                        }
+                    }
+                    let ks = b.builtin(B::Keys, &[recv], Ty::Unit);
+                    let n = b.coll_op(CollOp::Len, &[ks]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let accn = alloc::format!("__msum_a_{}", b.block_count());
+                    let kn = alloc::format!("__msum_k_{}", b.block_count());
+                    let mn = alloc::format!("__msum_m_{}", b.block_count());
+                    b.define(&accn, z); b.define(&kn, ks); b.define(&mn, recv); b.define("__msum_i", z);
+                    let ac = accn.clone(); let kc = kn.clone(); let mc = mn.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__msum_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__msum_i").map_err(|e| alloc::format!("{}", e))?;
+                            let kv = bb.load(&kc).map_err(|e| alloc::format!("{}", e))?;
+                            let k = bb.coll_op(CollOp::ListGet, &[kv, i]);
+                            let mv = bb.load(&mc).map_err(|e| alloc::format!("{}", e))?;
+                            let v = bb.coll_op(CollOp::DictGet, &[mv, k]);
+                            let pair = bb.coll_op(CollOp::NewList, &[k, v]);
+                            let r = bb.call_ind(f, pair);
+                            let acc = bb.load(&ac).map_err(|e| alloc::format!("{}", e))?;
+                            let sum = bb.bin(BO::Add, acc, r);
+                            bb.define(&ac, sum);
+                            let i1 = bb.bin(BO::Add, i, one);
+                            bb.define("__msum_i", i1);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&accn).map_err(|e| alloc::format!("{}", e))?));
                 }
                 "any" | "all" | "none" if av.len() == 1 && em.kotlin => {
                     // Kotlin `Map.any/all/none { (k, v) -> bool }` / `{ it.key ... }` on entries.
@@ -25386,6 +25541,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 } else if em.kotlin && !ls && !rs
                     && (matches!(&**l, Expr::Field(..) | Expr::Index(..) | Expr::Var(..)) || matches!(&**r, Expr::Field(..) | Expr::Index(..) | Expr::Var(..)))
                 {
+                    // For `+` with a lambda `it` operand (e.g. `listOf(2.5).map { it + 1 }`):
+                    // when neither side is a string, promote to float if either is float at
+                    // runtime. Restricted to `it` so helper functions with internal locals are
+                    // not touched (they would generate extra runtime branches in builtin CFGs).
+                    let it_operand = match &**l { Expr::Var(v) => !v.starts_with("__"), Expr::Field(..) | Expr::Index(..) => true, _ => false }
+                        || match &**r { Expr::Var(v) => !v.starts_with("__"), Expr::Field(..) | Expr::Index(..) => true, _ => false };
                     // Kotlin `Pair("a", 1).first + Pair("a", 1).second` / entry `it.key + it.value`:
                     // the static operand types are unknown (pair field reads), so decide at
                     // runtime: if either operand is a string, stringify the other.
@@ -25399,9 +25560,21 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     let r_s = b.builtin(easy_lang_ir::B::Str, &[rv], Ty::Str);
                     let l_s2 = b.if_else_value(l_is, |_| Ok(lv), |_| Ok(l_s)).map_err(|e| alloc::format!("{}", e))?;
                     let r_s2 = b.if_else_value(r_is, |_| Ok(rv), |_| Ok(r_s)).map_err(|e| alloc::format!("{}", e))?;
+                    // float promotion (only for `it` operands inside lambdas)
+                    let flk = b.const_str("float");
+                    let l_f = b.bin(BinOp::Eq, l_tk, flk);
+                    let r_f = b.bin(BinOp::Eq, r_tk, flk);
+                    let any_f = b.bin(BinOp::Or, l_f, r_f);
+                    let l_d = b.builtin(easy_lang_ir::B::ToDouble, &[lv], Ty::F64);
+                    let r_d = b.builtin(easy_lang_ir::B::ToDouble, &[rv], Ty::F64);
+                    let flt = b.bin(BinOp::Add, l_d, r_d);
+                    let intv = b.bin(BinOp::Add, lv, rv);
+                    let nonstr = if it_operand && em.has_float {
+                        b.if_else_value(any_f, |_| Ok(flt), |_| Ok(intv)).map_err(|e| alloc::format!("{}", e))?
+                    } else { intv };
                     return b.if_else_value(either,
                         |bb| Ok(bb.bin(BinOp::Add, l_s2, r_s2)),
-                        |bb| Ok(bb.bin(BinOp::Add, lv, rv)),
+                        |_| Ok(nonstr),
                     ).map_err(|e| alloc::format!("{}", e));
                 }
             }
@@ -25414,6 +25587,38 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     let lfd = if lf { lv } else { b.builtin(easy_lang_ir::B::ToDouble, &[lv], Ty::F64) };
                     let rfd = if rf { rv } else { b.builtin(easy_lang_ir::B::ToDouble, &[rv], Ty::F64) };
                     return Ok(b.bin(*op, lfd, rfd));
+                }
+                // Kotlin: an operand of unknown static type (lambda parameter `it` holding a
+                // Double, e.g. `listOf(2.5).map { it * 2 }`) promotes the other operand at
+                // runtime: if either operand is a float, do the float operation.
+                // Only the implicit lambda parameter `it` (and destructured/field/index reads in
+                // lambdas) is treated this way; helper function bodies with internal locals must
+                // not get extra runtime-type branches (they confuse the builtin helper CFGs).
+                let dyn_var = |e: &Expr| match e {
+                    Expr::Var(v) => !v.starts_with("__"),
+                    Expr::Field(..) | Expr::Index(..) => true,
+                    _ => false,
+                };
+                let is_it_operand = dyn_var(l) || dyn_var(r);
+                if em.has_float && !lf && !rf && *op != BinOp::Add && is_it_operand
+                    && (!is_int_expr(em, l) || !is_int_expr(em, r))
+                    && !expr_is_str(em, l) && !expr_is_str(em, r)
+                {
+                    let l_tk = b.builtin(easy_lang_ir::B::TypeOf, &[lv], Ty::Str);
+                    let r_tk = b.builtin(easy_lang_ir::B::TypeOf, &[rv], Ty::Str);
+                    let fk = b.const_str("float");
+                    let l_f = b.bin(BinOp::Eq, l_tk, fk);
+                    let r_f = b.bin(BinOp::Eq, r_tk, fk);
+                    let either = b.bin(BinOp::Or, l_f, r_f);
+                    let l_d = b.builtin(easy_lang_ir::B::ToDouble, &[lv], Ty::F64);
+                    let r_d = b.builtin(easy_lang_ir::B::ToDouble, &[rv], Ty::F64);
+                    let flt = b.bin(*op, l_d, r_d);
+                    let int = b.bin(*op, lv, rv);
+                    // `if_else_value` merges branch result types; build the float branch inside the
+                    // if so both branches produce an F64-typed value (and fall back to int ops on
+                    // the int side) via a fresh computed-result pattern: emit both, then select.
+                    let flt = if b.ty_of(flt).is_float() { flt } else { b.builtin(easy_lang_ir::B::ToDouble, &[flt], Ty::F64) };
+                    return b.if_else_value(either, |_| Ok(flt), |_| Ok(int)).map_err(|e| alloc::format!("{}", e));
                 }
             }
             // Dart `/` is always floating-point division (int / int -> double).
@@ -39627,6 +39832,41 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         ).map_err(|e| alloc::format!("{}", e))?;
                         return Ok(b.load("__fm_out").map_err(|e| alloc::format!("{}", e))?);
                     }
+                    "scanIndexed" | "runningFoldIndexed" if margs.len() == 2 => {
+                        // Kotlin `xs.scanIndexed(init) { i, acc, x -> }` / `runningFoldIndexed`:
+                        // running list starting with init, lambda gets (index, acc, element).
+                        let xs = emit_expr(em, b, recv)?;
+                        let init = emit_expr(em, b, &margs[0])?;
+                        let f = emit_expr(em, b, &margs[1])?;
+                        let n = b.coll_op(easy_lang_ir::CollOp::Len, &[xs]);
+                        let first_out = b.coll_op(easy_lang_ir::CollOp::NewList, &[init]);
+                        let zero = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        let xs_n = alloc::format!("__sci_xs_{}", b.block_count());
+                        b.define("__sci_i", zero);
+                        b.define("__sci_acc", init);
+                        b.define("__sci_out", first_out);
+                        b.define(&xs_n, xs);
+                        let xc = xs_n.clone();
+                        b.while_loop(
+                            |bb| { let i = bb.load("__sci_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                            |bb| {
+                                let i = bb.load("__sci_i").map_err(|e| alloc::format!("{}", e))?;
+                                let src = bb.load(&xc).map_err(|e| alloc::format!("{}", e))?;
+                                let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[src, i]);
+                                let acc = bb.load("__sci_acc").map_err(|e| alloc::format!("{}", e))?;
+                                let r = bb.apply(f, &[i, acc, x]);
+                                bb.define("__sci_acc", r);
+                                let cur = bb.load("__sci_out").map_err(|e| alloc::format!("{}", e))?;
+                                let o2 = bb.builtin(easy_lang_ir::B::Append, &[cur, r], Ty::Unit);
+                                bb.define("__sci_out", o2);
+                                let i2 = bb.bin(BinOp::Add, i, one);
+                                bb.define("__sci_i", i2);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(b.load("__sci_out").map_err(|e| alloc::format!("{}", e))?);
+                    }
                     "scan" | "runningFold" if margs.len() == 2 => {
                         let xs = emit_expr(em, b, recv)?;
                         let init = emit_expr(em, b, &margs[0])?;
@@ -40523,7 +40763,9 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
             // Kotlin/Dart scope + HOF methods with lambda arguments that need the receiver as an
             // argument (sumOf/forEachIndexed/let/run/apply/also): route through the Call handler.
-            if (em.kotlin || em.dart) && matches!(mname.as_str(), "sumOf" | "forEachIndexed" | "let" | "run" | "apply" | "also" | "takeIf" | "takeUnless" | "ifEmpty" | "ifBlank") {
+            if (em.kotlin || em.dart) && matches!(mname.as_str(), "sumOf" | "forEachIndexed" | "let" | "run" | "apply" | "also" | "takeIf" | "takeUnless" | "ifEmpty" | "ifBlank")
+                && !(em.kotlin && mname == "sumOf" && matches!(recv_kind_of(em, recv), RecvKind::Dict))
+            {
                 let mut c = alloc::vec![(**recv).clone()];
                 c.extend(margs.iter().cloned());
                 return emit_expr(em, b, &Expr::Call(mname.clone(), c));
