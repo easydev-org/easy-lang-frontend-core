@@ -9920,6 +9920,16 @@ fn emit_host_jvm_method(
                     let _ = b.call_extern(&sym, &[recv, av[0], av[1]], Ty::Unit);
                     return Ok(Some(b.const_i64(0)));
                 }
+                "indexOf" | "lastIndexOf" if av.len() == 1 || av.len() == 2 => {
+                    let sym = jvm_sym_obj(owner, name, if av.len() == 2 { "(Ljava/lang/String;I)I" } else { "(Ljava/lang/String;)I" });
+                    let r = if av.len() == 2 { b.call_extern(&sym, &[recv, av[0], av[1]], Ty::I64) } else { b.call_extern(&sym, &[recv, av[0]], Ty::I64) };
+                    return Ok(Some(r));
+                }
+                "substring" | "Substring" if av.len() == 1 || av.len() == 2 => {
+                    let sym = jvm_sym_obj(owner, "substring", if av.len() == 2 { "(II)Ljava/lang/String;" } else { "(I)Ljava/lang/String;" });
+                    let r = if av.len() == 2 { b.call_extern(&sym, &[recv, av[0], av[1]], Ty::Str) } else { b.call_extern(&sym, &[recv, av[0]], Ty::Str) };
+                    return Ok(Some(r));
+                }
                 _ => Ok(None),
             }
         }
@@ -18966,6 +18976,56 @@ fn emit_builtin_method(
                     let n = b.coll_op(CollOp::Len, &[recv]);
                     let z = b.const_i64(0);
                     return Ok(Some(b.bin(BO::Ne, n, z)));
+                }
+                // StringBuilder read-only views delegate to the underlying string.
+                "indexOf" if av.len() == 1 || av.len() == 2 => {
+                    let needle = if matches!(margs.first(), Some(Expr::Int(_))) && !expr_is_str(em, &margs[0]) {
+                        b.builtin(B::StrFromCharCode, &[av[0]], Ty::Str)
+                    } else { av[0] };
+                    let f = b.builtin(B::Find, &[recv, needle], Ty::I64);
+                    if av.len() == 2 {
+                        // start index: result below start -> -1 (recompute on the sliced suffix).
+                        let n = b.coll_op(CollOp::Len, &[recv]);
+                        let suf = b.coll_op_ty(CollOp::Slice, &[recv, av[1], n], Ty::Str);
+                        let f2 = b.builtin(B::Find, &[suf, needle], Ty::I64);
+                        let z = b.const_i64(0);
+                        let ok = b.bin(BO::Ge, f2, z);
+                        let shifted = b.bin(BO::Add, av[1], f2);
+                        let neg1 = b.const_i64(-1);
+                        return Ok(Some(b.if_else_value(ok, |_| Ok(shifted), |_| Ok(neg1)).map_err(|e| alloc::format!("{}", e))?));
+                    }
+                    return Ok(Some(f));
+                }
+                "lastIndexOf" if av.len() == 1 => {
+                    let needle = if matches!(margs.first(), Some(Expr::Int(_))) && !expr_is_str(em, &margs[0]) {
+                        b.builtin(B::StrFromCharCode, &[av[0]], Ty::Str)
+                    } else { av[0] };
+                    return Ok(Some(b.builtin(B::LastIndex, &[recv, needle], Ty::I64)));
+                }
+                "substring" | "Substring" if av.len() == 1 || av.len() == 2 => {
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let end = if av.len() == 2 { av[1] } else { n };
+                    return Ok(Some(b.coll_op_ty(CollOp::Slice, &[recv, av[0], end], Ty::Str)));
+                }
+                "charAt" if av.len() == 1 => {
+                    let ch = b.builtin(B::StrCharCodeAt, &[recv, av[0]], Ty::I64);
+                    return Ok(Some(b.builtin(B::StrFromCharCode, &[ch], Ty::Str)));
+                }
+                "reverse" if av.is_empty() => {
+                    let rev = b.builtin(B::Reversed, &[recv], Ty::Str);
+                    store_recv_value(em, b, recv_expr, rev);
+                    return Ok(Some(rev));
+                }
+                "replace" if av.len() == 2 && em.kotlin => {
+                    // java.lang.StringBuilder.replace(start, end, str): replace the range in place.
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let pre = b.coll_op_ty(CollOp::Slice, &[recv, z, av[0]], Ty::Str);
+                    let suf = b.coll_op_ty(CollOp::Slice, &[recv, av[1], n], Ty::Str);
+                    let t = b.bin(BO::Add, pre, av[1]);
+                    let out = b.bin(BO::Add, t, suf);
+                    store_recv_value(em, b, recv_expr, out);
+                    return Ok(Some(out));
                 }
                 _ => return Ok(None),
             }
@@ -42053,6 +42113,13 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             return Err(alloc::format!("demo: unknown method `{}`", mname));
         }
         Expr::Index(a, i) => {
+            // Kotlin `sb[i]` on a StringBuilder (host_jvm): character at index (via charAt).
+            if em.kotlin && em.host_jvm && matches!(recv_kind_of(em, a), RecvKind::StrBuilder) {
+                let rv = emit_expr(em, b, a)?;
+                let iv = emit_expr(em, b, i)?;
+                let sym = jvm_sym_obj("java/lang/StringBuilder", "charAt", "(I)C");
+                return Ok(b.call_extern(&sym, &[rv, iv], Ty::Str));
+            }
             // Kotlin `MatchResult.groups[i]` / `groups["name"]` (a GroupCollection indexed by
             // group number or name) on a regex match value.
             if em.kotlin {
