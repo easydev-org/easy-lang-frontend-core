@@ -6471,6 +6471,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             | "trim" | "maxOrNull" | "minOrNull" | "elementAt" | "elementAtOrNull" | "single" | "singleOrNull" | "joinToString"
             | "replaceAfter" | "replaceBefore" | "replaceAfterLast" | "replaceBeforeLast" | "trimIndent" | "replaceIndent" | "prependIndent" | "toRegex"
             | "replaceRange" | "removeRange" | "subSequence" | "orEmpty"
+            | "firstOrNull" | "lastOrNull"
             => RecvKind::Str,
             "toMutableList" => RecvKind::List,
             "lineSequence" => RecvKind::List,
@@ -11310,6 +11311,48 @@ fn emit_builtin_method(
                     let idx = if name == "first" { z } else { b.bin(BO::Sub, n, one) };
                     // Kotlin Char is a code point int: return the code unit for `'a' == s.first()`.
                     return Ok(Some(b.builtin(B::StrCharCodeAt, &[recv, idx], Ty::I64)));
+                }
+                "firstOrNull" | "lastOrNull" if av.len() == 1 && em.kotlin => {
+                    // Kotlin `String.firstOrNull { pred }` / `lastOrNull { pred }`: first/last
+                    // character (code point int) matching the predicate, else null (0).
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let resn = alloc::format!("__slon_r_{}", b.block_count());
+                    let foundn = alloc::format!("__slon_f_{}", b.block_count());
+                    b.define(&resn, z);
+                    b.define(&foundn, z);
+                    b.define("__slon_i", z);
+                    let rc = resn.clone(); let fc = foundn.clone();
+                    b.while_loop(
+                        |bb| {
+                            let i = bb.load("__slon_i").map_err(|e| alloc::format!("{}", e))?;
+                            let f = bb.load(&fc).map_err(|e| alloc::format!("{}", e))?;
+                            let go = bb.bin(BO::Eq, f, z);
+                            let lt = bb.bin(BO::Lt, i, n);
+                            Ok(bb.bin(BO::And, lt, go))
+                        },
+                        |bb| {
+                            let i = bb.load("__slon_i").map_err(|e| alloc::format!("{}", e))?;
+                            let idx = if name == "lastOrNull" { let n1 = bb.bin(BO::Sub, n, one); bb.bin(BO::Sub, n1, i) } else { i };
+                            let ch = bb.builtin(B::StrCharCodeAt, &[recv, idx], Ty::I64);
+                            let r = bb.call_ind(av[0], ch);
+                            let zz = bb.const_i64(0);
+                            let ok = bb.bin(BO::Ne, r, zz);
+                            let cur = bb.load(&rc).map_err(|e| alloc::format!("{}", e))?;
+                            let nr = bb.if_else_value(ok, |_| Ok(ch), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&rc, nr);
+                            let f = bb.load(&fc).map_err(|e| alloc::format!("{}", e))?;
+                            let o1 = bb.const_i64(1);
+                            let nf = bb.if_else_value(ok, |_| Ok(o1), |_| Ok(f)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&fc, nf);
+                            let i_now = bb.load("__slon_i").map_err(|e| alloc::format!("{}", e))?;
+                            let i2 = bb.bin(BO::Add, i_now, one);
+                            bb.define("__slon_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&resn).map_err(|e| alloc::format!("{}", e))?));
                 }
                 "get" if em.kotlin && av.len() == 1 => {
                     // Kotlin `String.get(index)`: the operator behind `s[i]`.
