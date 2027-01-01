@@ -5549,7 +5549,16 @@ impl P {
                 if paren {
                     self.i += 1;
                     self.no_brace_lit = true;
-                    scrut_opt = Some(self.expr()?);
+                    // Kotlin `when (val v = expr) { ... }`: bind the subject to `v` for the arms.
+                    if (self.at_kw("val") || self.at_kw("var")) && matches!(self.t.get(self.i + 1), Some(Tk::Id(_))) && matches!(self.t.get(self.i + 2), Some(Tk::Op(o)) if *o == "=") {
+                        self.i += 1;
+                        let vn = self.ident()?;
+                        self.i += 1; // '='
+                        let init = self.expr()?;
+                        scrut_opt = Some(Expr::Call(alloc::string::String::from("__when_bind"), alloc::vec![Expr::Str(vn), init]));
+                    } else {
+                        scrut_opt = Some(self.expr()?);
+                    }
                     self.no_brace_lit = false;
                     self.eat_op(")")?;
                 } else {

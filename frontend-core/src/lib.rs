@@ -32776,6 +32776,13 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
             // `__switchv([scrut, pat1, val1, ...], default)` — switch expression: evaluate as a
             // chain of `if_else_value` (pick the first matching pattern, else default).
+            if em.kotlin && name == "__when_bind" && args.len() == 2 {
+                // `when (val v = expr)`: evaluate the subject, bind it to `v`, return the value.
+                let vn = if let Expr::Str(t) = &args[0] { t.clone() } else { String::new() };
+                let v = emit_expr(em, b, &args[1])?;
+                if !vn.is_empty() { b.define(&vn, v); }
+                return Ok(v);
+            }
             if name == "__switchv" && args.len() == 2 {
                 if let Expr::List(items) = &args[0] {
                     let scrut_e = &items[0];
