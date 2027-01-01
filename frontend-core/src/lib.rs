@@ -507,6 +507,8 @@ struct Emitter {
     /// Kotlin variables holding a `Regex` (`val r = Regex(...)`): their find/findAll/... methods
     /// dispatch to the Regex API (a plain list `find { pred }` must not).
     kt_regex_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
+    /// Variables known to hold a range (`val r = 1..5`), for `.start` / `.endInclusive`.
+    kt_range_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
     /// Kotlin variables holding a `Result` box (`runCatching { }` / `Result.success/failure`).
     kt_result_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
     /// Kotlin lifted-lambda parameter -> captured-variable class (from the enclosing scope's
@@ -790,6 +792,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         kt_set_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         kt_match_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         kt_regex_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
+        kt_range_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         kt_result_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         kt_captured_types: core::cell::RefCell::new(BTreeMap::new()),
         sem_hints: BTreeMap::new(),
@@ -6520,6 +6523,9 @@ fn record_var_kind(em: &Emitter, var: &str, dt: &Option<Ty>, rhs: &Expr) {
     if em.kotlin && (matches!(rhs, Expr::Call(n, _) if n == "Regex" || n.starts_with("__new_Regex"))
         || matches!(rhs, Expr::Method(_, m, _) if m == "toRegex")) {
         em.kt_regex_vars.borrow_mut().insert(alloc::string::String::from(var));
+    }
+    if em.kotlin && is_range_expr(em, rhs) {
+        em.kt_range_vars.borrow_mut().insert(alloc::string::String::from(var));
     }
     if em.kotlin && is_char_list_expr(em, rhs) {
         em.var_types.borrow_mut().insert(alloc::string::String::from(var), alloc::string::String::from("__charlist"));
@@ -25231,6 +25237,18 @@ fn recv_cls_kind(em: &Emitter, e: &Expr) -> Option<String> {
 }
 
 /// Is `e` a Kotlin `Regex` value (`Regex(...)` / `__new_Regex(...)` or a var holding one)?
+/// Is `e` a Kotlin range expression (`1..5`, `1 until 5`, `5 downTo 1`, `1..5 step 2`,
+/// `xs.indices`)?
+fn is_range_expr(em: &Emitter, e: &Expr) -> bool {
+    let _ = em;
+    match e {
+        Expr::Call(n, _) => matches!(n.as_str(), "__range" | "__range_step" | "__down_to" | "__until"),
+        Expr::Field(_, f) if f == "indices" || f == "range" => true,
+        Expr::Var(v) => em.kt_range_vars.borrow().contains(v),
+        _ => false,
+    }
+}
+
 fn is_kt_regex(em: &Emitter, e: &Expr) -> bool {
     match e {
         Expr::Call(n, _) => n == "Regex" || n.starts_with("__new_Regex"),
@@ -42015,6 +42033,20 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let n = b.coll_op(easy_lang_ir::CollOp::Len, &[base]);
                 let z = b.const_i64(0);
                 return Ok(b.bin(BinOp::Eq, n, z));
+            }
+            // Kotlin `IntRange.start` / `.endInclusive` (and stepped ranges): first/last element.
+            if em.kotlin && matches!(fname.as_str(), "start" | "endInclusive")
+                && matches!(recv_kind_of(em, a), RecvKind::List) && is_range_expr(em, a)
+            {
+                let base = emit_expr(em, b, a)?;
+                if fname == "start" {
+                    let z = b.const_i64(0);
+                    return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[base, z]));
+                }
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[base]);
+                let one = b.const_i64(1);
+                let idx = b.bin(BinOp::Sub, n, one);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[base, idx]));
             }
             if matches!(fname.as_str(), "first" | "last" | "isEmpty" | "reversed") && matches!(recv_kind_of(em, a), RecvKind::List) {
                 let base = emit_expr(em, b, a)?;
