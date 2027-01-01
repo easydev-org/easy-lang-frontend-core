@@ -33117,6 +33117,26 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // Kotlin `require(cond) { msg }` / `check(cond) { msg }` / `error(msg)`:
             // throw IllegalArgumentException / IllegalStateException / IllegalStateException when
             // the condition fails (result is the unit value 0).
+            // Kotlin `requireNotNull(x)` / `checkNotNull(x)` (+ optional lazy message): return x,
+            // throwing IllegalArgumentException / IllegalStateException when x is null (0).
+            if em.kotlin && matches!(name, "requireNotNull" | "checkNotNull") && !em.fns.contains_key(name) && args.len() >= 1 && args.len() <= 2 {
+                let v = emit_expr(em, b, &args[0])?;
+                let z = b.const_i64(0);
+                let is_null = b.bin(BinOp::Eq, v, z);
+                let e_name = if name == "requireNotNull" { "IllegalArgumentException" } else { "IllegalStateException" };
+                let tag = b.const_str(e_name);
+                let msg_e = args.get(1).cloned();
+                return b.if_else_value(is_null, |bb| {
+                    if let Some(me) = &msg_e {
+                        let msgv = emit_expr(em, bb, me)?;
+                        let msg_s = bb.builtin(easy_lang_ir::B::Str, &[msgv], Ty::Str);
+                        bb.throw_tagged(msg_s, tag).map_err(|e| alloc::format!("{}", e))?;
+                    } else {
+                        bb.throw_tagged(z, tag).map_err(|e| alloc::format!("{}", e))?;
+                    }
+                    Ok(z)
+                }, |_| Ok(v)).map_err(|e| alloc::format!("{}", e));
+            }
             if em.kotlin && matches!(name, "require" | "check" | "error") && !em.fns.contains_key(name) {
                 let pos: Vec<&Expr> = args.iter().filter(|a| !matches!(a, Expr::Call(n, _) if n == "__named")).collect();
                 let z = b.const_i64(0);
