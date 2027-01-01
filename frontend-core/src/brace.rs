@@ -5346,7 +5346,11 @@ impl P {
                 // `flow { ... }`, user HOFs) after optional type arguments were skipped.
                 let name = match e { Expr::Var(n) => n, _ => String::new() };
                 let mut lam = self.primary()?;
-                Self::adjust_scope_lambda(&name, &mut lam);
+                // `apply`/`run` are only scope functions with a receiver (`x.apply { }`); a bare
+                // call `apply(3) { it * 2 }` is a user HOF whose lambda keeps its own params.
+                if name != "apply" && name != "run" {
+                    Self::adjust_scope_lambda(&name, &mut lam);
+                }
                 e = Expr::Call(name, alloc::vec![lam]);
                 continue;
             } else if self.at_op("{") && !self.no_brace_lit {
@@ -5396,7 +5400,9 @@ impl P {
                             Self::subst_receiver(&mut lam, &recv);
                             return Ok(Expr::Call(alloc::string::String::from("__scope_inline"), alloc::vec![recv, lam]));
                         }
-                        Self::adjust_scope_lambda(nm, &mut lam);
+                        if nm != "apply" && nm != "run" {
+                            Self::adjust_scope_lambda(nm, &mut lam);
+                        }
                     }
                     args.push(lam);
                 }

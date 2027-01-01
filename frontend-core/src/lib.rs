@@ -35009,7 +35009,8 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 return b.load(&rn).map_err(|e| alloc::format!("{}", e));
             }
             // Kotlin scope functions: `x.let { ... }` / `x.run { ... }` / `x.apply { ... }` / `x.also { ... }`.
-            if (name == "let" || name == "run" || name == "apply" || name == "also") && args.len() == 2 && em.kotlin {
+            if (name == "let" || name == "run" || name == "apply" || name == "also") && args.len() == 2 && em.kotlin
+                && !em.fns.contains_key(name) {
                 let recv = emit_expr(em, b, &args[0])?;
                 let f = emit_expr(em, b, &args[1])?;
                 if name == "apply" || name == "also" {
