@@ -17928,6 +17928,24 @@ fn emit_builtin_method(
                     b.if_else(hit, |bb| { let _ = bb.coll_op(CollOp::DictSet, &[recv, key, newv]); Ok(()) }, |_| Ok(())).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(hit));
                 }
+                "compute" if av.len() == 2 && em.kotlin => {
+                    // Kotlin `MutableMap.compute(key) { k, oldV -> newV }`: remap the value for
+                    // `key` (inserting when absent with oldV = 0; removing when newV is null/0);
+                    // returns the new value.
+                    let key = av[0];
+                    let cur = b.coll_op(CollOp::DictGet, &[recv, key]);
+                    let lam = margs.get(1).cloned();
+                    let nv = if matches!(lam, Some(Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_))) {
+                        b.call_ind2(av[1], key, cur)
+                    } else { av[1] };
+                    let z = b.const_i64(0);
+                    let is_null = b.bin(BO::Eq, nv, z);
+                    let _ = b.if_else(is_null,
+                        |bb| { let _ = bb.coll_op(CollOp::DictRemove, &[recv, key]); Ok(()) },
+                        |bb| { let _ = bb.coll_op(CollOp::DictSet, &[recv, key, nv]); Ok(()) },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(nv));
+                }
                 "computeIfPresent" if av.len() == 2 && em.kotlin => {
                     // Kotlin `MutableMap.computeIfPresent(key) { k, v -> newV }`: update if present,
                     // removing the value when the lambda returns null (0); returns the new value.
