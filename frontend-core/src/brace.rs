@@ -5679,6 +5679,12 @@ impl P {
                 }
                 fn rw_obj_s(st: &mut Stmt, fnames: &[String]) {
                     match st {
+                        // `n = n + 1` on an object field: write through `this.n`.
+                        Stmt::Assign(n, e) if fnames.iter().any(|f| f == n) => {
+                            rw_obj_e(e, fnames);
+                            let val = core::mem::replace(e, Expr::Int(0));
+                            *st = Stmt::FieldAssign(Expr::Var(String::from("this")), n.clone(), val);
+                        }
                         Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => rw_obj_e(e, fnames),
                         Stmt::If(c, t, e) => { rw_obj_e(c, fnames); for x in t { rw_obj_s(x, fnames); } for x in e { rw_obj_s(x, fnames); } }
                         Stmt::While(c, b) | Stmt::ForEach(_, c, b) => { rw_obj_e(c, fnames); for x in b { rw_obj_s(x, fnames); } }

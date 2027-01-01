@@ -34764,7 +34764,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     };
                     let inlined = strip_returns(run_stmts);
                     emit_block(em, b, &inlined)?;
-                    let result = if let Some(e) = &last_ret { emit_expr(em, b, e)? } else { rv };
+                    // `apply` returns the (possibly mutated) receiver: for a temporary receiver
+                    // (`mutableListOf(1, 2, 3).apply { add(0, 9) }`) the mutation lands in the
+                    // rebound `this`, so return `this` rather than the pre-scope value.
+                    let result = if name == "__scope_inline_apply" {
+                        b.load("this").unwrap_or(rv)
+                    } else if let Some(e) = &last_ret { emit_expr(em, b, e)? } else { rv };
                     // StringBuilder/Dict/List model: `with(sb) { append("x") }` rebinds `this`
                     // through the append emitter, so propagate the updated value back to the
                     // receiver variable (`sb`) — otherwise `sb` keeps the pre-scope value.
