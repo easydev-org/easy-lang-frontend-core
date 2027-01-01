@@ -6484,6 +6484,8 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
         },
         Expr::Method(r, m, _) if matches!(m.as_str(), "reverse" | "append" | "insert" | "delete" | "setLength") => recv_kind_of(em, r),
         Expr::Method(_, m, _) if matches!(m.as_str(), "onReceive" | "onAwait") => RecvKind::Unknown,
+        // Kotlin scope functions `x.apply { }` / `x.also { }` return the receiver.
+        Expr::Method(r, m, _) if matches!(m.as_str(), "apply" | "also") => recv_kind_of(em, r),
         // `asIterable()` / `asSequence()` keep the receiver kind (String stays a Char sequence).
         Expr::Method(r, m, _) if matches!(m.as_str(), "asIterable" | "asSequence") => recv_kind_of(em, r),
         // Kotlin list-returning sorting methods: `sortedWith(compareBy { }).reversed()` still
@@ -41324,7 +41326,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 // than falling through to the Call path (which would resolve to the enclosing
                 // method and recurse forever).
                 if em.kotlin && receiver_class_of(em, recv).is_none()
-                    && matches!(mname.as_str(), "add" | "addAll" | "clear" | "removeAt" | "remove" | "set" | "retainAll" | "removeIf" | "replaceAll")
+                    && matches!(mname.as_str(), "add" | "addAll" | "clear" | "removeAt" | "remove" | "set" | "retainAll" | "removeIf" | "replaceAll"
+                        | "sorted" | "sortedDescending" | "sortedBy" | "sortedByDescending" | "sortedWith" | "reversed" | "distinct" | "filter" | "filterNot"
+                        | "take" | "drop" | "takeLast" | "dropLast" | "takeWhile" | "dropWhile" | "flatten" | "zipWithNext" | "chunked" | "windowed"
+                        | "indexOf" | "lastIndexOf" | "indexOfFirst" | "indexOfLast" | "toMutableList" | "toSet" | "joinToString" | "sum" | "average" | "maxOrNull" | "minOrNull")
                 {
                     let rv = emit_expr(em, b, recv)?;
                     let mut av = Vec::new();
