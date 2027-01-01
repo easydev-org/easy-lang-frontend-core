@@ -5600,6 +5600,12 @@ impl P {
         Ok(e)
     }
     fn primary(&mut self) -> Result<Expr, String> {
+        // `throw` in expression position (`x ?: throw IllegalStateException("null")`).
+        if self.syn.kotlin && self.at_kw("throw") {
+            self.i += 1;
+            let e = self.expr()?;
+            return Ok(Expr::Call(alloc::string::String::from("__throw_expr"), alloc::vec![e]));
+        }
         match self.bump() {
             // Kotlin function reference `::double` (top-level function value).
             Tk::Op("::") => {

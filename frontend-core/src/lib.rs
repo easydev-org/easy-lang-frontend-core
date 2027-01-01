@@ -33797,6 +33797,21 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if name == "__null" {
                 return Ok(b.const_i64(0));
             }
+            // `throw` in expression position: raise the exception (tag from the expression type)
+            // and yield 0 as the expression value (never actually reached).
+            if name == "__throw_expr" && args.len() == 1 {
+                let v = emit_expr(em, b, &args[0])?;
+                let tag_name: String = match &args[0] {
+                    Expr::Call(n, _) if n.starts_with("__new_") => n["__new_".len()..].to_string(),
+                    Expr::Call(n, _) if em.structs.contains_key(n) => n.clone(),
+                    Expr::Call(n, _) if is_std_class(n) => n.clone(),
+                    Expr::Var(n) if is_std_class(n) => n.clone(),
+                    _ => String::from("Exception"),
+                };
+                let tag = b.const_str(&tag_name);
+                b.throw_tagged(v, tag).map_err(|er| alloc::format!("{}", er))?;
+                return Ok(b.const_i64(0));
+            }
             // Java `synchronized (lock) { body }` / `synchronized` method: enter the monitor, run
             // the body, exit the monitor (JVM target: real monitorenter/monitorexit).
             if em.host_jvm && name == "__monitor_enter" && args.len() == 1 {
