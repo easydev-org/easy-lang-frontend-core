@@ -11650,6 +11650,19 @@ fn emit_builtin_method(
                     return Ok(Some(b.builtin(B::StrCharCodeAt, &[recv, idx], Ty::I64)));
                 }
                 "toChar" if av.is_empty() && em.kotlin => return Ok(Some(recv)),
+                "firstOrNull" | "lastOrNull" if av.is_empty() && em.kotlin => {
+                    // Kotlin `String.firstOrNull()` / `lastOrNull()`: first/last char (code point
+                    // int), or null (0) on the empty string.
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let has = b.bin(BO::Gt, n, z);
+                    let n1 = b.bin(BO::Sub, n, one);
+                    let idx = if name == "lastOrNull" { n1 } else { z };
+                    let safe = b.if_else_value(has, |_| Ok(idx), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?;
+                    let ch = b.builtin(B::StrCharCodeAt, &[recv, safe], Ty::I64);
+                    return Ok(Some(b.if_else_value(has, |_| Ok(ch), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?));
+                }
                 "firstOrNull" | "lastOrNull" if av.len() == 1 && em.kotlin => {
                     // Kotlin `String.firstOrNull { pred }` / `lastOrNull { pred }`: first/last
                     // character (code point int) matching the predicate, else null (0).
@@ -12611,12 +12624,13 @@ fn emit_builtin_method(
                     return Ok(Some(b.if_else_value(eq1, |_| Ok(recv), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?));
                 }
                 "singleOrNull" if av.is_empty() && em.kotlin => {
-                    // Kotlin `String.singleOrNull()`: the only char or 0/null.
+                    // Kotlin `String.singleOrNull()`: the only char (code point int) or 0/null.
                     let n = b.coll_op(CollOp::Len, &[recv]);
                     let z = b.const_i64(0);
                     let one = b.const_i64(1);
                     let eq1 = b.bin(BO::Eq, n, one);
-                    return Ok(Some(b.if_else_value(eq1, |_| Ok(recv), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?));
+                    let ch = b.builtin(B::StrCharCodeAt, &[recv, z], Ty::I64);
+                    return Ok(Some(b.if_else_value(eq1, |_| Ok(ch), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?));
                 }
                 "joinToString" if margs.len() >= 0 => {
                     // Kotlin `String.joinToString(...)`: join the characters (as a list of chars).
@@ -41191,6 +41205,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     "single" if margs.is_empty() => {
                         let xs = emit_expr(em, b, recv)?;
                         let z = b.const_i64(0);
+                        if matches!(recv_kind_of(em, recv), RecvKind::Str) {
+                            // Kotlin String.single(): the single char (code point int).
+                            return Ok(b.builtin(easy_lang_ir::B::StrCharCodeAt, &[xs, z], Ty::I64));
+                        }
                         return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[xs, z]));
                     }
                     "singleOrNull" if margs.is_empty() => {
@@ -41199,13 +41217,24 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         let z = b.const_i64(0);
                         let one = b.const_i64(1);
                         let eq1 = b.bin(BinOp::Eq, n, one);
-                        let first = b.coll_op(easy_lang_ir::CollOp::ListGet, &[xs, z]);
+                        let first = if matches!(recv_kind_of(em, recv), RecvKind::Str) {
+                            b.builtin(easy_lang_ir::B::StrCharCodeAt, &[xs, z], Ty::I64)
+                        } else {
+                            b.coll_op(easy_lang_ir::CollOp::ListGet, &[xs, z])
+                        };
                         let r = b.if_else_value(eq1, |_| Ok(first), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?;
                         return Ok(r);
                     }
                     "firstOrNull" if margs.is_empty() => {
                         let xs = emit_expr(em, b, recv)?;
                         let z = b.const_i64(0);
+                        if matches!(recv_kind_of(em, recv), RecvKind::Str) {
+                            // Kotlin String.firstOrNull(): first char (code point int) or null (0).
+                            let n = b.coll_op(easy_lang_ir::CollOp::Len, &[xs]);
+                            let has = b.bin(BinOp::Gt, n, z);
+                            let ch = b.builtin(easy_lang_ir::B::StrCharCodeAt, &[xs, z], Ty::I64);
+                            return b.if_else_value(has, |_| Ok(ch), |_| Ok(z)).map_err(|e| alloc::format!("{}", e));
+                        }
                         return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[xs, z]));
                     }
                     "lastOrNull" if margs.is_empty() => {
@@ -41215,6 +41244,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         let one = b.const_i64(1);
                         let has = b.bin(BinOp::Gt, n, z);
                         let idx = b.bin(BinOp::Sub, n, one);
+                        if matches!(recv_kind_of(em, recv), RecvKind::Str) {
+                            // Kotlin String.lastOrNull(): last char (code point int) or null (0).
+                            let safe = b.if_else_value(has, |_| Ok(idx), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?;
+                            let ch = b.builtin(easy_lang_ir::B::StrCharCodeAt, &[xs, safe], Ty::I64);
+                            return b.if_else_value(has, |_| Ok(ch), |_| Ok(z)).map_err(|e| alloc::format!("{}", e));
+                        }
                         let last = b.coll_op(easy_lang_ir::CollOp::ListGet, &[xs, idx]);
                         let r = b.if_else_value(has, |_| Ok(last), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?;
                         return Ok(r);
