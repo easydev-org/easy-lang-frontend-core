@@ -6385,7 +6385,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
         Expr::Call(n, _) => match n.as_str() {
             "StringBuilder" | "StringBuffer" | "__new_StringBuilder" | "__new_StringBuffer" => RecvKind::StrBuilder,
             "__zeros" | "__mdzeros" | "listOf" | "mutableListOf" | "arrayListOf" | "emptyList" | "emptySet" | "setOfNotNull" | "listOfNotNull" | "arrayOf" | "intArrayOf" | "longArrayOf" | "doubleArrayOf" | "floatArrayOf" | "booleanArrayOf" | "charArrayOf" | "sequenceOf" | "Array" | "IntArray" | "LongArray" | "DoubleArray" | "FloatArray" | "BooleanArray" | "CharArray" | "arrayOfNulls" | "__new_Array" | "__new_IntArray" | "__new_LongArray" | "__new_DoubleArray" | "__new_FloatArray" | "__new_BooleanArray" | "__new_CharArray" => RecvKind::List,
-            "flowOf" | "__flow_of" | "__flow_build" | "emptyFlow" | "__new_emptyFlow" | "sequenceOf" | "__sequence_of" => RecvKind::List,
+            "flowOf" | "__flow_of" | "__flow_build" | "emptyFlow" | "__new_emptyFlow" | "sequenceOf" | "__sequence_of" | "emptySequence" | "generateSequence" => RecvKind::List,
             "mapOf" | "mutableMapOf" | "hashMapOf" | "linkedMapOf" | "__new_Map" | "__typed_map" => RecvKind::Dict,
             "setOf" | "mutableSetOf" | "hashSetOf" | "linkedSetOf" | "Pair" | "Triple" | "List" | "MutableList" | "buildList" | "buildSet" => RecvKind::List,
             "buildMap" => RecvKind::Dict,
@@ -34131,7 +34131,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 for a in args { vals.push(emit_expr(em, b, a)?); }
                 return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &vals));
             }
-            if em.kotlin && (name == "emptyFlow" || name == "__new_emptyFlow") {
+            if em.kotlin && (name == "emptyFlow" || name == "__new_emptyFlow" || name == "emptySequence") {
                 return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[]));
             }
             if em.kotlin && (name == "emptyList" || name == "listOf" || name == "mutableListOf" || name == "arrayListOf") {
