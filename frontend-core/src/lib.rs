@@ -11363,7 +11363,21 @@ fn emit_builtin_method(
                         b.builtin(B::StrFromCharCode, &[av[0]], Ty::Str)
                     } else { av[0] };
                     if av.len() == 1 {
-                        return Ok(Some(b.builtin(B::LastIndex, &[recv, needle], Ty::I64)));
+                        let idx = b.builtin(B::LastIndex, &[recv, needle], Ty::I64);
+                        if em.kotlin {
+                            // Kotlin `lastIndexOf("")` returns len-1 for non-empty strings, -1 for "".
+                            let nn = b.coll_op(CollOp::Len, &[needle]);
+                            let z = b.const_i64(0);
+                            let empty_needle = b.bin(BO::Eq, nn, z);
+                            let n = b.coll_op(CollOp::Len, &[recv]);
+                            let one = b.const_i64(1);
+                            let n1 = b.bin(BO::Sub, n, one);
+                            let nonempty = b.bin(BO::Gt, n, z);
+                            let neg1 = b.const_i64(-1);
+                            let k = b.if_else_value(nonempty, |_| Ok(n1), |_| Ok(neg1)).map_err(|e| alloc::format!("{}", e))?;
+                            return b.if_else_value(empty_needle, |_| Ok(k), |_| Ok(idx)).map_err(|e| alloc::format!("{}", e)).map(Some);
+                        }
+                        return Ok(Some(idx));
                     }
                     // Kotlin `s.lastIndexOf(sub, startIndex)`: last index <= startIndex.
                     let n = b.coll_op(CollOp::Len, &[recv]);
@@ -13336,7 +13350,18 @@ fn emit_builtin_method(
                     let dn = b.coll_op(CollOp::Len, &[d]);
                     let z = b.const_i64(0);
                     let has = b.builtin(B::Contains, &[recv, d], Ty::Bool);
-                    let idx = if name.ends_with("Last") { b.builtin(B::LastIndex, &[recv, d], Ty::I64) } else { b.builtin(B::Find, &[recv, d], Ty::I64) };
+                    let mut idx = if name.ends_with("Last") { b.builtin(B::LastIndex, &[recv, d], Ty::I64) } else { b.builtin(B::Find, &[recv, d], Ty::I64) };
+                    if em.kotlin && name.ends_with("Last") {
+                        // Kotlin lastIndexOf("") semantics: len-1 for non-empty, -1 for "".
+                        let z0 = b.const_i64(0);
+                        let empty_d = b.bin(BO::Eq, dn, z0);
+                        let one0 = b.const_i64(1);
+                        let n1 = b.bin(BO::Sub, n, one0);
+                        let nonempty = b.bin(BO::Gt, n, z0);
+                        let neg1 = b.const_i64(-1);
+                        let k = b.if_else_value(nonempty, |_| Ok(n1), |_| Ok(neg1)).map_err(|e| alloc::format!("{}", e))?;
+                        idx = b.if_else_value(empty_d, |_| Ok(k), |_| Ok(idx)).map_err(|e| alloc::format!("{}", e))?;
+                    }
                     let before = b.coll_op_ty(CollOp::Slice, &[recv, z, idx], Ty::Str);
                     let after_start = b.bin(BO::Add, idx, dn);
                     let after = b.coll_op_ty(CollOp::Slice, &[recv, after_start, n], Ty::Str);
