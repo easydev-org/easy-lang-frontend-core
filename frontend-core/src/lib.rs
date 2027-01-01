@@ -6541,6 +6541,8 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
         },
         Expr::Method(r, m, _) if matches!(m.as_str(), "reverse" | "append" | "insert" | "delete" | "setLength") => recv_kind_of(em, r),
         Expr::Method(_, m, _) if matches!(m.as_str(), "onReceive" | "onAwait") => RecvKind::Unknown,
+        // `"abc"[1]` yields a 1-char String in this model: chained String methods see Str kind.
+        Expr::Index(a, _) if matches!(recv_kind_of(em, a), RecvKind::Str) => RecvKind::Str,
         // Kotlin scope functions `x.apply { }` / `x.also { }` return the receiver.
         Expr::Method(r, m, _) if matches!(m.as_str(), "apply" | "also") => recv_kind_of(em, r),
         // `asIterable()` / `asSequence()` keep the receiver kind (String stays a Char sequence).
@@ -11584,6 +11586,7 @@ fn emit_builtin_method(
                     // Kotlin Char is a code point int: return the code unit for `'a' == s.first()`.
                     return Ok(Some(b.builtin(B::StrCharCodeAt, &[recv, idx], Ty::I64)));
                 }
+                "toChar" if av.is_empty() && em.kotlin => return Ok(Some(recv)),
                 "firstOrNull" | "lastOrNull" if av.len() == 1 && em.kotlin => {
                     // Kotlin `String.firstOrNull { pred }` / `lastOrNull { pred }`: first/last
                     // character (code point int) matching the predicate, else null (0).
@@ -17113,6 +17116,10 @@ fn emit_builtin_method(
                     // Kotlin `reversed()` / `asReversed()` both yield the elements in reverse order
                     // in the eager demo model.
                     return Ok(Some(b.builtin(B::Reversed, &[recv], Ty::Unit)));
+                }
+                "toChar" if av.is_empty() && em.kotlin => {
+                    // Char is a code point int in this model: `list.first().toChar()` is identity.
+                    return Ok(Some(recv));
                 }
                 "shuffled" if av.is_empty() && em.kotlin => {
                     // Kotlin `shuffled()`: a permutation of the elements (a copy; deterministic
