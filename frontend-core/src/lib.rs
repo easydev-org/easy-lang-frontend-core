@@ -15380,6 +15380,58 @@ fn emit_builtin_method(
                     ).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
                 }
+                "firstNotNullOfOrNull" | "firstNotNullOf" if av.len() == 1 && em.kotlin => {
+                    // Kotlin `List.firstNotNullOfOrNull { }`: first non-null selector result (0 when
+                    // none); `firstNotNullOf` throws NoSuchElementException when none.
+                    let xs = recv;
+                    let f = av[0];
+                    let n = b.coll_op(CollOp::Len, &[xs]);
+                    let zero = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let rn = alloc::format!("__fnno_r_{}", b.block_count());
+                    let fn_ = alloc::format!("__fnno_f_{}", b.block_count());
+                    b.define(&rn, zero);
+                    b.define(&fn_, zero);
+                    b.define("__fnno_i", zero);
+                    let rc = rn.clone(); let fc = fn_.clone();
+                    b.while_loop(
+                        |bb| {
+                            let i = bb.load("__fnno_i").map_err(|e| alloc::format!("{}", e))?;
+                            let fnd = bb.load(&fc).map_err(|e| alloc::format!("{}", e))?;
+                            let go = bb.bin(BO::Eq, fnd, zero);
+                            let lt = bb.bin(BO::Lt, i, n);
+                            Ok(bb.bin(BO::And, lt, go))
+                        },
+                        |bb| {
+                            let i = bb.load("__fnno_i").map_err(|e| alloc::format!("{}", e))?;
+                            let x = bb.coll_op(CollOp::ListGet, &[xs, i]);
+                            let r = bb.call_ind(f, x);
+                            let zz = bb.const_i64(0);
+                            let ok = bb.bin(BO::Ne, r, zz);
+                            let cur = bb.load(&rc).map_err(|e| alloc::format!("{}", e))?;
+                            let nr = bb.if_else_value(ok, |_| Ok(r), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&rc, nr);
+                            let o = bb.const_i64(1);
+                            let fcur = bb.load(&fc).map_err(|e| alloc::format!("{}", e))?;
+                            let nf = bb.if_else_value(ok, |_| Ok(o), |_| Ok(fcur)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&fc, nf);
+                            let i2 = bb.bin(BO::Add, i, o);
+                            bb.define("__fnno_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let res = b.load(&rn).map_err(|e| alloc::format!("{}", e))?;
+                    if name == "firstNotNullOf" {
+                        let fnd = b.load(&fn_).map_err(|e| alloc::format!("{}", e))?;
+                        let any = b.bin(BO::Ne, fnd, zero);
+                        let tag = b.const_str("NoSuchElementException");
+                        return b.if_else_value(any, |_| Ok(res), |bb| {
+                            bb.throw_tagged(zero, tag).map_err(|e| alloc::format!("{}", e))?;
+                            Ok(zero)
+                        }).map_err(|e| alloc::format!("{}", e)).map(Some);
+                    }
+                    return Ok(Some(res));
+                }
                 "associateWith" | "associateBy" | "groupBy" if av.len() == 1 && em.kotlin => {
                     // Kotlin list-to-map helpers: associateWith { f }, associateBy { key }, groupBy { key }.
                     let xs = recv;
