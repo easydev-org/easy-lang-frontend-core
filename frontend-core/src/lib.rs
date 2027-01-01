@@ -13623,7 +13623,8 @@ fn emit_builtin_method(
                             let absent = b.bin(BO::Eq, has, z);
                             let out = b.if_else_value(absent, |bb2| Ok(bb2.builtin(B::Append, &[recv, av[0]], Ty::Unit)), |_| Ok(recv)).map_err(|e| alloc::format!("{}", e))?;
                             store_recv_value(em, b, recv_expr, out);
-                            return Ok(Some(b.bin(BO::Ne, has, z)));
+                            // Kotlin MutableSet.add returns true when the element was newly added.
+                            return Ok(Some(absent));
                         }
                     }
                     if em.host_clr && matches!(name, "Add" | "add") {
@@ -13638,6 +13639,13 @@ fn emit_builtin_method(
                             store_recv_value(em, b, recv_expr, out);
                             return Ok(Some(b.bin(BO::Ne, has, z)));
                         }
+                    }
+                    if em.kotlin && name == "add" {
+                        // Kotlin MutableList.add(element) returns true (always appended).
+                        let _ = b.builtin(B::Append, &[recv, av[0]], Ty::Unit);
+                        let one = b.const_i64(1);
+                        let z = b.const_i64(0);
+                        return Ok(Some(b.bin(BO::Ne, one, z)));
                     }
                     if matches!(name, "push_front" | "pushFront" | "addFirst") {
                         // C++ deque push_front / Kotlin addFirst: prepend and rebind the receiver var.
@@ -15181,6 +15189,48 @@ fn emit_builtin_method(
                     return Ok(Some(b.const_i64(0)));
                 }
                 "addAll" if av.len() == 1 => {
+                    // Kotlin MutableSet.addAll: deduplicate when the receiver variable came from
+                    // setOf/mutableSetOf; returns true when the set changed.
+                    let is_set = em.kotlin && matches!(recv_expr, Expr::Var(v) if em.kt_set_vars.borrow().contains(v));
+                    if is_set {
+                        let n = b.coll_op(CollOp::Len, &[av[0]]);
+                        let zero = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        let cur_name = alloc::format!("__aas_cur_{}", b.block_count());
+                        let src_name = alloc::format!("__aas_src_{}", b.block_count());
+                        let ch_name = alloc::format!("__aas_ch_{}", b.block_count());
+                        b.define(&cur_name, recv);
+                        b.define(&src_name, av[0]);
+                        b.define(&ch_name, zero);
+                        b.define("__aas_i", zero);
+                        let cnc = cur_name.clone(); let snc = src_name.clone(); let chc = ch_name.clone();
+                        b.while_loop(
+                            |bb| { let i = bb.load("__aas_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                            |bb| {
+                                let i = bb.load("__aas_i").map_err(|e| alloc::format!("{}", e))?;
+                                let src = bb.load(&snc).map_err(|e| alloc::format!("{}", e))?;
+                                let x = bb.coll_op(CollOp::ListGet, &[src, i]);
+                                let cur = bb.load(&cnc).map_err(|e| alloc::format!("{}", e))?;
+                                let has = bb.builtin(B::Contains, &[cur, x], Ty::Bool);
+                                let z = bb.const_i64(0);
+                                let absent = bb.bin(BO::Eq, has, z);
+                                let nx = bb.if_else_value(absent, |b2| Ok(b2.builtin(B::Append, &[cur, x], Ty::Unit)), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                                bb.define(&cnc, nx);
+                                let oldch = bb.load(&chc).map_err(|e| alloc::format!("{}", e))?;
+                                let o = bb.const_i64(1);
+                                let nch = bb.if_else_value(absent, |_| Ok(o), |_| Ok(oldch)).map_err(|e| alloc::format!("{}", e))?;
+                                bb.define(&chc, nch);
+                                let i2 = bb.bin(BO::Add, i, o);
+                                bb.define("__aas_i", i2);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        let res = b.load(&cur_name).map_err(|e| alloc::format!("{}", e))?;
+                        store_recv_value(em, b, recv_expr, res);
+                        let ch = b.load(&ch_name).map_err(|e| alloc::format!("{}", e))?;
+                        let z0 = b.const_i64(0);
+                        return Ok(Some(b.bin(BO::Ne, ch, z0)));
+                    }
                     // Append every element of the argument list to this list (in place when the
                     // receiver is a variable).
                     let n = b.coll_op(CollOp::Len, &[av[0]]);
