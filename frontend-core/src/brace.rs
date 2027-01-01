@@ -674,6 +674,25 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
             ast.structs.push(sd);
             continue;
         }
+        // Kotlin `typealias Name = Target`: record the alias so later type annotations resolve
+        // to the target's type keyword (e.g. `typealias Str = String`), then skip the declaration.
+        if p.syn.kotlin && p.at_kw("typealias") {
+            p.i += 1;
+            if let Tk::Id(alias) = p.peek().clone() {
+                p.i += 1;
+                if p.at_op("=") { p.i += 1; }
+                if let Tk::Id(target) = p.peek().clone() {
+                    p.declared_var_types.insert(alias, target);
+                }
+            }
+            while !matches!(p.peek(), Tk::Eof) && !p.at_op(";")
+                && !matches!(p.peek(), Tk::Id(w) if matches!(w.as_str(), "fun" | "class" | "interface" | "object" | "val" | "var" | "enum" | "data" | "sealed" | "const" | "typealias" | "private" | "public" | "internal" | "override"))
+            {
+                p.i += 1;
+            }
+            if p.at_op(";") { p.i += 1; }
+            continue;
+        }
         // Kotlin `class X(val a: T) { fun m() {..} }` (primary ctor, no `data`)
         if p.at_kw("class") && matches!(p.peek_n(1), Tk::Id(_)) && matches!(p.peek_n(2), Tk::Op("(")) {
             ast.structs.push(p.parse_kotlin_data_class()?);
@@ -1090,6 +1109,8 @@ impl P {
     fn ty(&mut self) -> Result<Ty, String> {
         match self.bump() {
             Tk::Id(w) => {
+                // Resolve Kotlin typealias targets (`typealias Str = String`).
+                let w = self.declared_var_types.get(&w).cloned().unwrap_or(w);
                 let t = match w.as_str() {
                     "int"|"i64"|"long"|"i32"|"uint"|"number"|"num"|"Integer"|"Int"|"i"|"isize"|"usize"|"byte"|"short" | "let" => Ty::I64,
                     "float"|"double"|"f64"|"f32"|"real"|"Float"|"Double" => Ty::F64,
