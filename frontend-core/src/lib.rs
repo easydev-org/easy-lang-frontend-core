@@ -35562,6 +35562,15 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 }
                 return Ok(newv);
             }
+            // Field targets: `this.n++` / `++this.n` (obj field read, update, write).
+            if (name == "__post_incdec_field" || name == "__pre_incdec_field") && args.len() == 3 {
+                let obj = emit_expr(em, b, &args[0])?;
+                let fname = if let Expr::Str(f) = &args[1] { f.clone() } else { return Err("bad field name".into()); };
+                let oldv = if ref_objects(em.memory) { b.obj_get(obj, &fname) } else { b.field_get(obj, &fname) };
+                let newv = emit_expr(em, b, &args[2])?;
+                if ref_objects(em.memory) { b.obj_set(obj, &fname, newv); } else { b.field_set(obj, &fname, newv); }
+                return Ok(if name == "__post_incdec_field" { oldv } else { newv });
+            }
             if name == "__post_incdec" && args.len() == 2 {
                 let oldv = if let Expr::Str(nm) = &args[0] {
                     b.load(nm).map_err(|e| alloc::format!("{}", e))?

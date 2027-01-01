@@ -4884,13 +4884,19 @@ impl P {
             }
             if self.at_op("++") || self.at_op("--") {
                 // Postfix increment/decrement in expression position: `x++` yields the old value.
+                // Field targets (`this.n++` / bare `n++` inside a method) update the object field.
                 let inc = self.at_op("++");
                 self.i += 1;
+                let op = if inc { BinOp::Add } else { BinOp::Sub };
                 if let Expr::Var(n) = &l {
-                    let op = if inc { BinOp::Add } else { BinOp::Sub };
                     l = Expr::Call(
                         String::from("__post_incdec"),
                         alloc::vec![Expr::Str(n.clone()), Expr::Bin(op, Box::new(Expr::Var(n.clone())), Box::new(Expr::Int(1)))],
+                    );
+                } else if let Expr::Field(b, f) = &l {
+                    l = Expr::Call(
+                        String::from("__post_incdec_field"),
+                        alloc::vec![(**b).clone(), Expr::Str(f.clone()), Expr::Bin(op, Box::new(l.clone()), Box::new(Expr::Int(1)))],
                     );
                 } else {
                     return Err("demo: bad ++ target".to_string());
@@ -4987,11 +4993,17 @@ impl P {
             let inc = self.at_op("++");
             self.i += 1;
             let target = self.unary()?;
+            let op = if inc { BinOp::Add } else { BinOp::Sub };
             if let Expr::Var(n) = &target {
-                let op = if inc { BinOp::Add } else { BinOp::Sub };
                 return Ok(Expr::Call(
                     String::from("__pre_incdec"),
                     alloc::vec![Expr::Str(n.clone()), Expr::Bin(op, Box::new(Expr::Var(n.clone())), Box::new(Expr::Int(1)))],
+                ));
+            }
+            if let Expr::Field(b, f) = &target {
+                return Ok(Expr::Call(
+                    String::from("__pre_incdec_field"),
+                    alloc::vec![(**b).clone(), Expr::Str(f.clone()), Expr::Bin(op, Box::new(target.clone()), Box::new(Expr::Int(1)))],
                 ));
             }
             return Err("demo: bad ++ target".to_string());
