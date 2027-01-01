@@ -17676,6 +17676,14 @@ fn emit_builtin_method(
                     }).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(out));
                 }
+                "remove" if av.len() == 1 && em.kotlin => {
+                    // Kotlin `MutableMap.remove(key)`: remove and return the previous value (or
+                    // null/0 when absent).
+                    let key = av[0];
+                    let cur = b.coll_op(CollOp::DictGet, &[recv, key]);
+                    let _ = b.coll_op(CollOp::DictRemove, &[recv, key]);
+                    return Ok(Some(cur));
+                }
                 "remove" if av.len() == 2 && em.kotlin => {
                     // Kotlin `MutableMap.remove(key, value)`: remove only if the value matches;
                     // returns true when removed.
