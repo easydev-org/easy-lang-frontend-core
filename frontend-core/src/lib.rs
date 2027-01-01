@@ -13088,6 +13088,22 @@ fn emit_builtin_method(
         }
         RecvKind::List => {
             match name {
+                // Numeric conversion methods on an integer result that was classified as a List
+                // value (e.g. `"abc".count().toLong()`): treat as a number -> integral identity.
+                "toLong" | "toInt" | "toShort" | "toByte" if av.is_empty() => {
+                    let tk = b.builtin(B::TypeOf, &[recv], Ty::Str);
+                    let fk = b.const_str("float");
+                    let is_f = b.bin(BO::Eq, tk, fk);
+                    let trunc = b.builtin(B::NumTrunc, &[recv], Ty::I64);
+                    return b.if_else_value(is_f, |_| Ok(trunc), |_| Ok(recv)).map_err(|e| alloc::format!("{}", e)).map(Some);
+                }
+                "toDouble" if av.is_empty() => {
+                    let tk = b.builtin(B::TypeOf, &[recv], Ty::Str);
+                    let fk = b.const_str("float");
+                    let is_f = b.bin(BO::Eq, tk, fk);
+                    let conv = b.builtin(B::ToDouble, &[recv], Ty::F64);
+                    return b.if_else_value(is_f, |_| Ok(recv), |_| Ok(conv)).map_err(|e| alloc::format!("{}", e)).map(Some);
+                }
                 "component1" | "component2" | "component3" if av.is_empty() => {
                     // Kotlin Pair/Triple/list destructuring accessors: component1() == [0], etc.
                     let idx = match name { "component1" => 0i64, "component2" => 1, _ => 2 };
@@ -25560,21 +25576,32 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     let r_s = b.builtin(easy_lang_ir::B::Str, &[rv], Ty::Str);
                     let l_s2 = b.if_else_value(l_is, |_| Ok(lv), |_| Ok(l_s)).map_err(|e| alloc::format!("{}", e))?;
                     let r_s2 = b.if_else_value(r_is, |_| Ok(rv), |_| Ok(r_s)).map_err(|e| alloc::format!("{}", e))?;
-                    // float promotion (only for `it` operands inside lambdas)
-                    let flk = b.const_str("float");
-                    let l_f = b.bin(BinOp::Eq, l_tk, flk);
-                    let r_f = b.bin(BinOp::Eq, r_tk, flk);
-                    let any_f = b.bin(BinOp::Or, l_f, r_f);
-                    let l_d = b.builtin(easy_lang_ir::B::ToDouble, &[lv], Ty::F64);
-                    let r_d = b.builtin(easy_lang_ir::B::ToDouble, &[rv], Ty::F64);
-                    let flt = b.bin(BinOp::Add, l_d, r_d);
-                    let intv = b.bin(BinOp::Add, lv, rv);
-                    let nonstr = if it_operand && em.has_float {
-                        b.if_else_value(any_f, |_| Ok(flt), |_| Ok(intv)).map_err(|e| alloc::format!("{}", e))?
-                    } else { intv };
+                    // Float promotion inside the numeric branch (lambda `it` holding a Double,
+                    // e.g. `listOf(2.5).map { it + 1 }`): compute the sum as a double and convert
+                    // back to an int when neither operand is a float, so the if-else join keeps
+                    // its single I64 merged type (nested mixed-type if-else confuses later
+                    // string concatenation).
+                    // Numeric arm: everything (int add / float ToDouble) must stay inside the
+                    // else closure — an eager int add would fail on string operands.
+                    if it_operand && em.has_float {
+                        let flk = b.const_str("float");
+                        let l_f = b.bin(BinOp::Eq, l_tk, flk);
+                        let r_f = b.bin(BinOp::Eq, r_tk, flk);
+                        let any_f = b.bin(BinOp::Or, l_f, r_f);
+                        return b.if_else_value(either,
+                            |bb| Ok(bb.bin(BinOp::Add, l_s2, r_s2)),
+                            |bb| {
+                                bb.if_else_value(any_f, |b2| {
+                                    let l_d = b2.builtin(easy_lang_ir::B::ToDouble, &[lv], Ty::F64);
+                                    let r_d = b2.builtin(easy_lang_ir::B::ToDouble, &[rv], Ty::F64);
+                                    Ok(b2.bin(BinOp::Add, l_d, r_d))
+                                }, |b2| Ok(b2.bin(BinOp::Add, lv, rv)))
+                            },
+                        ).map_err(|e| alloc::format!("{}", e));
+                    }
                     return b.if_else_value(either,
                         |bb| Ok(bb.bin(BinOp::Add, l_s2, r_s2)),
-                        |_| Ok(nonstr),
+                        |bb| Ok(bb.bin(BinOp::Add, lv, rv)),
                     ).map_err(|e| alloc::format!("{}", e));
                 }
             }
@@ -25610,15 +25637,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     let l_f = b.bin(BinOp::Eq, l_tk, fk);
                     let r_f = b.bin(BinOp::Eq, r_tk, fk);
                     let either = b.bin(BinOp::Or, l_f, r_f);
-                    let l_d = b.builtin(easy_lang_ir::B::ToDouble, &[lv], Ty::F64);
-                    let r_d = b.builtin(easy_lang_ir::B::ToDouble, &[rv], Ty::F64);
-                    let flt = b.bin(*op, l_d, r_d);
                     let int = b.bin(*op, lv, rv);
-                    // `if_else_value` merges branch result types; build the float branch inside the
-                    // if so both branches produce an F64-typed value (and fall back to int ops on
-                    // the int side) via a fresh computed-result pattern: emit both, then select.
-                    let flt = if b.ty_of(flt).is_float() { flt } else { b.builtin(easy_lang_ir::B::ToDouble, &[flt], Ty::F64) };
-                    return b.if_else_value(either, |_| Ok(flt), |_| Ok(int)).map_err(|e| alloc::format!("{}", e));
+                    return b.if_else_value(either, |bb| {
+                        let l_d = bb.builtin(easy_lang_ir::B::ToDouble, &[lv], Ty::F64);
+                        let r_d = bb.builtin(easy_lang_ir::B::ToDouble, &[rv], Ty::F64);
+                        Ok(bb.bin(*op, l_d, r_d))
+                    }, |_| Ok(int)).map_err(|e| alloc::format!("{}", e));
                 }
             }
             // Dart `/` is always floating-point division (int / int -> double).
