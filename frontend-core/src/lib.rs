@@ -38645,6 +38645,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         return Ok(b.builtin(easy_lang_ir::B::RegexAllMatches, &[text, re], Ty::Unit));
                     }
                     // Kotlin Regex API on a `[pattern, cs, ml, da, un]` regex value.
+                    "split" if margs.len() == 1 && is_kt_regex(em, recv) => {
+                        // Kotlin `Regex.split(input)`: split the input text by this regex.
+                        let rv = emit_expr(em, b, recv)?;
+                        let text = emit_expr(em, b, &margs[0])?;
+                        return Ok(b.builtin(easy_lang_ir::B::RegexSplit, &[rv, text], Ty::Unit));
+                    }
                     "find" if margs.len() == 1 && is_kt_regex(em, recv) => {
                         let rv = emit_expr(em, b, recv)?;
                         let text = emit_expr(em, b, &margs[0])?;
