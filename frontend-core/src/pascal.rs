@@ -647,6 +647,7 @@ pub fn parse(src: &str, print: &'static str) -> Result<Ast, String> {
         kotlin: false,
     dart: false,
         enums: Vec::new(),
+        enum_const_args: alloc::collections::BTreeMap::new(),
         consts: Vec::new(),
         sealed_classes: Vec::new(),
         async_funcs: Vec::new(),

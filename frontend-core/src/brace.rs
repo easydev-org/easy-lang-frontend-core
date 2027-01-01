@@ -415,7 +415,7 @@ fn tokenize_with(src: &str, interp: bool, dart_single: bool) -> Result<Vec<Tk>, 
 /// Parse `src` with the given surface `Syntax` into a `easy_frontend_core::Ast`.
 pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
     let toks = tokenize_with(src, syn.kotlin || syn.dart, syn.dart)?;
-    let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(), cur_class: String::new(), cur_switch_scrut: None, static_fields: Vec::new(), const_names: Vec::new(), cur_defaults: Vec::new(), mixins: alloc::collections::BTreeMap::new(), pending_mixins: Vec::new(), fn_names: alloc::collections::BTreeSet::new(), proto_methods: Vec::new(), pending_structs: Vec::new(), sealed_names: Vec::new(), sealed_whens: Vec::new(), declared_var_types: alloc::collections::BTreeMap::new(), async_names: Vec::new(), dart_typedefs: alloc::collections::BTreeMap::new(), class_tparams: alloc::collections::BTreeMap::new(), cur_tparams: Vec::new(), ann_decls: Vec::new(), ann_uses: Vec::new(), pending_anns: Vec::new(), dart_struct_current: None, dart_struct_union: false, dart_struct_fields: Vec::new(), dart_structs: alloc::collections::BTreeMap::new() };
+    let mut p = P { t: toks, i: 0, syn: syn.clone(), in_method: false, no_brace_lit: false, cur_fields: Vec::new(), cur_locals: Vec::new(), enums: Vec::new(), enum_const_args: alloc::collections::BTreeMap::new(), cur_class: String::new(), cur_switch_scrut: None, static_fields: Vec::new(), const_names: Vec::new(), cur_defaults: Vec::new(), mixins: alloc::collections::BTreeMap::new(), pending_mixins: Vec::new(), fn_names: alloc::collections::BTreeSet::new(), proto_methods: Vec::new(), pending_structs: Vec::new(), sealed_names: Vec::new(), sealed_whens: Vec::new(), declared_var_types: alloc::collections::BTreeMap::new(), async_names: Vec::new(), dart_typedefs: alloc::collections::BTreeMap::new(), class_tparams: alloc::collections::BTreeMap::new(), cur_tparams: Vec::new(), ann_decls: Vec::new(), ann_uses: Vec::new(), pending_anns: Vec::new(), dart_struct_current: None, dart_struct_union: false, dart_struct_fields: Vec::new(), dart_structs: alloc::collections::BTreeMap::new() };
     let mut ast = Ast::new().with_memory(syn.memory).with_types(syn.types).with_generics(syn.generics);
     ast.host_jvm = syn.host_jvm;
     ast.host_clr = syn.host_clr;
@@ -880,6 +880,7 @@ pub fn parse(src: &str, syn: &Syntax) -> Result<Ast, String> {
         }
     }
     ast.enums = p.enums.clone();
+    ast.enum_const_args = p.enum_const_args.clone();
     ast.declared_var_types = p.declared_var_types.clone();
     ast.dart_structs = p.dart_structs.clone();
     ast.sealed_classes = p.sealed_names.clone();
@@ -971,7 +972,7 @@ fn expr_path(e: &Expr) -> alloc::string::String {
     }
 }
 
-struct P { t: Vec<Tk>, i: usize, syn: Syntax, in_method: bool, no_brace_lit: bool, cur_fields: Vec<String>, cur_locals: Vec<String>, enums: Vec<(String, Vec<String>)>, cur_class: String, cur_switch_scrut: Option<Expr>, static_fields: Vec<(String, String)>, const_names: Vec<String>, cur_defaults: Vec<Option<Expr>>, mixins: alloc::collections::BTreeMap<String, Vec<Func>>, pending_mixins: Vec<Func>, fn_names: alloc::collections::BTreeSet<String>, proto_methods: Vec<(String, String, Expr)>, pending_structs: Vec<StructDecl>, sealed_names: Vec<String>, sealed_whens: Vec<(String, Vec<String>)>, declared_var_types: alloc::collections::BTreeMap<String, String>, async_names: Vec<String>, dart_typedefs: alloc::collections::BTreeMap<String, (String, Vec<String>)>, class_tparams: alloc::collections::BTreeMap<String, Vec<String>>, cur_tparams: Vec<String>, ann_decls: Vec<crate::AnnDecl>, ann_uses: Vec<crate::AnnUse>, pending_anns: Vec<(String, Vec<(String, crate::AnnValue)>)>, dart_struct_current: Option<String>, dart_struct_union: bool, dart_struct_fields: Vec<(String, String)>, dart_structs: alloc::collections::BTreeMap<String, (bool, Vec<(String, String)>)> }
+struct P { t: Vec<Tk>, i: usize, syn: Syntax, in_method: bool, no_brace_lit: bool, cur_fields: Vec<String>, cur_locals: Vec<String>, enums: Vec<(String, Vec<String>)>, enum_const_args: alloc::collections::BTreeMap<String, Vec<Vec<Expr>>>, cur_class: String, cur_switch_scrut: Option<Expr>, static_fields: Vec<(String, String)>, const_names: Vec<String>, cur_defaults: Vec<Option<Expr>>, mixins: alloc::collections::BTreeMap<String, Vec<Func>>, pending_mixins: Vec<Func>, fn_names: alloc::collections::BTreeSet<String>, proto_methods: Vec<(String, String, Expr)>, pending_structs: Vec<StructDecl>, sealed_names: Vec<String>, sealed_whens: Vec<(String, Vec<String>)>, declared_var_types: alloc::collections::BTreeMap<String, String>, async_names: Vec<String>, dart_typedefs: alloc::collections::BTreeMap<String, (String, Vec<String>)>, class_tparams: alloc::collections::BTreeMap<String, Vec<String>>, cur_tparams: Vec<String>, ann_decls: Vec<crate::AnnDecl>, ann_uses: Vec<crate::AnnUse>, pending_anns: Vec<(String, Vec<(String, crate::AnnValue)>)>, dart_struct_current: Option<String>, dart_struct_union: bool, dart_struct_fields: Vec<(String, String)>, dart_structs: alloc::collections::BTreeMap<String, (bool, Vec<(String, String)>)> }
 
 /// Convert a lambda's trailing statement into a value-producing `return`: a trailing
 /// expression statement becomes `return e`; a trailing `if (c) a else b` (with expression
@@ -2670,21 +2671,52 @@ impl P {
         self.i += 1; // enum
         if self.at_kw("class") { self.i += 1; } // Kotlin `enum class X`
         let name = self.ident()?;
+        // Kotlin `enum class Color(val hex: Int)`: primary-constructor properties become fields
+        // set from the per-constant argument list (`RED(1)`).
+        let mut enum_params: Vec<String> = Vec::new();
+        if self.syn.kotlin && self.at_op("(") {
+            self.i += 1;
+            while !self.at_op(")") && !matches!(self.peek(), Tk::Eof) {
+                while self.at_kw("val") || self.at_kw("var") || self.at_kw("private") || self.at_kw("public") { self.i += 1; }
+                if let Tk::Id(pn) = self.peek().clone() {
+                    self.i += 1;
+                    if self.at_op(":") { self.i += 1; let _ = self.ty()?; }
+                    enum_params.push(pn);
+                } else { break; }
+                if self.at_op(",") { self.i += 1; } else { break; }
+            }
+            self.eat_op(")")?;
+        }
         self.eat_op("{")?;
         let mut consts: Vec<String> = Vec::new();
+        let mut const_args: Vec<Vec<Expr>> = Vec::new();
         while !self.at_op(";") && !self.at_op("}") && !matches!(self.peek(), Tk::Eof) {
             if let Tk::Id(c) = self.peek().clone() {
                 consts.push(c);
                 self.i += 1;
-                if self.at_op("(") { let mut d = 0i32; while !matches!(self.peek(), Tk::Eof) { if self.at_op("(") { d += 1; } else if self.at_op(")") { d -= 1; if d == 0 { self.i += 1; break; } } self.i += 1; } }
+                let mut cargs: Vec<Expr> = Vec::new();
+                if self.at_op("(") {
+                    self.i += 1;
+                    while !self.at_op(")") && !matches!(self.peek(), Tk::Eof) {
+                        cargs.push(self.expr()?);
+                        if self.at_op(",") { self.i += 1; } else { break; }
+                    }
+                    self.eat_op(")")?;
+                }
+                const_args.push(cargs);
             }
             if self.at_op(",") { self.i += 1; } else { break; }
         }
-        let fields = alloc::vec![(String::from("ord"), Ty::I64)];
+        let mut fields: Vec<(String, Ty)> = alloc::vec![(String::from("ord"), Ty::I64)];
+        for pn in &enum_params { fields.push((pn.clone(), Ty::I64)); }
         let mut methods: Vec<Func> = Vec::new();
-        let mut ctor_body = alloc::vec![Stmt::FieldAssign(Expr::Var(String::from("this")), String::from("ord"), Expr::Var(String::from("ord")))];
-        let _ = &mut ctor_body;
-        methods.push(Func { name: String::from("__ctor"), tparams: Vec::new(), params: alloc::vec![(String::from("ord"), Ty::I64)], ret: Ty::Unit, body: ctor_body, is_static: false, is_export: false, defaults: Vec::new() });
+        let mut ctor_params: Vec<(String, Ty)> = alloc::vec![(String::from("ord"), Ty::I64)];
+        let mut ctor_body: Vec<Stmt> = alloc::vec![Stmt::FieldAssign(Expr::Var(String::from("this")), String::from("ord"), Expr::Var(String::from("ord")))];
+        for pn in &enum_params {
+            ctor_params.push((pn.clone(), Ty::I64));
+            ctor_body.push(Stmt::FieldAssign(Expr::Var(String::from("this")), pn.clone(), Expr::Var(pn.clone())));
+        }
+        methods.push(Func { name: String::from("__ctor"), tparams: Vec::new(), params: ctor_params, ret: Ty::Unit, body: ctor_body, is_static: false, is_export: false, defaults: Vec::new() });
         methods.push(Func { name: String::from("ordinal"), tparams: Vec::new(), params: Vec::new(), ret: Ty::I64, body: alloc::vec![Stmt::Return(Expr::Field(Box::new(Expr::Var(String::from("this"))), String::from("ord")))], is_static: false, is_export: false, defaults: Vec::new() });
         // `name()` / `toString()` return the constant name by ordinal.
         if !consts.is_empty() {
@@ -2714,30 +2746,35 @@ impl P {
                     self.end_stmt()?;
                     alloc::vec![Stmt::Return(e)]
                 } else if self.at_op("{") { self.i += 1; self.parse_block_body()? } else { Vec::new() };
-                // Bare `ordinal` / `name` inside an enum method are `this.ordinal` / `this.name()`.
-                fn rw_e(e: &mut Expr) {
+                // Bare `ordinal` / `name` inside an enum method are `this.ordinal` / `this.name()`;
+                // bare primary-constructor properties (`hex`) are `this.hex`.
+                let eprops = enum_params.clone();
+                fn rw_e(e: &mut Expr, eprops: &[String]) {
                     match e {
                         Expr::Var(n) if n == "ordinal" => { *e = Expr::Field(Box::new(Expr::Var(String::from("this"))), String::from("ord")); }
                         Expr::Var(n) if n == "name" => { *e = Expr::Call(String::from("this.name"), alloc::vec![]); }
-                        Expr::Bin(_, a, b) => { rw_e(a); rw_e(b); }
-                        Expr::Neg(a) | Expr::Not(a) => rw_e(a),
-                        Expr::Call(_, a) | Expr::List(a) => for x in a { rw_e(x); },
-                        Expr::Method(r2, _, a) => { rw_e(r2); for x in a { rw_e(x); } }
-                        Expr::Index(a, b) => { rw_e(a); rw_e(b); }
-                        Expr::Field(a, _) => rw_e(a),
+                        Expr::Var(n) if eprops.iter().any(|p| p == n) => {
+                            *e = Expr::Field(Box::new(Expr::Var(String::from("this"))), n.clone());
+                        }
+                        Expr::Bin(_, a, b) => { rw_e(a, eprops); rw_e(b, eprops); }
+                        Expr::Neg(a) | Expr::Not(a) => rw_e(a, eprops),
+                        Expr::Call(_, a) | Expr::List(a) => for x in a { rw_e(x, eprops); },
+                        Expr::Method(r2, _, a) => { rw_e(r2, eprops); for x in a { rw_e(x, eprops); } }
+                        Expr::Index(a, b) => { rw_e(a, eprops); rw_e(b, eprops); }
+                        Expr::Field(a, _) => rw_e(a, eprops),
                         _ => {}
                     }
                 }
-                fn rw_s(st: &mut Stmt) {
+                fn rw_s(st: &mut Stmt, eprops: &[String]) {
                     match st {
-                        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => rw_e(e),
-                        Stmt::If(c, t, e) => { rw_e(c); for x in t { rw_s(x); } for x in e { rw_s(x); } }
-                        Stmt::While(c, b) | Stmt::ForEach(_, c, b) => { rw_e(c); for x in b { rw_s(x); } }
-                        Stmt::Block(b) => for x in b { rw_s(x); },
+                        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => rw_e(e, eprops),
+                        Stmt::If(c, t, e) => { rw_e(c, eprops); for x in t { rw_s(x, eprops); } for x in e { rw_s(x, eprops); } }
+                        Stmt::While(c, b) | Stmt::ForEach(_, c, b) => { rw_e(c, eprops); for x in b { rw_s(x, eprops); } }
+                        Stmt::Block(b) => for x in b { rw_s(x, eprops); },
                         _ => {}
                     }
                 }
-                for st in body.iter_mut() { rw_s(st); }
+                for st in body.iter_mut() { rw_s(st, &eprops); }
                 methods.push(Func { name: mname, tparams: Vec::new(), params, ret: r, body, is_static: false, is_export: false, defaults: Vec::new() });
                 continue;
             }
@@ -2751,6 +2788,9 @@ impl P {
         self.cur_locals.clear();
         self.cur_fields = prev;
         self.enums.push((name.clone(), consts));
+        if !enum_params.is_empty() {
+            self.enum_const_args.insert(name.clone(), const_args);
+        }
         Ok(StructDecl { name, tparams: Vec::new(), base: None, ifaces: Vec::new(), fields, methods })
     }
 

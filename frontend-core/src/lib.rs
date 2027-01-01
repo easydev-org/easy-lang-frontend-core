@@ -316,6 +316,9 @@ pub struct Ast {
     pub dart: bool,
     /// Enum declarations: `(name, constants)` so `Color.values()` can build the instance list.
     pub enums: Vec<(String, Vec<String>)>,
+    /// Kotlin enum primary-constructor constant arguments: enum name -> per-constant arg lists
+    /// (`enum class Color(val hex: Int) { RED(1), GREEN(2) }`).
+    pub enum_const_args: BTreeMap<String, Vec<Vec<Expr>>>,
     /// Top-level constant names (`const val N = 42`) — a bare reference calls the 0-arg getter.
     pub consts: Vec<String>,
     /// Kotlin `sealed class` / `sealed interface` names: `when (x) { ... }` over a sealed type must
@@ -344,7 +347,7 @@ pub struct Ast {
 }
 
 impl Default for Ast {
-    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new(), static_init_classes: Vec::new(), extern_types: Vec::new(), extern_sigs: Vec::new(), host_jvm: false, host_clr: false, host_js: false, kotlin: false, dart: false, enums: Vec::new(), consts: Vec::new(), sealed_classes: Vec::new(), async_funcs: Vec::new(), annotations: Vec::new(), annotation_uses: Vec::new(), struct_field_classes: BTreeMap::new(), dart_typedefs: BTreeMap::new(), declared_var_types: BTreeMap::new(), iface_method_rets: BTreeMap::new(), dart_structs: BTreeMap::new() } }
+    fn default() -> Self { Ast { funcs: Vec::new(), structs: Vec::new(), memory: MemoryModel::Tracing, types: TypeStrategy::StaticStrong, generics: GenericsStrategy::Mono, externs: Vec::new(), static_init_classes: Vec::new(), extern_types: Vec::new(), extern_sigs: Vec::new(), host_jvm: false, host_clr: false, host_js: false, kotlin: false, dart: false, enums: Vec::new(), enum_const_args: BTreeMap::new(), consts: Vec::new(), sealed_classes: Vec::new(), async_funcs: Vec::new(), annotations: Vec::new(), annotation_uses: Vec::new(), struct_field_classes: BTreeMap::new(), dart_typedefs: BTreeMap::new(), declared_var_types: BTreeMap::new(), iface_method_rets: BTreeMap::new(), dart_structs: BTreeMap::new() } }
 }
 
 impl Ast {
@@ -416,6 +419,7 @@ struct Emitter {
     loop_depth: core::cell::Cell<usize>,
     /// Enum declarations: (name, constants).
     enums: Vec<(String, Vec<String>)>,
+    enum_const_args: BTreeMap<String, Vec<Vec<Expr>>>,
     /// Variable -> record/object field names (for object spread `{...o, b: 2}`).
     rec_fields: core::cell::RefCell<BTreeMap<String, Vec<String>>>,
     /// Variable -> list-literal elements (for call spread `f(...xs)`).
@@ -823,6 +827,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         ffi_ptr_native: core::cell::RefCell::new(BTreeMap::new()),
         kotlin_lazy_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         enums: ast.enums.clone(),
+        enum_const_args: ast.enum_const_args.clone(),
         rec_fields: core::cell::RefCell::new(BTreeMap::new()),
         list_lits: core::cell::RefCell::new(BTreeMap::new()),
         consts: ast.consts.clone(),
@@ -36682,6 +36687,30 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     return Ok(b.const_str(""));
                 }
                 let tyname = tyname;
+                // Kotlin enum with primary-constructor properties: `Color.RED` parses to
+                // `__new_Color(0)`; expand to `__new_Color(0, <const args...>)` so the synthetic
+                // constructor sets the extra fields.
+                let mut enum_expanded: Vec<Expr> = Vec::new();
+                let mut enum_ord: Option<usize> = None;
+                if let Some((_, consts)) = em.enums.iter().find(|(n, _)| n == tyname) {
+                    if args.len() == 1 {
+                        if let Some(Expr::Int(k)) = args.first() {
+                            let kk = *k;
+                            if kk >= 0 && (kk as usize) < consts.len() {
+                                if let Some(ca) = em.enum_const_args.get(tyname).and_then(|v| v.get(kk as usize)) {
+                                    enum_ord = Some(kk as usize);
+                                    enum_expanded = ca.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(_k) = enum_ord {
+                    let mut av: Vec<Expr> = Vec::new();
+                    av.push(args[0].clone());
+                    av.extend(enum_expanded.into_iter());
+                    return emit_expr(em, b, &Expr::Call(name.to_string(), av));
+                }
                 if let Some(sd) = em.structs.get(tyname) {
                     let mut refs: Vec<(&str, u32)> = Vec::new();
                     let mut zero_regs = Vec::new();
