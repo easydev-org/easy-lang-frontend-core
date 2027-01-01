@@ -35264,7 +35264,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                                 // Don't hijack MatchResult `.value` / `.first` on `regex.find()?.value`
                                 // (handled by the match-result branch below).
                                 let is_match_base = is_kt_match_expr(em, &args[0]);
-                                if !is_match_base && matches!(fld3.as_str(), "key" | "value" | "first" | "second")
+                                if !is_match_base && matches!(fld3.as_str(), "key" | "value" | "first" | "second" | "last")
                                     && matches!(&**b3, Expr::Var(v) if v == &ps3[0])
                                 {
                                     let idx = if matches!(fld3.as_str(), "key" | "first") { 0i64 } else { 1i64 };
@@ -35275,7 +35275,14 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                                     let lk = b.const_str("list");
                                     let is_list = b.bin(BinOp::Eq, kind, lk);
                                     let c = b.const_i64(idx);
-                                    let li = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, c]);
+                                    let li = if fld3 == "last" {
+                                        let ln = b.coll_op(easy_lang_ir::CollOp::Len, &[rv]);
+                                        let one = b.const_i64(1);
+                                        let li_idx = b.bin(BinOp::Sub, ln, one);
+                                        b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, li_idx])
+                                    } else {
+                                        b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, c])
+                                    };
                                     let field_s = fld3.clone();
                                     let access = b.if_else_value(is_list, |_| Ok(li), |bb| Ok(bb.obj_get(rv, &field_s))).map_err(|e| alloc::format!("{}", e))?;
                                     return b.if_else_value(isnull, |_| Ok(z), |_| Ok(access)).map_err(|e| alloc::format!("{}", e));
