@@ -6162,7 +6162,9 @@ impl P {
                         if matches!(self.t.get(j), Some(Tk::Op(o)) if *o == ":") {
                             j += 1;
                             if matches!(self.t.get(j), Some(Tk::Id(_))) { j += 1; }
-                            while matches!(self.t.get(j), Some(Tk::Op(o)) if *o == "?" || *o == "<" || *o == ">" || *o == ",") {
+                            // Skip generic arguments `<...>` and nullable `?`, but NOT the comma
+                            // separating lambda parameters (`{ a: Int, b: Int -> ... }`).
+                            while matches!(self.t.get(j), Some(Tk::Op(o)) if *o == "?" || *o == "<") {
                                 if matches!(self.t.get(j), Some(Tk::Op(o)) if *o == "<") { let mut d = 0; while j < self.t.len() { if matches!(self.t.get(j), Some(Tk::Op(o)) if *o == "<") { d += 1; } else if matches!(self.t.get(j), Some(Tk::Op(o)) if *o == ">") { d -= 1; if d == 0 { j += 1; break; } } j += 1; } }
                                 else { j += 1; }
                             }

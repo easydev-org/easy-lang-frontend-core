@@ -34986,8 +34986,21 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             }
             // Kotlin `try { ... } catch (e) { ... }` as an expression: evaluate the try body.
             if name == "__try_expr" && args.len() == 2 {
+                // Kotlin expression-position `try { body } catch (e) { handler }`: evaluate the
+                // body lambda; on any exception evaluate the handler lambda instead.
                 let f = emit_expr(em, b, &args[0])?;
-                return Ok(b.apply(f, &[]));
+                let h = emit_expr(em, b, &args[1])?;
+                let rn = alloc::format!("__tx_r_{}", b.block_count());
+                let z = b.const_i64(0);
+                b.define(&rn, z);
+                b.try_catch_finally(
+                    |bb| { let v = bb.apply(f, &[]); bb.define(&rn, v); Ok(()) },
+                    &[],
+                    true,
+                    |bb, _exc| { let v = bb.apply(h, &[]); bb.define(&rn, v); Ok(()) },
+                    |_| Ok(()),
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return b.load(&rn).map_err(|e| alloc::format!("{}", e));
             }
             // Kotlin scope functions: `x.let { ... }` / `x.run { ... }` / `x.apply { ... }` / `x.also { ... }`.
             if (name == "let" || name == "run" || name == "apply" || name == "also") && args.len() == 2 && em.kotlin {
