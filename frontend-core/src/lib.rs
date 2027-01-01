@@ -12455,7 +12455,7 @@ fn emit_builtin_method(
                     ).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(b.load("__sfld_acc").map_err(|e| alloc::format!("{}", e))?));
                 }
-                "foldRight" | "reduceRight" | "foldRightIndexed" | "reduceRightIndexed" | "runningFoldIndexed" | "runningReduceIndexed"
+                "foldRight" | "reduceRight" | "foldRightIndexed" | "reduceRightIndexed" | "reduceRightIndexedOrNull" | "runningFoldIndexed" | "runningReduceIndexed"
                     if em.kotlin && !av.is_empty() && margs.iter().any(|a| matches!(a, Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_))) => {
                     // Kotlin String foldRight/reduceRight (+Indexed, running*Indexed): over chars
                     // (code points in this model). Delegate to the List implementation on a
@@ -12531,6 +12531,34 @@ fn emit_builtin_method(
                         },
                     ).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(b.load("__sri_acc").map_err(|e| alloc::format!("{}", e))?));
+                }
+                "reduceIndexedOrNull" if av.len() == 1 && em.kotlin => {
+                    // Kotlin String.reduceIndexedOrNull { i, acc, c -> ... }: null (0) on "".
+                    let f = av[0];
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let nonempty = b.bin(BO::Gt, n, z);
+                    let first = b.builtin(B::StrCharCodeAt, &[recv, z], Ty::I64);
+                    let res = b.if_else_value(nonempty, |bb| {
+                        bb.define("__srio_acc", first);
+                        bb.define("__srio_i", one);
+                        bb.while_loop(
+                            |bbb| { let i = bbb.load("__srio_i").map_err(|e| alloc::format!("{}", e))?; Ok(bbb.bin(BO::Lt, i, n)) },
+                            |bbb| {
+                                let i = bbb.load("__srio_i").map_err(|e| alloc::format!("{}", e))?;
+                                let ch = bbb.builtin(B::StrCharCodeAt, &[recv, i], Ty::I64);
+                                let acc = bbb.load("__srio_acc").map_err(|e| alloc::format!("{}", e))?;
+                                let r = bbb.apply(f, &[i, acc, ch]);
+                                bbb.define("__srio_acc", r);
+                                let i2 = bbb.bin(BO::Add, i, one);
+                                bbb.define("__srio_i", i2);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        Ok(bb.load("__srio_acc").map_err(|e| alloc::format!("{}", e))?)
+                    }, |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(res));
                 }
                 "chars" | "codePoints" if av.is_empty() => {
                     // Kotlin `String.chars()` / `codePoints()`: sequence of character code points
@@ -16947,7 +16975,7 @@ fn emit_builtin_method(
                     let res = b.load(&an).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(b.if_else_value(empty, |_| Ok(zero), |_| Ok(res)).map_err(|e| alloc::format!("{}", e))?));
                 }
-                "foldRightIndexed" | "reduceRightIndexed" if em.kotlin && ((name == "foldRightIndexed" && av.len() == 2) || (name == "reduceRightIndexed" && av.len() == 1)) => {
+                "foldRightIndexed" | "reduceRightIndexed" | "reduceRightIndexedOrNull" if em.kotlin && ((name == "foldRightIndexed" && av.len() == 2) || (matches!(name, "reduceRightIndexed" | "reduceRightIndexedOrNull") && av.len() == 1)) => {
                     // Kotlin `foldRightIndexed(init) { i, x, acc -> }`: fold from the last element
                     // with an extra index argument (call f(i, x, acc) through apply).
                     let (init_opt, f) = if name == "foldRightIndexed" { (Some(av[0]), av[1]) } else { (None, av[0]) };
