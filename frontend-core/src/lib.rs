@@ -10397,6 +10397,14 @@ fn emit_builtin_method(
                 "concatToString" if av.is_empty() && em.kotlin => {
                     return Ok(Some(recv));
                 }
+                "coerceAtLeast" | "coerceAtMost" if av.len() == 1 && em.kotlin => {
+                    let lt = b.bin(BO::Lt, recv, av[0]);
+                    if name == "coerceAtLeast" {
+                        return b.if_else_value(lt, |_| Ok(av[0]), |_| Ok(recv)).map_err(|e| alloc::format!("{}", e)).map(Some);
+                    }
+                    let gt = b.bin(BO::Gt, recv, av[0]);
+                    return b.if_else_value(gt, |_| Ok(av[0]), |_| Ok(recv)).map_err(|e| alloc::format!("{}", e)).map(Some);
+                }
                 "count" | "size" | "length" | "Length" | "len" if av.is_empty() => {
                     return Ok(Some(b.coll_op(CollOp::Len, &[recv])));
                 }
@@ -38590,6 +38598,22 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                             let op = match mname.as_str() { "floor" => easy_lang_ir::B::NumFloor, "ceil" => easy_lang_ir::B::NumCeil, _ => easy_lang_ir::B::NumRound };
                             return Ok(b.builtin(op, &[rv], Ty::I64));
                         }
+                        "coerceIn" if margs.len() == 1 => {
+                            // Kotlin `x.coerceIn(range)`: clamp to the inclusive range bounds.
+                            let rv = emit_expr(em, b, recv)?;
+                            let rng_e = &margs[0];
+                            let (lo_e, hi_e) = match rng_e {
+                                Expr::Call(n2, a2) if n2 == "__range" && a2.len() == 2 => (a2[0].clone(), a2[1].clone()),
+                                Expr::Call(n2, a2) if n2 == "__until" && a2.len() == 2 => (a2[0].clone(), Expr::Bin(BinOp::Sub, Box::new(a2[1].clone()), Box::new(Expr::Int(1)))),
+                                _ => (Expr::Int(0), Expr::Int(0)),
+                            };
+                            let lo = emit_expr(em, b, &lo_e)?;
+                            let hi = emit_expr(em, b, &hi_e)?;
+                            let lt = b.bin(BinOp::Lt, rv, lo);
+                            let gt = b.bin(BinOp::Gt, rv, hi);
+                            let low = b.if_else_value(lt, |_| Ok(lo), |_| Ok(rv)).map_err(|e| alloc::format!("{}", e))?;
+                            return b.if_else_value(gt, |_| Ok(hi), |_| Ok(low)).map_err(|e| alloc::format!("{}", e));
+                        }
                         "coerceIn" if margs.len() == 2 => {
                             let rv = emit_expr(em, b, recv)?;
                             let lo = emit_expr(em, b, &margs[0])?;
@@ -38614,6 +38638,19 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         "toDouble" | "toFloat" if margs.is_empty() => {
                             let rv = emit_expr(em, b, recv)?;
                             return Ok(b.builtin(easy_lang_ir::B::ToDouble, &[rv], Ty::F64));
+                        }
+                        // Kotlin Int/Long/Double compound-assignment operator functions:
+                        // `x.inc()`, `x.dec()`, `x.plus(y)`, `x.minus(y)`, `x.times(y)`, ...
+                        "inc" | "dec" if margs.is_empty() => {
+                            let rv = emit_expr(em, b, recv)?;
+                            let one = b.const_i64(if mname == "inc" { 1 } else { -1 });
+                            return Ok(b.bin(BinOp::Add, rv, one));
+                        }
+                        "plus" | "minus" | "times" | "div" | "rem" if margs.len() == 1 => {
+                            let rv = emit_expr(em, b, recv)?;
+                            let ov = emit_expr(em, b, &margs[0])?;
+                            let op = match mname.as_str() { "plus" => BinOp::Add, "minus" => BinOp::Sub, "times" => BinOp::Mul, "div" => BinOp::Div, _ => BinOp::Mod };
+                            return Ok(b.bin(op, rv, ov));
                         }
                         "digitToChar" if margs.is_empty() => {
                             // Kotlin `5.digitToChar()` -> '5' (ASCII '0'+d for 0..9).
