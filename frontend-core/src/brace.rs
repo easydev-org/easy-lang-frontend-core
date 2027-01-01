@@ -2542,6 +2542,8 @@ impl P {
     /// methods of the enclosing class.
     fn parse_companion_body(&mut self, cls: &str, fields: &mut Vec<(String, Ty)>) -> Result<Vec<Func>, String> {
         let mut out = Vec::new();
+        let mut cfields: Vec<String> = Vec::new();
+        let mut cinit: Vec<Stmt> = Vec::new();
         while !self.at_op("}") && !matches!(self.peek(), Tk::Eof) {
             while self.at_kw("public") || self.at_kw("private") || self.at_kw("override") || self.at_kw("open") || self.at_kw("final") { self.i += 1; }
             if self.at_op(";") { self.i += 1; continue; }
@@ -2549,7 +2551,7 @@ impl P {
                 self.i += 1;
                 let mname = self.ident()?;
                 let (params, ret) = self.parse_sig()?;
-                let body = if self.at_op("=") {
+                let mut body = if self.at_op("=") {
                     self.i += 1;
                     let expr = self.expr()?;
                     let _ = self.end_stmt();
@@ -2558,18 +2560,55 @@ impl P {
                     self.i += 1;
                     self.parse_block_body()?
                 } else { Vec::new() };
+                // Companion properties live as class fields on the shared static object:
+                // rewrite bare field names (`n`) in method bodies to `this.n` / `this.n = ...`.
+                fn rw_cf_e(e: &mut Expr, fnames: &[String]) {
+                    match e {
+                        Expr::Var(n) if fnames.iter().any(|f| f == n) => {
+                            *e = Expr::Field(Box::new(Expr::Var(String::from("this"))), n.clone());
+                        }
+                        Expr::Bin(_, a, b) => { rw_cf_e(a, fnames); rw_cf_e(b, fnames); }
+                        Expr::Neg(a) | Expr::Not(a) => rw_cf_e(a, fnames),
+                        Expr::Call(_, a) | Expr::List(a) => for x in a { rw_cf_e(x, fnames); },
+                        Expr::Method(r, _, a) => { rw_cf_e(r, fnames); for x in a { rw_cf_e(x, fnames); } }
+                        Expr::Index(a, b) => { rw_cf_e(a, fnames); rw_cf_e(b, fnames); }
+                        Expr::Field(a, _) => rw_cf_e(a, fnames),
+                        _ => {}
+                    }
+                }
+                fn rw_cf_s(st: &mut Stmt, fnames: &[String]) {
+                    match st {
+                        Stmt::Assign(n, e) if fnames.iter().any(|f| f == n) => {
+                            rw_cf_e(e, fnames);
+                            let val = core::mem::replace(e, Expr::Int(0));
+                            *st = Stmt::FieldAssign(Expr::Var(String::from("this")), n.clone(), val);
+                        }
+                        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => rw_cf_e(e, fnames),
+                        Stmt::If(c, t, e) => { rw_cf_e(c, fnames); for x in t { rw_cf_s(x, fnames); } for x in e { rw_cf_s(x, fnames); } }
+                        Stmt::While(c, b) | Stmt::ForEach(_, c, b) => { rw_cf_e(c, fnames); for x in b { rw_cf_s(x, fnames); } }
+                        Stmt::Block(b) => for x in b { rw_cf_s(x, fnames); },
+                        _ => {}
+                    }
+                }
+                for st in body.iter_mut() { rw_cf_s(st, &cfields); }
                 out.push(Func { name: mname, tparams: Vec::new(), params, ret, body, is_static: true, is_export: false, defaults: Vec::new() });
                 continue;
             }
             if self.at_op("}") { break; }
-            // Kotlin `const val N = 42` / `val N = 42` inside companion object -> static method N().
+            // Kotlin `const val N = 42` / `var N = 0` inside companion object -> a class field on
+            // the shared static object, initialized by `__static_init`, plus 0-arg getter method
+            // `N()` (kept for `A.N` constant property reads).
             if self.at_kw("const") || self.at_kw("val") || self.at_kw("var") {
                 while self.at_kw("const") || self.at_kw("val") || self.at_kw("var") || self.at_kw("private") || self.at_kw("public") { self.i += 1; }
                 let nm = self.ident()?;
                 if self.at_op(":") { self.i += 1; let _ = self.ty()?; }
                 let e = if self.at_op("=") { self.i += 1; self.expr()? } else { Expr::Int(0) };
                 let _ = self.end_stmt();
-                out.push(Func { name: nm, tparams: Vec::new(), params: Vec::new(), ret: Ty::I64, body: alloc::vec![Stmt::Return(e)], is_static: true, is_export: false, defaults: Vec::new() });
+                fields.push((nm.clone(), Ty::I64));
+                cfields.push(nm.clone());
+                cinit.push(Stmt::FieldAssign(Expr::Var(String::from("this")), nm.clone(), e.clone()));
+                let grett = if matches!(&e, Expr::Str(_)) { Ty::Str } else { Ty::I64 };
+                out.push(Func { name: nm, tparams: Vec::new(), params: Vec::new(), ret: grett, body: alloc::vec![Stmt::Return(e)], is_static: true, is_export: false, defaults: Vec::new() });
                 continue;
             }
             // field / property inside companion: skip for now
@@ -2582,7 +2621,14 @@ impl P {
             } else { self.i += 1; }
         }
         self.eat_op("}")?;
-        let _ = cls;
+        if !cinit.is_empty() || out.iter().any(|m| m.is_static) {
+            // Companion members are static methods of the enclosing class: mark the class as
+            // having a shared static object so `A.inc()` / `A.n` dispatch through `__static_A`.
+            self.static_fields.push((cls.to_string(), String::from("__static_init")));
+        }
+        if !cinit.is_empty() {
+            out.push(Func { name: String::from("__static_init"), tparams: Vec::new(), params: Vec::new(), ret: Ty::Unit, body: cinit, is_static: true, is_export: false, defaults: Vec::new() });
+        }
         Ok(out)
     }
 
