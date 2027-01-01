@@ -4632,7 +4632,34 @@ impl P {
             if self.syn.kotlin && (self.at_kw("in") || (self.at_op("!") && matches!(self.peek_n(1), Tk::Id(w) if w == "in"))) {
                 let neg = self.at_op("!");
                 if neg { self.i += 1; self.i += 1; } else { self.i += 1; }
-                let r = self.add()?;
+                let mut r = self.add()?;
+                // RHS may be an infix range: `x in 1 until 5` / `x in 5 downTo 1` / `x in 1..5 step 2`.
+                while self.syn.kotlin && (self.at_kw("downTo") || self.at_kw("until")) {
+                    let down = self.at_kw("downTo");
+                    self.i += 1;
+                    let v = self.or()?;
+                    let start = r.clone();
+                    r = if down {
+                        Expr::Call(alloc::string::String::from("__down_to"), alloc::vec![r, v])
+                    } else {
+                        Expr::Call(alloc::string::String::from("__until"), alloc::vec![r, v])
+                    };
+                    if self.at_kw("step") {
+                        self.i += 1;
+                        let st = self.or()?;
+                        r = Expr::Call(alloc::string::String::from("__range_step"), alloc::vec![start, r, st]);
+                    }
+                }
+                if self.syn.kotlin && self.at_op("..") {
+                    self.i += 1;
+                    let v = self.mul()?;
+                    r = Expr::Call(alloc::string::String::from("__range"), alloc::vec![r, v]);
+                    if self.at_kw("step") {
+                        self.i += 1;
+                        let st = self.mul()?;
+                        r = Expr::Call(alloc::string::String::from("__range_step"), alloc::vec![r, st]);
+                    }
+                }
                 l = Expr::Call(alloc::string::String::from("__contains"), alloc::vec![l, r, Expr::Bool(neg)]);
                 continue;
             }
