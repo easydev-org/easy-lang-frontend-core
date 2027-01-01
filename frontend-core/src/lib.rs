@@ -4917,6 +4917,19 @@ fn receiver_class_of(em: &Emitter, recv: &Expr) -> Option<String> {
         }
         // `p.copy(...)` / `P(1, 2).copy(...)` yields another instance of the receiver's class.
         Expr::Method(base, m, _) if m == "copy" => receiver_class_of(em, base),
+        // Kotlin operator overloading: `a + b` where a's class declares `operator fun plus`
+        // yields an instance of a's class (so `Vec(1,2) + Vec(3,4)` prints via toString()).
+        Expr::Bin(op, l, _) => {
+            let m = match op {
+                BinOp::Add => "plus", BinOp::Sub => "minus", BinOp::Mul => "times",
+                BinOp::Div => "div", BinOp::Mod => "rem",
+                _ => return None,
+            };
+            let cls = receiver_class_of(em, l)?;
+            if em.structs.get(&cls).map(|sd| sd.methods.iter().any(|mm| mm.name == m)).unwrap_or(false) {
+                Some(cls)
+            } else { None }
+        }
         _ => None,
     }
 }
@@ -5981,6 +5994,22 @@ fn record_var_class_inner(em: &Emitter, var: &str, rhs: &Expr) {
             if m == "copy" {
                 if let Some(cls) = receiver_class_of(em, r) {
                     if em.structs.contains_key(&cls) {
+                        em.var_types.borrow_mut().insert(var.to_string(), cls);
+                        return;
+                    }
+                }
+            }
+        }
+        // Kotlin `val v = a + b` where `a`'s class declares operator `plus` (etc.): the result
+        // keeps the receiver's class so `println(v)` / `v.x` dispatch on it.
+        if let Expr::Bin(op, l, _) = rhs {
+            let m = match op {
+                BinOp::Add => Some("plus"), BinOp::Sub => Some("minus"), BinOp::Mul => Some("times"),
+                BinOp::Div => Some("div"), BinOp::Mod => Some("rem"), _ => None,
+            };
+            if let Some(m) = m {
+                if let Some(cls) = receiver_class_of(em, l) {
+                    if em.structs.get(&cls).map(|sd| sd.methods.iter().any(|mm| mm.name == m)).unwrap_or(false) {
                         em.var_types.borrow_mut().insert(var.to_string(), cls);
                         return;
                     }
@@ -26540,13 +26569,20 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     }
                 }
             }
-            // Kotlin operator overloading: `a + b` where a's class declares `operator fun plus`.
-            if *op == BinOp::Add && em.kotlin {
-                if let Some(cls) = receiver_class_of(em, l) {
-                    if let Some(owner) = resolve_method_owner(em, &cls, "plus") {
-                        let lv = emit_expr(em, b, l)?;
-                        let rv = emit_expr(em, b, r)?;
-                        if let Some(res) = emit_user_method(em, b, &owner, "plus", lv, &[rv], &[(**r).clone()])? { return Ok(res); }
+            // Kotlin operator overloading: `a + b` / `a - b` / `a * b` / `a / b` / `a % b` where
+            // a's class declares `operator fun plus/minus/times/div/rem`.
+            if em.kotlin {
+                let op_m = match op {
+                    BinOp::Add => Some("plus"), BinOp::Sub => Some("minus"), BinOp::Mul => Some("times"),
+                    BinOp::Div => Some("div"), BinOp::Mod => Some("rem"), _ => None,
+                };
+                if let Some(m) = op_m {
+                    if let Some(cls) = receiver_class_of(em, l) {
+                        if let Some(owner) = resolve_method_owner(em, &cls, m) {
+                            let lv = emit_expr(em, b, l)?;
+                            let rv = emit_expr(em, b, r)?;
+                            if let Some(res) = emit_user_method(em, b, &owner, m, lv, &[rv], &[(**r).clone()])? { return Ok(res); }
+                        }
                     }
                 }
             }
