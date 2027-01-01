@@ -42083,7 +42083,8 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     && matches!(mname.as_str(), "add" | "addAll" | "clear" | "removeAt" | "remove" | "set" | "retainAll" | "removeIf" | "replaceAll"
                         | "sorted" | "sortedDescending" | "sortedBy" | "sortedByDescending" | "sortedWith" | "reversed" | "distinct" | "filter" | "filterNot"
                         | "take" | "drop" | "takeLast" | "dropLast" | "takeWhile" | "dropWhile" | "flatten" | "zipWithNext" | "chunked" | "windowed"
-                        | "indexOf" | "lastIndexOf" | "indexOfFirst" | "indexOfLast" | "toMutableList" | "toSet" | "joinToString" | "sum" | "average" | "maxOrNull" | "minOrNull")
+                        | "indexOf" | "lastIndexOf" | "indexOfFirst" | "indexOfLast" | "toMutableList" | "toSet" | "joinToString" | "sum" | "average" | "maxOrNull" | "minOrNull"
+                        | "fold" | "reduce" | "reduceOrNull" | "foldRight" | "reduceRight" | "foldIndexed" | "reduceIndexed" | "runningFold" | "runningReduce" | "scan")
                 {
                     let rv = emit_expr(em, b, recv)?;
                     let mut av = Vec::new();
