@@ -18957,10 +18957,19 @@ fn emit_builtin_method(
                     // model).
                     return Ok(Some(b.coll_op(CollOp::DictGet, &[recv, av[0]])));
                 }
-                "toSortedMap" if av.is_empty() && em.kotlin => {
-                    // Kotlin `Map.toSortedMap()`: a new map with keys in natural order.
+                "toSortedMap" if (av.is_empty() || av.len() == 1) && em.kotlin => {
+                    // Kotlin `Map.toSortedMap()` (natural key order) / `toSortedMap(comparator)`:
+                    // a new map with keys sorted by the comparator.
                     let ks = b.builtin(B::Keys, &[recv], Ty::Unit);
-                    let sorted = b.builtin(B::Sorted, &[ks], Ty::Unit);
+                    let sorted = if av.len() == 1 {
+                        emit_expr(em, b, &Expr::Method(
+                            Box::new(Expr::Call(String::from("__keys_of"), alloc::vec![recv_expr.clone()])),
+                            String::from("sortedWith"),
+                            alloc::vec![margs[0].clone()],
+                        ))?
+                    } else {
+                        b.builtin(B::Sorted, &[ks], Ty::Unit)
+                    };
                     let n = b.coll_op(CollOp::Len, &[sorted]);
                     let out = b.coll_op(CollOp::NewDict, &[]);
                     let z = b.const_i64(0);
@@ -35440,6 +35449,11 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     b.define(nm, newv);
                 }
                 return Ok(oldv);
+            }
+            // Synthetic `__keys_of(map)` used by `toSortedMap(comparator)` to sort keys.
+            if name == "__keys_of" && args.len() == 1 {
+                let mv = emit_expr(em, b, &args[0])?;
+                return Ok(b.builtin(easy_lang_ir::B::Keys, &[mv], Ty::Unit));
             }
             // Kotlin `Char(code)` constructor: a Char is a code point int in this model.
             if em.kotlin && name == "Char" && args.len() == 1 && !em.fns.contains_key("Char") {
