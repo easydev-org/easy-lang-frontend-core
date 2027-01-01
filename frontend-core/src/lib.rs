@@ -35556,6 +35556,70 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                             }
                         }
                     }
+                    // `regex.find(s)?.groups` (GroupCollection value) and `...?.groups?.size`.
+                    if let Some((ps3, body3)) = resolve_lam(&args[1]) {
+                        if ps3.len() == 1 && body3.len() == 1 {
+                            // Outer `?.size` / `?.length` / `?.count` over `?.groups`.
+                            let outer_len = match &body3[0] {
+                                Stmt::Return(Expr::Call(n3, a3)) if matches!(n3.as_str(), "len" | "size" | "length") && a3.len() == 1 && matches!(&a3[0], Expr::Var(v) if v == &ps3[0]) => true,
+                                Stmt::Return(Expr::Method(r3, m3, a3)) if matches!(m3.as_str(), "size" | "length") && a3.is_empty() && matches!(&**r3, Expr::Var(v) if v == &ps3[0]) => true,
+                                _ => false,
+                            };
+                            if outer_len {
+                                if let Expr::Call(n2, a2) = &args[0] {
+                                    if n2 == "__safe" && a2.len() == 2 {
+                                        if let Some((ps2, body2)) = resolve_lam(&a2[1]) {
+                                            let groups_lam = ps2.len() == 1 && body2.len() == 1
+                                                && matches!(&body2[0], Stmt::Return(Expr::Field(b5, f5)) if f5 == "groups" && matches!(&**b5, Expr::Var(v) if v == &ps2[0]));
+                                            if groups_lam && is_match_expr(&a2[0]) {
+                                                let rv = emit_expr(em, b, &a2[0])?;
+                                                let z = b.const_i64(0);
+                                                let isnull = b.bin(BinOp::Eq, rv, z);
+                                                let one = b.const_i64(1);
+                                                let two = b.const_i64(2);
+                                                let cnt = b.builtin(easy_lang_ir::B::RegexMatchField, &[rv, two], Ty::I64);
+                                                let total = b.bin(BinOp::Add, cnt, one);
+                                                return b.if_else_value(isnull, |_| Ok(z), |_| Ok(total)).map_err(|e| alloc::format!("{}", e));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            // `m?.groups` / `find(...)?.groups`: materialise the groups list.
+                            if let Stmt::Return(Expr::Field(base, fld)) = &body3[0] {
+                                if matches!(&**base, Expr::Var(v) if v == &ps3[0]) && fld == "groups" && is_match_expr(&args[0]) {
+                                    let rv = emit_expr(em, b, &args[0])?;
+                                    let z = b.const_i64(0);
+                                    let isnull = b.bin(BinOp::Eq, rv, z);
+                                    let one = b.const_i64(1);
+                                    let two = b.const_i64(2);
+                                    let cnt = b.builtin(easy_lang_ir::B::RegexMatchField, &[rv, two], Ty::I64);
+                                    let total = b.bin(BinOp::Add, cnt, one);
+                                    let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                                    let rn = alloc::format!("__sgrp_r_{}", b.block_count());
+                                    let on = alloc::format!("__sgrp_o_{}", b.block_count());
+                                    b.define(&rn, rv); b.define(&on, out); b.define("__sgrp_i", z);
+                                    let rc = rn.clone(); let oc = on.clone();
+                                    b.while_loop(
+                                        |bb| { let i = bb.load("__sgrp_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, total)) },
+                                        |bb| {
+                                            let i = bb.load("__sgrp_i").map_err(|e| alloc::format!("{}", e))?;
+                                            let mv = bb.load(&rc).map_err(|e| alloc::format!("{}", e))?;
+                                            let g = bb.builtin(easy_lang_ir::B::RegexMatchGroup, &[mv, i], Ty::Unit);
+                                            let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                                            let nx = bb.builtin(easy_lang_ir::B::Append, &[cur, g], Ty::Unit);
+                                            bb.define(&oc, nx);
+                                            let i1 = bb.bin(BinOp::Add, i, one);
+                                            bb.define("__sgrp_i", i1);
+                                            Ok(())
+                                        },
+                                    ).map_err(|e| alloc::format!("{}", e))?;
+                                    let lst = b.load(&on).map_err(|e| alloc::format!("{}", e))?;
+                                    return b.if_else_value(isnull, |_| Ok(z), |_| Ok(lst)).map_err(|e| alloc::format!("{}", e));
+                                }
+                            }
+                        }
+                    }
                     // `entry?.key` / `entry?.value` / `pair?.first` / `pair?.second` on a
                     // `[key, value]` pair list (Map entries from `maxByOrNull`, `minByOrNull`,
                     // `first`, `find`, ...): read index 0/1 of the pair list (0 when null).
@@ -42431,6 +42495,57 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         let rv = emit_expr(em, b, a)?;
                         let z = b.const_i64(0);
                         return Ok(b.builtin(easy_lang_ir::B::RegexMatchGroup, &[rv, z], Ty::Unit));
+                    }
+                }
+                // Kotlin `m.groups.size` (GroupCollection size = groupCount + 1, including group 0).
+                if matches!(fname.as_str(), "size" | "length" | "count") {
+                    if let Expr::Field(b2, f2) = &**a {
+                        if f2 == "groups" {
+                            let is_match = is_kt_match_expr(em, &**b2)
+                                || matches!(&**b2, Expr::Var(v) if em.kt_match_vars.borrow().contains(v));
+                            if is_match {
+                                let rv = emit_expr(em, b, b2)?;
+                                let two = b.const_i64(2);
+                                let one = b.const_i64(1);
+                                let cnt = b.builtin(easy_lang_ir::B::RegexMatchField, &[rv, two], Ty::I64);
+                                return Ok(b.bin(BinOp::Add, cnt, one));
+                            }
+                        }
+                    }
+                }
+                // Kotlin `m.groups` used as a value (e.g. `find(...)?.groups?.size`): materialise
+                // the captured groups list (same contents as `groupValues`), so `.size` is
+                // groupCount + 1.
+                if fname == "groups" {
+                    let is_match_like = is_kt_match_expr(em, &**a)
+                        || matches!(&**a, Expr::Var(v) if em.kt_match_vars.borrow().contains(v));
+                    if is_match_like {
+                        let rv = emit_expr(em, b, a)?;
+                        let z = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        let two = b.const_i64(2);
+                        let cnt = b.builtin(easy_lang_ir::B::RegexMatchField, &[rv, two], Ty::I64);
+                        let total = b.bin(BinOp::Add, cnt, one);
+                        let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                        let rn = alloc::format!("__grp_r_{}", b.block_count());
+                        let on = alloc::format!("__grp_o_{}", b.block_count());
+                        b.define(&rn, rv); b.define(&on, out); b.define("__grp_i", z);
+                        let rc = rn.clone(); let oc = on.clone();
+                        b.while_loop(
+                            |bb| { let i = bb.load("__grp_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, total)) },
+                            |bb| {
+                                let i = bb.load("__grp_i").map_err(|e| alloc::format!("{}", e))?;
+                                let mv = bb.load(&rc).map_err(|e| alloc::format!("{}", e))?;
+                                let g = bb.builtin(easy_lang_ir::B::RegexMatchGroup, &[mv, i], Ty::Unit);
+                                let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                                let nx = bb.builtin(easy_lang_ir::B::Append, &[cur, g], Ty::Unit);
+                                bb.define(&oc, nx);
+                                let i1 = bb.bin(BinOp::Add, i, one);
+                                bb.define("__grp_i", i1);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(b.load(&on).map_err(|e| alloc::format!("{}", e))?);
                     }
                 }
                 if fname == "groupValues" {
