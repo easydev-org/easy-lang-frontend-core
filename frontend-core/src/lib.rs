@@ -41184,6 +41184,37 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         // Kotlin `mapNotNull { f }`: map and drop null (0) results.
                         let xs = emit_expr(em, b, recv)?;
                         let f = emit_expr(em, b, &margs[0])?;
+                        if matches!(recv_kind_of(em, recv), RecvKind::Str) {
+                            // String receiver: iterate chars as code points (like String.map),
+                            // keep non-null (non-zero) mapped values.
+                            let n = b.coll_op(easy_lang_ir::CollOp::Len, &[xs]);
+                            let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                            let zero = b.const_i64(0);
+                            let one = b.const_i64(1);
+                            let sn = alloc::format!("__smnn_x_{}", b.block_count());
+                            let on = alloc::format!("__smnn_o_{}", b.block_count());
+                            b.define(&sn, xs);
+                            b.define(&on, out);
+                            b.define("__smnn_i", zero);
+                            let sc = sn.clone(); let oc = on.clone();
+                            b.while_loop(
+                                |bb| { let i = bb.load("__smnn_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(easy_lang_ir::BinOp::Lt, i, n)) },
+                                |bb| {
+                                    let i = bb.load("__smnn_i").map_err(|e| alloc::format!("{}", e))?;
+                                    let src = bb.load(&sc).map_err(|e| alloc::format!("{}", e))?;
+                                    let ch = bb.builtin(easy_lang_ir::B::StrCharCodeAt, &[src, i], Ty::I64);
+                                    let v = bb.call_ind(f, ch);
+                                    let keep = bb.bin(easy_lang_ir::BinOp::Ne, v, zero);
+                                    let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                                    let nx = bb.if_else_value(keep, |b2| Ok(b2.builtin(easy_lang_ir::B::Append, &[cur, v], Ty::Unit)), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                                    bb.define(&oc, nx);
+                                    let i2 = bb.bin(easy_lang_ir::BinOp::Add, i, one);
+                                    bb.define("__smnn_i", i2);
+                                    Ok(())
+                                },
+                            ).map_err(|e| alloc::format!("{}", e))?;
+                            return b.load(&on).map_err(|e| alloc::format!("{}", e));
+                        }
                         let mapped = emit_array_method(em, b, "map", xs, f)?;
                         let n = b.coll_op(easy_lang_ir::CollOp::Len, &[mapped]);
                         let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
