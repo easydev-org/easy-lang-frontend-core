@@ -17644,6 +17644,13 @@ fn emit_builtin_method(
             match name {
                 "put" | "Put" | "set" => {
                     if av.len() != 2 { return Ok(None); }
+                    if em.kotlin {
+                        // Kotlin MutableMap.put(key, value) returns the previous value (null/0
+                        // when the key was absent).
+                        let prev = b.coll_op(CollOp::DictGet, &[recv, av[0]]);
+                        let _ = b.coll_op(CollOp::DictSet, &[recv, av[0], av[1]]);
+                        return Ok(Some(prev));
+                    }
                     return Ok(Some(b.coll_op(CollOp::DictSet, &[recv, av[0], av[1]])));
                 }
                 "get" | "Get" => {
@@ -17680,7 +17687,8 @@ fn emit_builtin_method(
                             bb2.apply(av[1], &[])
                         } else { av[1] };
                         let _ = bb2.coll_op(CollOp::DictSet, &[recv, av[0], val]);
-                        Ok(val)
+                        // Kotlin putIfAbsent returns the previous value (null/0 when absent).
+                        if em.kotlin { Ok(z) } else { Ok(val) }
                     }).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(v));
                 }
