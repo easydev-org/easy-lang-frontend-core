@@ -16415,7 +16415,8 @@ fn emit_builtin_method(
                     ).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
                 }
-                "foldIndexed" | "reduceIndexed" if (av.len() == 2 || av.len() == 1) && em.kotlin => {
+                "foldIndexed" | "reduceIndexed" | "reduceIndexedOrNull" if (av.len() == 2 || av.len() == 1) && em.kotlin => {
+                    let is_rio = name == "reduceIndexedOrNull";
                     let (init_opt, f) = if name == "foldIndexed" { (Some(av[0]), av[1]) } else { (None, av[0]) };
                     let n = b.coll_op(CollOp::Len, &[recv]);
                     let zero = b.const_i64(0);
@@ -16424,6 +16425,32 @@ fn emit_builtin_method(
                     let rn = alloc::format!("__fi_r_{}", b.block_count());
                     b.define(&rn, recv);
                     b.define("__fi_i", zero);
+                    if is_rio {
+                        // Kotlin `reduceIndexedOrNull`: null (0) when the list is empty.
+                        let nonempty = b.bin(BO::Gt, n, zero);
+                        let first = b.coll_op(CollOp::ListGet, &[recv, zero]);
+                        let anc = an.clone(); let rnc = rn.clone();
+                        let res = b.if_else_value(nonempty, |bb| {
+                            bb.define(&anc, first);
+                            bb.define("__fi_i", one);
+                            bb.while_loop(
+                                |bbb| { let i = bbb.load("__fi_i").map_err(|e| alloc::format!("{}", e))?; Ok(bbb.bin(BO::Lt, i, n)) },
+                                |bbb| {
+                                    let i = bbb.load("__fi_i").map_err(|e| alloc::format!("{}", e))?;
+                                    let src = bbb.load(&rnc).map_err(|e| alloc::format!("{}", e))?;
+                                    let x = bbb.coll_op(CollOp::ListGet, &[src, i]);
+                                    let acc = bbb.load(&anc).map_err(|e| alloc::format!("{}", e))?;
+                                    let r = bbb.apply(f, &[i, acc, x]);
+                                    bbb.define(&anc, r);
+                                    let i2 = bbb.bin(BO::Add, i, one);
+                                    bbb.define("__fi_i", i2);
+                                    Ok(())
+                                },
+                            ).map_err(|e| alloc::format!("{}", e))?;
+                            bb.load(&anc)
+                        }, |_| Ok(zero)).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(Some(res));
+                    }
                     match init_opt {
                         Some(iv) => { b.define(&an, iv); }
                         None => { let first = b.coll_op(CollOp::ListGet, &[recv, zero]); b.define(&an, first); b.define("__fi_i", one); }
@@ -35449,6 +35476,50 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     b.define(nm, newv);
                 }
                 return Ok(oldv);
+            }
+            // Kotlin `component1()`/`component2()`/`component3()` on a Pair/Map.Entry/list value
+            // (when the receiver's static kind is unknown, e.g. a lambda parameter).
+            if em.kotlin && matches!(name.as_ref(), "component1" | "component2" | "component3") && args.len() == 1 {
+                let idx = match name.as_ref() { "component1" => 0i64, "component2" => 1, _ => 2 };
+                let rv = emit_expr(em, b, &args[0])?;
+                let iv = b.const_i64(idx);
+                return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, iv]));
+            }
+            // Kotlin `reduceIndexedOrNull { i, acc, x -> ... }` on a list of length >= 2, else null(0).
+            if em.kotlin && name == "reduceIndexedOrNull" && args.len() == 2 {
+                let rv = emit_expr(em, b, &args[0])?;
+                let f = emit_expr(em, b, &args[1])?;
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[rv]);
+                let z = b.const_i64(0);
+                let one = b.const_i64(1);
+                let ok = b.bin(easy_lang_ir::BinOp::Gt, n, z);
+                let an = alloc::format!("__rio_a_{}", b.block_count());
+                let in_ = alloc::format!("__rio_i_{}", b.block_count());
+                let rn = alloc::format!("__rio_r_{}", b.block_count());
+                b.define(&rn, rv);
+                let rnc = rn.clone(); let anc = an.clone();
+                let res = b.if_else_value(ok, |bb| {
+                    let first = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, z]);
+                    bb.define(&anc, first);
+                    bb.define(&in_, one);
+                    let rnc2 = rnc.clone(); let anc2 = anc.clone();
+                    bb.while_loop(
+                        |bbb| { let i = bbb.load(&in_).map_err(|e| alloc::format!("{}", e))?; Ok(bbb.bin(easy_lang_ir::BinOp::Lt, i, n)) },
+                        |bbb| {
+                            let i = bbb.load(&in_).map_err(|e| alloc::format!("{}", e))?;
+                            let src = bbb.load(&rnc2).map_err(|e| alloc::format!("{}", e))?;
+                            let x = bbb.coll_op(easy_lang_ir::CollOp::ListGet, &[src, i]);
+                            let acc = bbb.load(&anc2).map_err(|e| alloc::format!("{}", e))?;
+                            let r = bbb.apply(f, &[i, acc, x]);
+                            bbb.define(&anc2, r);
+                            let i2 = bbb.bin(easy_lang_ir::BinOp::Add, i, one);
+                            bbb.define(&in_, i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    Ok(bb.load(&anc).map_err(|e| alloc::format!("{}", e))?)
+                }, |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(res);
             }
             // Synthetic `__keys_of(map)` used by `toSortedMap(comparator)` to sort keys.
             if name == "__keys_of" && args.len() == 1 {

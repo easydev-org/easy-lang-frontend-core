@@ -1773,6 +1773,17 @@ impl P {
             methods.push(Func { name: String::from("__copy"), tparams: Vec::new(), params: Vec::new(), ret: Ty::Unit,
                 body: alloc::vec![Stmt::Return(Expr::Call(alloc::format!("__new_{}", name), cargs))], is_static: false, is_export: false, defaults: Vec::new() });
         }
+        // Kotlin `data class` auto-generates `component1()`..`componentN()` returning each
+        // primary-constructor property (so `p.component1()` and destructuring work on instances).
+        if is_data && !fields.is_empty() {
+            for (k, (fnm, _)) in fields.iter().enumerate() {
+                let cname = alloc::format!("component{}", k + 1);
+                if !methods.iter().any(|m| m.name == cname) {
+                    let body = alloc::vec![Stmt::Return(Expr::Field(Box::new(Expr::Var(String::from("this"))), fnm.clone()))];
+                    methods.push(Func { name: cname, tparams: Vec::new(), params: Vec::new(), ret: Ty::I64, body, is_static: false, is_export: false, defaults: Vec::new() });
+                }
+            }
+        }
         // Kotlin `data class` auto-generates `toString()` ("P(x=1, y=2)") and `equals(other)`
         // (same class and all primary-constructor fields equal).
         if is_data && !fields.is_empty() {
