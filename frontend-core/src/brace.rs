@@ -1651,6 +1651,7 @@ impl P {
             if self.at_op("(") { self.i += 1; if !self.at_op(")") { let _ = self.expr()?; } self.eat_op(")")?; }
         }
         let mut ctor_params: Vec<(String, Ty)> = Vec::new();
+        let mut ctor_defs: Vec<Option<Expr>> = Vec::new();
         if self.at_op("(") {
             self.i += 1;
             while !self.at_op(")") && !matches!(self.peek(), Tk::Eof) {
@@ -1658,12 +1659,21 @@ impl P {
                 while self.at_kw("val") || self.at_kw("var") || self.at_kw("private") || self.at_kw("public") || self.at_kw("override") { self.i += 1; }
                 let fname = self.ident()?;
                 if self.at_op(":") { self.i += 1; let _ = self.ty()?; }
+                // Kotlin primary-constructor default `val y: Int = 10`.
+                let mut dflt: Option<Expr> = None;
+                if self.at_op("=") { self.i += 1; dflt = Some(self.expr()?); }
                 fields.push((fname.clone(), Ty::I64));
                 ctor_params.push((fname, Ty::I64));
+                ctor_defs.push(dflt);
                 if self.at_op(",") { self.i += 1; } else { break; }
             }
             self.eat_op(")")?;
         }
+        let ctor_defaults: Vec<Option<Expr>> = {
+            let mut v: Vec<Option<Expr>> = alloc::vec![None];
+            v.extend(ctor_defs.iter().cloned());
+            v
+        };
         // Kotlin superclass after the primary constructor: `class B(n: Int) : A(n) { ... }`.
         if base.is_none() && self.at_op(":") && matches!(self.peek_n(1), Tk::Id(_)) {
             self.i += 1;
@@ -1713,7 +1723,7 @@ impl P {
             if !ctor_params.is_empty() {
                 let mut body: Vec<Stmt> = ctor_params.iter().map(|(n, _)| Stmt::FieldAssign(Expr::Var(String::from("this")), n.clone(), Expr::Var(n.clone()))).collect();
                 body.extend(init_body);
-                methods.push(Func { name: String::from("__ctor"), tparams: Vec::new(), params: ctor_params.clone(), ret: Ty::Unit, body, is_static: false, is_export: false, defaults: Vec::new() });
+                methods.push(Func { name: String::from("__ctor"), tparams: Vec::new(), params: ctor_params.clone(), ret: Ty::Unit, body, is_static: false, is_export: false, defaults: ctor_defaults.clone() });
                 // `__dtor()` -> list of component values for `val (a, b) = p` destructuring.
                 let comps: Vec<Expr> = fields.iter().map(|(n, _)| Expr::Field(Box::new(Expr::Var(String::from("this"))), n.clone())).collect();
                 methods.push(Func { name: String::from("__dtor"), tparams: Vec::new(), params: Vec::new(), ret: Ty::Unit, body: alloc::vec![Stmt::Return(Expr::List(comps))], is_static: false, is_export: false, defaults: Vec::new() });
@@ -1727,7 +1737,7 @@ impl P {
             }
         } else if !ctor_params.is_empty() {
             let body: Vec<Stmt> = ctor_params.iter().map(|(n, _)| Stmt::FieldAssign(Expr::Var(String::from("this")), n.clone(), Expr::Var(n.clone()))).collect();
-            methods.push(Func { name: String::from("__ctor"), tparams: Vec::new(), params: ctor_params.clone(), ret: Ty::Unit, body, is_static: false, is_export: false, defaults: Vec::new() });
+            methods.push(Func { name: String::from("__ctor"), tparams: Vec::new(), params: ctor_params.clone(), ret: Ty::Unit, body, is_static: false, is_export: false, defaults: ctor_defaults.clone() });
             let comps: Vec<Expr> = fields.iter().map(|(n, _)| Expr::Field(Box::new(Expr::Var(String::from("this"))), n.clone())).collect();
             methods.push(Func { name: String::from("__dtor"), tparams: Vec::new(), params: Vec::new(), ret: Ty::Unit, body: alloc::vec![Stmt::Return(Expr::List(comps))], is_static: false, is_export: false, defaults: Vec::new() });
             let mut cargs: Vec<Expr> = Vec::new();

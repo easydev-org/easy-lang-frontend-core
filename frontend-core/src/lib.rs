@@ -10322,6 +10322,44 @@ fn store_recv_value(em: &Emitter, b: &mut FnBuilder, recv_expr: &Expr, val: u32)
     }
 }
 
+/// Evaluate constructor arguments for class `__ctor` `fi`: positional args followed by
+/// defaults for omitted trailing parameters (Kotlin `data class P(val x: Int, val y: Int = 10)`),
+/// plus named-argument support `P(x = 3)`.
+fn emit_ctor_args(em: &Emitter, b: &mut FnBuilder, fi: u16, args: &[Expr]) -> Result<Vec<u32>, String> {
+    let fdef = em.funcs.get(fi as usize);
+    let pnames: Vec<String> = fdef.map(|f| f.params.iter().skip(1).map(|(n, _)| n.clone()).collect()).unwrap_or_default();
+    let dflts: Vec<Option<Expr>> = fdef.map(|f| f.defaults.clone()).unwrap_or_default();
+    let has_named = args.iter().any(|a| matches!(a, Expr::Call(n, aa) if n == "__named" && aa.len() == 2));
+    let mut vals: Vec<u32> = Vec::new();
+    if has_named {
+        let mut pos: Vec<&Expr> = Vec::new();
+        let mut named: BTreeMap<String, &Expr> = BTreeMap::new();
+        for a in args {
+            if let Expr::Call(n2, a2) = a {
+                if n2 == "__named" && a2.len() == 2 {
+                    if let Expr::Str(k) = &a2[0] { named.insert(k.clone(), &a2[1]); continue; }
+                }
+            }
+            pos.push(a);
+        }
+        for (i, pn) in pnames.iter().enumerate() {
+            if let Some(e) = named.get(pn) { vals.push(emit_expr(em, b, e)?); }
+            else if i < pos.len() { vals.push(emit_expr(em, b, pos[i])?); }
+            else if let Some(Some(d)) = dflts.get(i + 1) { vals.push(emit_expr(em, b, d)?); }
+            else { vals.push(b.const_i64(0)); }
+        }
+    } else {
+        for a in args { vals.push(emit_expr(em, b, a)?); }
+        let want = pnames.len();
+        let mut k = vals.len();
+        while k < want {
+            if let Some(Some(d)) = dflts.get(k + 1) { let v = emit_expr(em, b, d)?; vals.push(v); } else { break; }
+            k += 1;
+        }
+    }
+    Ok(vals)
+}
+
 fn emit_builtin_method(
     em: &Emitter, b: &mut FnBuilder, kind: RecvKind, name: &str,
     recv: u32, recv_expr: &Expr, av: &[u32], margs: &[Expr],
@@ -36056,7 +36094,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                             }
                         }
                         let mut av = alloc::vec![obj];
-                        for a in args { av.push(emit_expr(em, b, a)?); }
+                        for v in emit_ctor_args(em, b, fi, args)? { av.push(v); }
                         let rt = ret_ty_of(em, fi);
                         b.call(fi, &av, rt);
                     } else {
@@ -38105,7 +38143,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         }
                     }
                     let mut cav = alloc::vec![rec];
-                    for a in args { cav.push(emit_expr(em, b, a)?); }
+                    for v in emit_ctor_args(em, b, fi, args)? { cav.push(v); }
                     let rt = ret_ty_of(em, fi);
                     b.call(fi, &cav, rt);
                     rec
