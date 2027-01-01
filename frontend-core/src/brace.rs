@@ -1215,9 +1215,18 @@ impl P {
             let mut recv_param: Option<(String, Ty)> = None;
             // Kotlin extension function `fun Int.twice(): Int` — receiver type becomes leading
             // param named `this`.
-            if self.syn.kotlin && !self.at_op("(") && matches!(self.peek(), Tk::Id(_)) && matches!(self.peek_n(1), Tk::Op(".")) {
+            if self.syn.kotlin && !self.at_op("(") && matches!(self.peek(), Tk::Id(_)) && matches!(self.peek_n(1), Tk::Op(".") | Tk::Op("<")) {
+                // Extension receiver type may be generic (`fun List<Int>.second()`,
+                // `fun Map<K, V>.foo()`): consume the `<...>` type arguments before `.`.
                 let rty_name = self.ident()?;
-                self.i += 1; // '.'
+                if self.at_op("<") {
+                    let mut depth = 0i32;
+                    while !matches!(self.peek(), Tk::Eof) {
+                        if self.at_op("<") { depth += 1; } else if self.at_op(">") { depth -= 1; if depth == 0 { self.i += 1; break; } }
+                        self.i += 1;
+                    }
+                }
+                if self.at_op(".") { self.i += 1; }
                 let rty = type_of_keyword(&rty_name).unwrap_or(Ty::I64);
                 recv_param = Some((String::from("this"), rty));
             }
