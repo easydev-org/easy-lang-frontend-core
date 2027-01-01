@@ -3309,8 +3309,84 @@ fn collect_used_expr_scoped(e: &Expr, used: &mut alloc::collections::BTreeSet<St
 }
 
 /// Replace every `Expr::Lambda` in a statement with a `ClosureRef` to a freshly lifted function.
+fn expr_calls_name(e: &Expr, name: &str) -> bool {
+    match e {
+        Expr::Call(nm, a) => nm == name || a.iter().any(|x| expr_calls_name(x, name)),
+        Expr::Method(r, _, a) => expr_calls_name(r, name) || a.iter().any(|x| expr_calls_name(x, name)),
+        Expr::Bin(_, a, b) | Expr::Index(a, b) => expr_calls_name(a, name) || expr_calls_name(b, name),
+        Expr::Neg(a) | Expr::Not(a) | Expr::Field(a, _) => expr_calls_name(a, name),
+        Expr::List(a) => a.iter().any(|x| expr_calls_name(x, name)),
+        Expr::Lambda(_, b) | Expr::NamedLambda(_, _, b) => b.iter().any(|st| stmt_calls_name(st, name)),
+        _ => false,
+    }
+}
+fn stmt_calls_name(st: &Stmt, name: &str) -> bool {
+    match st {
+        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => expr_calls_name(e, name),
+        Stmt::If(c, t, e) => expr_calls_name(c, name) || t.iter().any(|s| stmt_calls_name(s, name)) || e.iter().any(|s| stmt_calls_name(s, name)),
+        Stmt::While(c, b) | Stmt::ForEach(_, c, b) => expr_calls_name(c, name) || b.iter().any(|s| stmt_calls_name(s, name)),
+        Stmt::Block(b) => b.iter().any(|s| stmt_calls_name(s, name)),
+        Stmt::FieldAssign(a, _, v) => expr_calls_name(a, name) || expr_calls_name(v, name),
+        Stmt::IndexAssign(a, i, v) => expr_calls_name(a, name) || expr_calls_name(i, name) || expr_calls_name(v, name),
+        _ => false,
+    }
+}
+
+/// Rename every free `Expr::Var(old)` in `e` to `new` (used when turning a local recursive
+/// `fun f(...)` binding into a top-level named lambda).
+fn rename_var_expr(e: &mut Expr, old: &str, new: &str) {
+    match e {
+        Expr::Var(v) if v == old => { *v = new.to_string(); }
+        Expr::Bin(_, a, b) | Expr::Index(a, b) => { rename_var_expr(a, old, new); rename_var_expr(b, old, new); }
+        Expr::Neg(a) | Expr::Not(a) | Expr::Field(a, _) => rename_var_expr(a, old, new),
+        Expr::Call(nm, a) => {
+            if nm == old { *nm = new.to_string(); }
+            for x in a { rename_var_expr(x, old, new); }
+        }
+        Expr::List(a) => for x in a { rename_var_expr(x, old, new); },
+        Expr::Method(r, _, a) => { rename_var_expr(r, old, new); for x in a { rename_var_expr(x, old, new); } }
+        Expr::Record(fs) => for (_, v) in fs { rename_var_expr(v, old, new); },
+        Expr::Lambda(_, b) | Expr::NamedLambda(_, _, b) => for st in b { rename_var_stmt(st, old, new); },
+        _ => {}
+    }
+}
+fn rename_var_stmt(st: &mut Stmt, old: &str, new: &str) {
+    match st {
+        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => rename_var_expr(e, old, new),
+        Stmt::If(c, t, e) => { rename_var_expr(c, old, new); for s in t { rename_var_stmt(s, old, new); } for s in e { rename_var_stmt(s, old, new); } }
+        Stmt::While(c, b) | Stmt::ForEach(_, c, b) => { rename_var_expr(c, old, new); for s in b { rename_var_stmt(s, old, new); } }
+        Stmt::Block(b) => for s in b { rename_var_stmt(s, old, new); },
+        Stmt::FieldAssign(a, _, v) => { rename_var_expr(a, old, new); rename_var_expr(v, old, new); }
+        Stmt::IndexAssign(a, i, v) => { rename_var_expr(a, old, new); rename_var_expr(i, old, new); rename_var_expr(v, old, new); }
+        _ => {}
+    }
+}
+
 fn lift_lambdas_in_stmts(stmts: &mut Vec<Stmt>, lifted: &mut Vec<Func>, counter: &mut usize, changed: &mut bool, scope: &alloc::collections::BTreeSet<String>) {
     for s in stmts.iter_mut() {
+        // Kotlin local recursive function `fun fact(n: Int): Int = ... fact(n - 1)`:
+        // the parser models it as `Let(name, Lambda(...))`; when the body calls `name` and has no
+        // other free variables, lift it as a top-level named lambda (recursion resolves globally).
+        if let Stmt::Let(n, _, e) = s {
+            if let Expr::Lambda(ps, body) = e {
+                let mut used = alloc::collections::BTreeSet::new();
+                for st in body.iter() { collect_used(st, &mut used); }
+                // Recursive calls appear as `Expr::Call(n, ...)` (not a Var): detect them directly.
+                for st in body.iter() { if stmt_calls_name(st, n) { used.insert(n.clone()); } }
+                let mut bound: alloc::collections::BTreeSet<String> = ps.iter().cloned().collect();
+                collect_bound(body, &mut bound);
+                let mut free_other = false;
+                for u in used.iter() { if u != n && !bound.contains(u) { free_other = true; } }
+                if used.contains(n) && !free_other {
+                    let lname = alloc::format!("__localfn_{}_{}", *counter, n);
+                    *counter += 1;
+                    let mut body2 = body.clone();
+                    for st in body2.iter_mut() { rename_var_stmt(st, n, &lname); }
+                    *e = Expr::NamedLambda(lname, ps.clone(), body2);
+                    *changed = true;
+                }
+            }
+        }
         match s {
             Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => lift_lambdas_in_expr(e, lifted, counter, changed, scope),
             Stmt::IndexAssign(a, i, v) => { lift_lambdas_in_expr(a, lifted, counter, changed, scope); lift_lambdas_in_expr(i, lifted, counter, changed, scope); lift_lambdas_in_expr(v, lifted, counter, changed, scope); }
