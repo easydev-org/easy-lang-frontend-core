@@ -3577,6 +3577,41 @@ fn lift_lambdas_in_expr(e: &mut Expr, lifted: &mut Vec<Func>, counter: &mut usiz
         },
         Expr::Method(r, m, a) => {
             lift_lambdas_in_expr(r, lifted, counter, changed, scope);
+            // Kotlin `regex.replace(s) { it.value / it.groupValues / it.groups[i] / it.range }`:
+            // the lambda parameter is a MatchResult; wrap its uses as `__match_id(param)` so
+            // the match-field / group-index emitters recognise it after the lambda is lifted.
+            if matches!(m.as_str(), "replace" | "replaceFirst") && a.len() == 2 {
+                if let Expr::Lambda(ps, body) = &mut a[1] {
+                    if let Some(p) = ps.first().cloned() {
+                        fn rw_e(e: &mut Expr, p: &str) {
+                            match e {
+                                Expr::Field(base, f) if matches!(&**base, Expr::Var(v) if v == p)
+                                    && matches!(f.as_str(), "value" | "groupValues" | "groups" | "start" | "end" | "range") => {
+                                    let old = core::mem::replace(base.as_mut(), Expr::Int(0));
+                                    *base.as_mut() = Expr::Call(String::from("__match_id"), alloc::vec![old]);
+                                }
+                                Expr::Bin(_, x, y) => { rw_e(x, p); rw_e(y, p); }
+                                Expr::Neg(x) | Expr::Not(x) => rw_e(x, p),
+                                Expr::Call(_, xs) | Expr::List(xs) => for x in xs { rw_e(x, p); },
+                                Expr::Method(rr, _, xs) => { rw_e(rr, p); for x in xs { rw_e(x, p); } }
+                                Expr::Index(x, y) => { rw_e(x, p); rw_e(y, p); }
+                                Expr::Field(x, _) => rw_e(x, p),
+                                _ => {}
+                            }
+                        }
+                        fn rw_s(st: &mut Stmt, p: &str) {
+                            match st {
+                                Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => rw_e(e, p),
+                                Stmt::If(c, t, e) => { rw_e(c, p); for x in t { rw_s(x, p); } for x in e { rw_s(x, p); } }
+                                Stmt::While(c, b) | Stmt::ForEach(_, c, b) => { rw_e(c, p); for x in b { rw_s(x, p); } }
+                                Stmt::Block(b) => for x in b { rw_s(x, p); },
+                                _ => {}
+                            }
+                        }
+                        for st in body.iter_mut() { rw_s(st, &p); }
+                    }
+                }
+            }
             // Kotlin `regex.findAll(s).map { it.value }`: the lambda parameter is a MatchResult;
             // rewrite `it.value` to a call `__match_value(it)` and `it.groupValues` to
             // `__match_group_values(it)` so the lifted body emits the group access.
@@ -10281,11 +10316,47 @@ fn emit_regex_replace_lambda(
             let pre = bb.coll_op_ty(CollOp::Slice, &[recv, p, hit_abs], Ty::Str);
             let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
             let cur1 = bb.bin(BO::Add, cur, pre);
-            // The transform receives `[match, group0]` so pair-field `it.value` (index 1) yields the
-            // matched text (and `it.first` the raw match object).
-            let g0 = bb.builtin(B::RegexMatchGroup, &[m, z0], Ty::Unit);
-            let payload = bb.coll_op(CollOp::NewList, &[m, g0]);
-            let repl = bb.call_ind(f, payload);
+            // The transform receives the MatchResult with absolute start/end offsets (the
+            // match was found in the remaining slice, so shift by `p`). Layout:
+            // [group0..groupN, start, end, ngroups, names].
+            let c2 = bb.const_i64(2);
+            let ng = bb.builtin(B::RegexMatchField, &[m, c2], Ty::I64);
+            let c1b = bb.const_i64(1);
+            let ngrp = bb.bin(BO::Add, ng, c1b);
+            let ml = bb.coll_op(CollOp::Len, &[m]);
+            let nidx = bb.bin(BO::Sub, ml, c1b);
+            let names = bb.coll_op(CollOp::ListGet, &[m, nidx]);
+            let payload0 = bb.coll_op(CollOp::NewList, &[]);
+            let pn = alloc::format!("__rrl_m_{}", bb.block_count());
+            bb.define(&pn, payload0);
+            bb.define("__rrl_mi", z0);
+            let pnc = pn.clone();
+            bb.while_loop(
+                |bb2| { let i = bb2.load("__rrl_mi").map_err(|e| alloc::format!("{}", e))?; Ok(bb2.bin(BO::Lt, i, ngrp)) },
+                |bb2| {
+                    let i = bb2.load("__rrl_mi").map_err(|e| alloc::format!("{}", e))?;
+                    let g = bb2.builtin(B::RegexMatchGroup, &[m, i], Ty::Unit);
+                    let cur = bb2.load(&pnc).map_err(|e| alloc::format!("{}", e))?;
+                    let nx = bb2.builtin(B::Append, &[cur, g], Ty::Unit);
+                    bb2.define(&pnc, nx);
+                    let o = bb2.const_i64(1);
+                    let i1 = bb2.bin(BO::Add, i, o);
+                    bb2.define("__rrl_mi", i1);
+                    Ok(())
+                },
+            ).map_err(|e| alloc::format!("{}", e))?;
+            let cur = bb.load(&pn).map_err(|e| alloc::format!("{}", e))?;
+            let ab_st = bb.bin(BO::Add, p, st);
+            let ab_en = bb.bin(BO::Add, p, en);
+            let c1c = bb.const_i64(1);
+            let with_st = bb.builtin(B::Append, &[cur, ab_st], Ty::Unit);
+            let with_en = bb.builtin(B::Append, &[with_st, ab_en], Ty::Unit);
+            let with_ng = bb.builtin(B::Append, &[with_en, ng], Ty::Unit);
+            let with_nm = bb.builtin(B::Append, &[with_ng, names], Ty::Unit);
+            let _ = c1c;
+            // The lift-time rewrite marks the lambda parameter so `it.value` / `it.groupValues`
+            // / `it.groups[i]` / `it.range` read the match.
+            let repl = bb.call_ind(f, with_nm);
             // The transform's result may be a non-string (e.g. an int when `.toString()` was
             // elided on a numeric receiver): stringify before concatenating.
             let repl_s = bb.builtin(B::Str, &[repl], Ty::Str);
@@ -25695,6 +25766,7 @@ fn is_kt_match_expr(em: &Emitter, e: &Expr) -> bool {
             || ((m == "find" || m == "findAll")
                 && (is_kt_regex(em, r) || a.first().map(|x| is_kt_regex(em, x)).unwrap_or(false))),
         Expr::Var(v) => em.kt_match_vars.borrow().contains(v),
+        Expr::Call(n, _) if n == "__match_id" => true,
         _ => false,
     }
 }
@@ -35409,6 +35481,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     return Ok(b.call(fi, &eav, rt));
                 }
             }
+            // Kotlin MatchResult identity marker injected into regex-replace lambdas.
+            if name == "__match_id" && args.len() == 1 {
+                return emit_expr(em, b, &args[0]);
+            }
             // Kotlin MatchResult helpers injected by the findAll lambda rewrite.
             if name == "__match_value" && args.len() == 1 {
                 let rv = emit_expr(em, b, &args[0])?;
@@ -35455,6 +35531,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                             Expr::Method(r, m, a) => matches!(m.as_str(), "matchEntire" | "matchAt")
                                 || ((m == "find" || m == "findAll") && (is_kt_regex(em, r) || a.first().map(|x| is_kt_regex(em, x)).unwrap_or(false))),
                             Expr::Var(v) => em.kt_match_vars.borrow().contains(v),
+                            Expr::Call(n, _) if n == "__match_id" => true,
                             _ => false,
                         }
                     };
