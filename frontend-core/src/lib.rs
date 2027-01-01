@@ -35338,6 +35338,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let one = b.const_i64(1);
                 return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &[one, r]));
             }
+            // Kotlin `Char(code)` constructor: a Char is a code point int in this model.
+            if em.kotlin && name == "Char" && args.len() == 1 && !em.fns.contains_key("Char") {
+                return emit_expr(em, b, &args[0]);
+            }
             // Kotlin `Result.success(v)` / `Result.failure(e)`.
             if em.kotlin && (name == "Result.success" || name == "__Result_success") && args.len() == 1 {
                 let v = emit_expr(em, b, &args[0])?;
