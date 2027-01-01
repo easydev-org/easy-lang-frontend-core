@@ -3591,9 +3591,12 @@ fn lift_lambdas_in_expr(e: &mut Expr, lifted: &mut Vec<Func>, counter: &mut usiz
         Expr::Call(n, a) => {
             if matches!(n.as_str(), "__scope_inline" | "__scope_inline_apply" | "buildString" | "buildList" | "buildMap" | "buildSet") {
                 // Emitted inline (the block lambda itself is not lifted), but nested lambdas in
-                // the receiver and in the block body still need lifting.
+                // the receiver and in the block body still need lifting. The block lambda is the
+                // second argument for scope calls (`__scope_inline(recv, block)`) and the first
+                // for builders (`buildString(block)` / `buildList(block)` / ...).
+                let block_idx = if matches!(n.as_str(), "__scope_inline" | "__scope_inline_apply") { 1usize } else { 0usize };
                 for (k, x) in a.iter_mut().enumerate() {
-                    if k == 1 && matches!(x, Expr::Lambda(..)) {
+                    if k == block_idx && matches!(x, Expr::Lambda(..)) {
                         if let Expr::Lambda(_, body) = x { lift_lambdas_in_stmts(body, lifted, counter, changed, scope); }
                     } else {
                         lift_lambdas_in_expr(x, lifted, counter, changed, scope);
@@ -6540,7 +6543,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             "mapOf" | "mutableMapOf" | "hashMapOf" | "linkedMapOf" | "__new_Map" | "__typed_map" => RecvKind::Dict,
             "setOf" | "mutableSetOf" | "hashSetOf" | "linkedSetOf" | "Pair" | "Triple" | "List" | "MutableList" | "buildList" | "buildSet" => RecvKind::List,
             "buildMap" => RecvKind::Dict,
-            "buildString" => RecvKind::StrBuilder,
+            "buildString" => RecvKind::Str,
             "__typed_set" | "__typed_list" | "__range" | "__range_step" | "__down_to" | "__until" => RecvKind::List,
             "__mirror_members" | "__mirror_instance_members" | "keys" | "Keys" => RecvKind::Dict,
             "__mirror_class_symbol" | "__mirror_get_name" | "Symbol" | "__symbol_lit" => RecvKind::Str,
@@ -34732,7 +34735,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         match e {
                             Expr::Call(n, a) => {
                                 for x in a.iter_mut() { rewrite(x); }
-                                if n == "append" {
+                                if n == "append" || n == "appendLine" {
                                     let old = core::mem::replace(e, Expr::Int(0));
                                     if let Expr::Call(nm, a) = old {
                                         *e = Expr::Method(Box::new(Expr::Var(String::from("__bstr_sb"))), nm, a);
