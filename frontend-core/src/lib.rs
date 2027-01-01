@@ -6506,6 +6506,8 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
         // `filter`/`filterNot` follow the receiver: a map filter stays a map, a flow/list
         // filter stays as before (Unknown/List).
         Expr::Method(r, m, _) if matches!(m.as_str(), "filter" | "filterNot") && matches!(recv_kind_of(em, r), RecvKind::Dict) => RecvKind::Dict,
+        // Kotlin `String.filter { }` / `filterNot { }` return a String (chained `.lowercase()` etc.).
+        Expr::Method(r, m, _) if matches!(m.as_str(), "filter" | "filterNot") && matches!(recv_kind_of(em, r), RecvKind::Str) => RecvKind::Str,
         Expr::Method(r, m, _) if matches!(m.as_str(), "maxByOrNull" | "minByOrNull" | "maxBy" | "minBy") && matches!(recv_kind_of(em, r), RecvKind::Dict) => RecvKind::List,
         Expr::Method(_, m, _) if matches!(m.as_str(), "maxByOrNull" | "minByOrNull" | "maxBy" | "minBy" | "maxOf" | "minOf" | "maxOfOrNull" | "minOfOrNull") => RecvKind::Unknown,
         // `reversed()` / `asReversed()` on a String returns a String; on a list it returns a list.
