@@ -20897,12 +20897,14 @@ fn emit_foreach(em: &Emitter, b: &mut FnBuilder, var: &str, coll: &Expr, body: &
             let iv = bb.load(&idxc2).map_err(|e| alloc::format!("{}", e))?;
             let elem = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[list, iv]);
             bb.define(&var_s, elem);
+            // Advance the index BEFORE the body runs: a labeled `continue@outer` from a nested
+            // loop jumps straight back to this loop's head, which must already carry the next
+            // index (Kotlin continue-on-foreach = advance to the next element).
+            let nxt = bb.bin(BinOp::Add, iv, one);
+            bb.define(&idxc2, nxt);
             let cz = bb.const_i64(0);
             bb.define(&contn, cz);
             emit_block(em, bb, &body_c)?;
-            let i2 = bb.load(&idxc2).map_err(|e| alloc::format!("{}", e))?;
-            let nxt = bb.bin(BinOp::Add, i2, one);
-            bb.define(&idxc2, nxt);
             Ok(())
         },
     ).map_err(|e| alloc::format!("{}", e))

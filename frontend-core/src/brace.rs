@@ -3159,6 +3159,14 @@ impl P {
                 let inner = self.parse_stmt()?;
                 return Ok(Stmt::Labeled(lbl, Box::new(inner)));
             }
+            // Kotlin labeled loop `outer@ for (...) { ... }`.
+            if self.syn.kotlin && matches!(self.peek_n(1), Tk::Op("@"))
+                && matches!(self.peek_n(2), Tk::Id(w) if matches!(w.as_str(), "for" | "while" | "do"))
+            {
+                self.i += 2;
+                let inner = self.parse_stmt()?;
+                return Ok(Stmt::Labeled(lbl, Box::new(inner)));
+            }
         }
 
         // declaration: <decl_keyword> name = expr;   OR  <decl_keyword> name  (uninit)
@@ -3732,12 +3740,15 @@ impl P {
         }
         if self.at_kw("break") {
             self.i += 1;
+            // Kotlin labeled break `break@outer`; Java `break outer`.
+            if self.syn.kotlin && self.at_op("@") { self.i += 1; }
             let lbl = if let Tk::Id(n) = self.peek().clone() { self.i += 1; Some(n) } else { None };
             self.end_stmt()?;
             return Ok(match lbl { Some(n) => Stmt::BreakLabel(n), None => Stmt::Break });
         }
         if self.at_kw("continue") {
             self.i += 1;
+            if self.syn.kotlin && self.at_op("@") { self.i += 1; }
             let lbl = if let Tk::Id(n) = self.peek().clone() { self.i += 1; Some(n) } else { None };
             self.end_stmt()?;
             return Ok(match lbl { Some(n) => Stmt::ContinueLabel(n), None => Stmt::Continue });
