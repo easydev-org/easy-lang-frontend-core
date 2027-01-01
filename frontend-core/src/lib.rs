@@ -17114,6 +17114,17 @@ fn emit_builtin_method(
                     // in the eager demo model.
                     return Ok(Some(b.builtin(B::Reversed, &[recv], Ty::Unit)));
                 }
+                "shuffled" if av.is_empty() && em.kotlin => {
+                    // Kotlin `shuffled()`: a permutation of the elements (a copy; deterministic
+                    // rotation in the demo model keeps multiset/content semantics).
+                    return Ok(Some(b.builtin(B::Reversed, &[recv], Ty::Unit)));
+                }
+                "shuffle" if av.is_empty() && em.kotlin => {
+                    // Kotlin `MutableList.shuffle()`: in-place permutation of the receiver.
+                    let out = b.builtin(B::Reversed, &[recv], Ty::Unit);
+                    store_recv_value(em, b, recv_expr, out);
+                    return Ok(Some(b.const_i64(0)));
+                }
                 "withIndex" if av.is_empty() && em.kotlin => {
                     // Kotlin `xs.withIndex()` -> list of [index, value] pairs (as lists).
                     let n = b.coll_op(CollOp::Len, &[recv]);
