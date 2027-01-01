@@ -10707,9 +10707,15 @@ fn emit_builtin_method(
                     return Ok(None);
                 }
                 "size" | "Size" | "length" | "Length" | "len" => return Ok(Some(b.coll_op(CollOp::Len, &[recv]))),
-                "compareTo" | "compareToIgnoreCase" if av.len() == 1 => {
-                    // Java `String.compareTo(other)` / `compareToIgnoreCase`: -1 / 0 / 1.
-                    let (l, r) = if name == "compareToIgnoreCase" {
+                "compareTo" | "compareToIgnoreCase" if av.len() == 1 || (av.len() == 2 && em.kotlin) => {
+                    // Java `String.compareTo(other)` / `compareToIgnoreCase` / Kotlin
+                    // `compareTo(other, ignoreCase = true)`: -1 / 0 / 1 (case-insensitive when
+                    // ignoreCase is true, positional or named).
+                    let ignore = name == "compareToIgnoreCase"
+                        || (av.len() == 2 && (matches!(margs.get(1), Some(Expr::Bool(true)))
+                            || matches!(margs.get(1), Some(Expr::Var(v)) if v == "true")
+                            || margs.iter().any(|a| matches!(a, Expr::Call(n, aa) if n == "__named" && aa.len() == 2 && matches!(&aa[0], Expr::Str(k) if k == "ignoreCase") && (matches!(&aa[1], Expr::Bool(true)) || matches!(&aa[1], Expr::Var(v) if v == "true"))))));
+                    let (l, r) = if ignore {
                         (b.builtin(B::Lower, &[recv], Ty::Str), b.builtin(B::Lower, &[av[0]], Ty::Str))
                     } else { (recv, av[0]) };
                     let z = b.const_i64(0);
