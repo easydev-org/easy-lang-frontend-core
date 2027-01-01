@@ -10589,11 +10589,26 @@ fn emit_builtin_method(
                     }
                     return Ok(Some(b.builtin(B::ToDouble, &[recv], Ty::F64)));
                 }
-                "toBoolean" | "toBooleanStrict" if em.kotlin && av.is_empty() => {
+                "toBoolean" if em.kotlin && av.is_empty() => {
                     // Kotlin `"true".toBoolean()` (case-insensitive) -> true, else false.
                     let l = b.builtin(B::Lower, &[recv], Ty::Str);
                     let t = b.const_str("true");
                     return Ok(Some(b.bin(BO::Eq, l, t)));
+                }
+                "toBooleanStrict" if em.kotlin && av.is_empty() => {
+                    // Kotlin `"true".toBooleanStrict()`: strictly case-sensitive (true only for "true").
+                    let t = b.const_str("true");
+                    return Ok(Some(b.bin(BO::Eq, recv, t)));
+                }
+                "toBooleanStrictOrNull" if em.kotlin && av.is_empty() => {
+                    // Kotlin `"true".toBooleanStrictOrNull()`: 1 for "true", 0 (null) otherwise
+                    // (strictly case-sensitive).
+                    let t = b.const_str("true");
+                    let is_t = b.bin(BO::Eq, recv, t);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let tt = b.bin(BO::Ne, one, z);
+                    return Ok(Some(b.if_else_value(is_t, |_| Ok(tt), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?));
                 }
                 "decapitalize" if em.kotlin && av.is_empty() => {
                     // Kotlin `decapitalize()`: lowercase the first char, keep the rest.
