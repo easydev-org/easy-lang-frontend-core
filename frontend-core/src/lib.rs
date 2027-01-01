@@ -32868,6 +32868,34 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let fv = emit_expr(em, b, &args[0])?;
                 return Ok(b.apply(fv, &[]));
             }
+            // Kotlin `require(cond) { msg }` / `check(cond) { msg }` / `error(msg)`:
+            // throw IllegalArgumentException / IllegalStateException / IllegalStateException when
+            // the condition fails (result is the unit value 0).
+            if em.kotlin && matches!(name, "require" | "check" | "error") && !em.fns.contains_key(name) {
+                let pos: Vec<&Expr> = args.iter().filter(|a| !matches!(a, Expr::Call(n, _) if n == "__named")).collect();
+                let z = b.const_i64(0);
+                let throw_exc = |em2: &Emitter, b2: &mut FnBuilder, tag_name: &str, msg_e: Option<&Expr>| -> Result<u32, String> {
+                    let tag = b2.const_str(tag_name);
+                    if let Some(me) = msg_e {
+                        let msgv = emit_expr(em2, b2, me)?;
+                        let msg_s = b2.builtin(easy_lang_ir::B::Str, &[msgv], Ty::Str);
+                        b2.throw_tagged(msg_s, tag).map_err(|e| alloc::format!("{}", e))?;
+                    } else {
+                        b2.throw_tagged(z, tag).map_err(|e| alloc::format!("{}", e))?;
+                    }
+                    Ok(z)
+                };
+                if name == "error" {
+                    return throw_exc(em, b, "IllegalStateException", pos.first().copied());
+                }
+                let cond_e: Expr = match pos.first() { Some(e) => (*e).clone(), None => Expr::Bool(true) };
+                let cv = emit_expr(em, b, &cond_e)?;
+                let zz = b.const_i64(0);
+                let ok = b.bin(BinOp::Ne, cv, zz);
+                let e_name = if name == "require" { "IllegalArgumentException" } else { "IllegalStateException" };
+                let msg_e = pos.get(1).copied();
+                return b.if_else_value(ok, |_| Ok(z), |bb| throw_exc(em, bb, e_name, msg_e).map_err(|e| SsaError::Msg(e))).map_err(|e| alloc::format!("{}", e));
+            }
             if name == "__null" {
                 return Ok(b.const_i64(0));
             }
