@@ -3589,7 +3589,17 @@ fn lift_lambdas_in_expr(e: &mut Expr, lifted: &mut Vec<Func>, counter: &mut usiz
         Expr::Bin(_, a, b) => { lift_lambdas_in_expr(a, lifted, counter, changed, scope); lift_lambdas_in_expr(b, lifted, counter, changed, scope); }
         Expr::Neg(a) | Expr::Not(a) => lift_lambdas_in_expr(a, lifted, counter, changed, scope),
         Expr::Call(n, a) => {
-            if matches!(n.as_str(), "__scope_inline" | "__scope_inline_apply" | "buildString" | "buildList" | "buildMap" | "buildSet") { /* emitted inline; do not lift */ }
+            if matches!(n.as_str(), "__scope_inline" | "__scope_inline_apply" | "buildString" | "buildList" | "buildMap" | "buildSet") {
+                // Emitted inline (the block lambda itself is not lifted), but nested lambdas in
+                // the receiver and in the block body still need lifting.
+                for (k, x) in a.iter_mut().enumerate() {
+                    if k == 1 && matches!(x, Expr::Lambda(..)) {
+                        if let Expr::Lambda(_, body) = x { lift_lambdas_in_stmts(body, lifted, counter, changed, scope); }
+                    } else {
+                        lift_lambdas_in_expr(x, lifted, counter, changed, scope);
+                    }
+                }
+            }
             else { for x in a { lift_lambdas_in_expr(x, lifted, counter, changed, scope); } }
         },
         Expr::Method(r, m, a) => {
