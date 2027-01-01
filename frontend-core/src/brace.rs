@@ -315,7 +315,11 @@ fn tokenize_with(src: &str, interp: bool, dart_single: bool) -> Result<Vec<Tk>, 
                             i += 1;
                             join!();
                             parts.push(Tk::Id(String::from("str"))); parts.push(Tk::Op("("));
-                            for t in tokenize_with(&inner, interp, dart_single)? { if !matches!(t, Tk::Eof) { parts.push(t); } }
+                            // The embedded expression may itself contain string literals with
+                            // templates (`"${"ab".uppercase()}"`): rewrite them to the string
+                            // concatenation form at token level (the parser then sees plain `+`).
+                            let sub = tokenize_with(&inner, interp, dart_single)?;
+                            for t in sub { if !matches!(t, Tk::Eof) { parts.push(t); } }
                             parts.push(Tk::Op(")"));
                             continue;
                         }
