@@ -5568,11 +5568,47 @@ impl P {
                 Ok(Expr::Call(alloc::format!("__new_{}", cname), Vec::new()))
             }
             Tk::Id(w) if w == "object" && self.syn.kotlin && self.at_op("{") => {
-                // Kotlin anonymous object expression `object { val x = 42 }` -> record literal.
+                // Kotlin anonymous object expression `object { val x = 42; fun f() = x }`:
+                // fields and methods become a synthetic class `__anon_N` instantiated via
+                // `__new___anon_N()` (methods can read fields as implicit `this.x`).
                 self.i += 1;
                 let mut fs: Vec<(String, Expr)> = Vec::new();
+                let mut methods: Vec<Func> = Vec::new();
+                let mut has_method = false;
                 while !self.at_op("}") && !matches!(self.peek(), Tk::Eof) {
-                    while self.at_kw("val") || self.at_kw("var") || self.at_kw("private") || self.at_kw("public") { self.i += 1; }
+                    if self.at_op(";") { self.i += 1; continue; }
+                    while self.at_kw("private") || self.at_kw("public") || self.at_kw("override") || self.at_kw("open") { self.i += 1; }
+                    if self.at_kw("fun") {
+                        has_method = true;
+                        self.i += 1;
+                        let mname = self.ident()?;
+                        let (params, ret) = self.parse_sig()?;
+                        let mut body = Vec::new();
+                        if self.at_op("=") { self.i += 1; let e = self.expr()?; self.end_stmt()?; body = alloc::vec![Stmt::Return(e)]; }
+                        else if self.at_op("{") { self.i += 1; body = self.parse_block_body()?; }
+                        // Infer a simple return type for expression bodies (`fun hi() = "hi"`,
+                        // `fun greet() = "hi " + name`): any returned Str-typed expression or
+                        // string concatenation yields Str.
+                        let ret = if ret != Ty::Unit { ret } else {
+                            fn ret_is_str(e: &Expr, str_params: &[String]) -> bool {
+                                match e {
+                                    Expr::Str(_) => true,
+                                    Expr::Var(v) => str_params.iter().any(|p| p == v),
+                                    Expr::Bin(BinOp::Add, a, b) => ret_is_str(a, str_params) || ret_is_str(b, str_params),
+                                    Expr::Method(_, m, _) if matches!(m.as_str(), "uppercase" | "lowercase" | "toString" | "trim" | "reversed" | "substring" | "replace" | "repeat") => true,
+                                    _ => false,
+                                }
+                            }
+                            let sp: Vec<String> = params.iter().filter(|(_, t)| *t == Ty::Str).map(|(n, _)| n.clone()).collect();
+                            match body.first() {
+                                Some(Stmt::Return(e)) if ret_is_str(e, &sp) => Ty::Str,
+                                _ => Ty::I64,
+                            }
+                        };
+                        methods.push(Func { name: mname, tparams: Vec::new(), params, ret, body, is_static: false, is_export: false, defaults: Vec::new() });
+                        continue;
+                    }
+                    while self.at_kw("val") || self.at_kw("var") { self.i += 1; }
                     if self.at_op("}") { break; }
                     let n = self.ident()?;
                     if self.at_op(":") { self.i += 1; let _ = self.ty()?; }
@@ -5581,7 +5617,55 @@ impl P {
                     if self.at_op(";") { self.i += 1; }
                 }
                 self.eat_op("}")?;
-                Ok(Expr::Record(fs))
+                if !has_method {
+                    return Ok(Expr::Record(fs));
+                }
+                let cname = alloc::format!("__anon_{}", self.pending_structs.len());
+                let fields: Vec<(String, Ty)> = fs.iter().map(|(n, _)| (n.clone(), Ty::I64)).collect();
+                // Rewrite bare field references in methods to `this.field`.
+                fn rw_obj_e(e: &mut Expr, fnames: &[String]) {
+                    match e {
+                        Expr::Var(n) if fnames.iter().any(|f| f == n) => {
+                            *e = Expr::Field(Box::new(Expr::Var(String::from("this"))), n.clone());
+                        }
+                        Expr::Bin(_, a, b) => { rw_obj_e(a, fnames); rw_obj_e(b, fnames); }
+                        Expr::Neg(a) | Expr::Not(a) => rw_obj_e(a, fnames),
+                        Expr::Call(_, a) | Expr::List(a) => for x in a { rw_obj_e(x, fnames); },
+                        Expr::Method(r, _, a) => { rw_obj_e(r, fnames); for x in a { rw_obj_e(x, fnames); } }
+                        Expr::Index(a, b) => { rw_obj_e(a, fnames); rw_obj_e(b, fnames); }
+                        Expr::Field(a, _) => rw_obj_e(a, fnames),
+                        _ => {}
+                    }
+                }
+                fn rw_obj_s(st: &mut Stmt, fnames: &[String]) {
+                    match st {
+                        Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => rw_obj_e(e, fnames),
+                        Stmt::If(c, t, e) => { rw_obj_e(c, fnames); for x in t { rw_obj_s(x, fnames); } for x in e { rw_obj_s(x, fnames); } }
+                        Stmt::While(c, b) | Stmt::ForEach(_, c, b) => { rw_obj_e(c, fnames); for x in b { rw_obj_s(x, fnames); } }
+                        Stmt::Block(b) => for x in b { rw_obj_s(x, fnames); },
+                        _ => {}
+                    }
+                }
+                let fnames: Vec<String> = fs.iter().map(|(n, _)| n.clone()).collect();
+                for m in methods.iter_mut() {
+                    let bound: alloc::collections::BTreeSet<String> = m.params.iter().map(|(p, _)| p.clone()).collect();
+                    for st in m.body.iter_mut() {
+                        // Only rewrite names not shadowed by parameters.
+                        let mut tmp = alloc::vec![st.clone()];
+                        rw_obj_s(&mut tmp[0], &fnames);
+                        // Skip if a parameter shadows a field name (rare).
+                        if bound.iter().any(|p| fnames.contains(p)) { break; }
+                        *st = tmp.pop().unwrap();
+                    }
+                }
+                let mut finit: Vec<Stmt> = Vec::new();
+                for (n, v) in &fs {
+                    finit.push(Stmt::FieldAssign(Expr::Var(String::from("this")), n.clone(), v.clone()));
+                }
+                let mut all_methods = alloc::vec![Func { name: String::from("__ctor"), tparams: Vec::new(), params: Vec::new(), ret: Ty::Unit, body: finit.clone(), is_static: false, is_export: false, defaults: Vec::new() }];
+                all_methods.extend(methods);
+                self.pending_structs.push(StructDecl { name: cname.clone(), tparams: Vec::new(), base: None, ifaces: Vec::new(), fields, methods: all_methods });
+                Ok(Expr::Call(alloc::format!("__new_{}", cname), Vec::new()))
             }
             Tk::Id(w) if w == "function" && (self.at_op("(") || matches!(self.peek(), Tk::Id(_))) => {
                 // JS function expression `function(a) { return a; }` -> lambda. A *named* function

@@ -39101,6 +39101,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 // Numeric extension methods on numbers (non-collection, non-string receivers).
                 if !matches!(recv_kind_of(em, recv), RecvKind::List | RecvKind::Dict | RecvKind::Str) && !expr_is_str(em, recv)
                     && !matches!(&**recv, Expr::Str(_) | Expr::List(_) | Expr::Dict(_))
+                    && receiver_class_of(em, recv).is_none()
                 {
                     match mname.as_str() {
                         "roundToInt" | "roundToLong" if margs.is_empty() => {
