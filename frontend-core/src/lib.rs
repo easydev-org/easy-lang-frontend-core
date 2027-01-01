@@ -26876,6 +26876,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let a = emit_expr(em, b, &args[0])?;
                 return Ok(b.builtin(easy_lang_ir::B::Abs, &[a], Ty::I64));
             }
+            if matches!(name, "Integer.parseInt" | "Long.parseLong" | "Integer.valueOf") && args.len() == 2 && em.kotlin {
+                // Kotlin `Integer.parseInt(s, radix)` / `Long.parseLong(s, radix)`.
+                let a = emit_expr(em, b, &args[0])?;
+                let r = emit_expr(em, b, &args[1])?;
+                return Ok(b.builtin(easy_lang_ir::B::StrParseRadix, &[a, r], Ty::I64));
+            }
             if (name == "Integer.parseInt" || name == "Long.parseLong" || name == "int.Parse" || name == "Int32.Parse") && args.len() == 1 {
                 let a = emit_expr(em, b, &args[0])?;
                 if em.host_jvm {
