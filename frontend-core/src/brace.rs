@@ -5783,7 +5783,24 @@ impl P {
                             let mut body = Vec::new();
                             if self.at_op("=") { self.i += 1; let e = self.expr()?; self.end_stmt()?; body = alloc::vec![Stmt::Return(e)]; }
                             else if self.at_op("{") { self.i += 1; body = self.parse_block_body()?; }
-                            methods.push(Func { name: mname, tparams: Vec::new(), params, ret: if ret == Ty::Unit { Ty::I64 } else { ret }, body, is_static: false, is_export: false, defaults: Vec::new() });
+                            // Infer a string return type for expression bodies (`override fun greet() = "hey"`)
+                            let ret = if ret != Ty::Unit { ret } else {
+                                fn ret_is_str_e(e: &Expr, str_params: &[String]) -> bool {
+                                    match e {
+                                        Expr::Str(_) => true,
+                                        Expr::Var(v) => str_params.iter().any(|p| p == v),
+                                        Expr::Bin(BinOp::Add, a, b) => ret_is_str_e(a, str_params) || ret_is_str_e(b, str_params),
+                                        Expr::Method(_, m, _) if matches!(m.as_str(), "uppercase" | "lowercase" | "toString" | "trim" | "reversed" | "substring" | "capitalize" | "joinToString" | "repeat") => true,
+                                        _ => false,
+                                    }
+                                }
+                                let sp: Vec<String> = params.iter().filter(|(_, t)| *t == Ty::Str).map(|(n, _)| n.clone()).collect();
+                                match body.first() {
+                                    Some(Stmt::Return(e)) if ret_is_str_e(e, &sp) => Ty::Str,
+                                    _ => Ty::I64,
+                                }
+                            };
+                            methods.push(Func { name: mname, tparams: Vec::new(), params, ret, body, is_static: false, is_export: false, defaults: Vec::new() });
                             continue;
                         }
                         if self.at_kw("val") || self.at_kw("var") {
@@ -5891,6 +5908,19 @@ impl P {
                             rw_obj_e(e, fnames);
                             let val = core::mem::replace(e, Expr::Int(0));
                             *st = Stmt::FieldAssign(Expr::Var(String::from("this")), n.clone(), val);
+                        }
+                        // `n++` / `++n` on an object field: parsed as `__post_incdec(Str("n"), new)`;
+                        // rewrite to `this.n = new` (statement position).
+                        Stmt::ExprStmt(Expr::Call(cn, args)) if matches!(cn.as_str(), "__post_incdec" | "__pre_incdec" | "__post_incdec_field" | "__pre_incdec_field") && args.len() == 2 => {
+                            if let Expr::Str(f) = &args[0] {
+                                if fnames.iter().any(|x| x == f) {
+                                    let mut val = args[1].clone();
+                                    rw_obj_e(&mut val, fnames);
+                                    *st = Stmt::FieldAssign(Expr::Var(String::from("this")), f.clone(), val);
+                                    return;
+                                }
+                            }
+                            rw_obj_e(&mut args[0].clone(), fnames);
                         }
                         Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => rw_obj_e(e, fnames),
                         Stmt::If(c, t, e) => { rw_obj_e(c, fnames); for x in t { rw_obj_s(x, fnames); } for x in e { rw_obj_s(x, fnames); } }
