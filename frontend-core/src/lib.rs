@@ -26518,6 +26518,18 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let cat1 = b.coll_op(easy_lang_ir::CollOp::Concat, &[lv, one]);
                 return b.if_else_value(is_l, |_| Ok(cat), |_| Ok(cat1)).map_err(|e| alloc::format!("{}", e));
             }
+            // Kotlin `elem + list`: prepend the element (or concatenate when the left is a list).
+            if em.kotlin && *op == BinOp::Add && matches!(recv_kind_of(em, r), RecvKind::List) && !matches!(recv_kind_of(em, l), RecvKind::List | RecvKind::Str) && !scalar_accessor(r) {
+                let lv = emit_expr(em, b, l)?;
+                let rv = emit_expr(em, b, r)?;
+                let tk = b.builtin(easy_lang_ir::B::TypeOf, &[lv], Ty::Str);
+                let lk = b.const_str("list");
+                let is_l = b.bin(BinOp::Eq, tk, lk);
+                let cat = b.coll_op(easy_lang_ir::CollOp::Concat, &[lv, rv]);
+                let one = b.coll_op(easy_lang_ir::CollOp::NewList, &[lv]);
+                let cat1 = b.coll_op(easy_lang_ir::CollOp::Concat, &[one, rv]);
+                return b.if_else_value(is_l, |_| Ok(cat), |_| Ok(cat1)).map_err(|e| alloc::format!("{}", e));
+            }
             if em.kotlin && *op == BinOp::Sub && matches!(recv_kind_of(em, l), RecvKind::List) && !scalar_accessor(l) {
                 let lv = emit_expr(em, b, l)?;
                 let rv = emit_expr(em, b, r)?;
