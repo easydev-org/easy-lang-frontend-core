@@ -3206,6 +3206,20 @@ impl P {
             self.end_stmt()?;
             return Ok(Stmt::Let(n, None, init));
         }
+        // Kotlin local `data class P(val a: Int, val b: String)` inside a function body: hoist
+        // to a top-level struct (primary-constructor form).
+        if self.syn.kotlin && self.at_kw("data") && matches!(self.peek_n(1), Tk::Id(k) if k == "class") {
+            let sd = self.parse_kotlin_data_class()?;
+            self.pending_structs.push(sd);
+            return Ok(Stmt::ExprStmt(Expr::Int(0)));
+        }
+        // Kotlin local `class C(val n: Int) { ... }` (primary constructor) inside a function
+        // body: hoist to a top-level struct.
+        if self.syn.kotlin && self.at_kw("class") && matches!(self.peek_n(1), Tk::Id(_)) && matches!(self.peek_n(2), Tk::Op("(")) {
+            let sd = self.parse_kotlin_data_class()?;
+            self.pending_structs.push(sd);
+            return Ok(Stmt::ExprStmt(Expr::Int(0)));
+        }
         // JS `class P { ... }` declaration inside a function body: hoist to a top-level struct.
         if (self.at_kw("class") || self.at_kw("interface")) && matches!(self.peek_n(1), Tk::Id(_)) {
             let sd = self.parse_class()?;

@@ -21057,6 +21057,17 @@ fn kotlin_exc_base(em: &Emitter, cls: &str) -> Option<String> {
 
 /// Kotlin user exception class: inherit `message`/`__msg` from its constructor message field and
 /// give it the default `Class: message` `toString()` rendering (unless it overrides `toString`).
+/// Store the data class destructuring component list (from its generated `__dtor` method) in
+/// the hidden `__dtorv` field, so lambda-parameter destructuring (`{ q -> val (u, v) = q }`)
+/// can decompose objects whose static class is unknown.
+fn attach_dtor_list(em: &Emitter, b: &mut FnBuilder, obj: u32, cls: &str) -> Result<u32, String> {
+    if !em.kotlin { return Ok(obj); }
+    if let Some(r) = emit_user_method(em, b, cls, "__dtor", obj, &[], &[])? {
+        b.obj_set(obj, "__dtorv", r);
+    }
+    Ok(obj)
+}
+
 fn attach_exception_defaults(em: &Emitter, b: &mut FnBuilder, obj: u32, cls: &str) -> Result<u32, String> {
     if !em.kotlin { return Ok(obj); }
     if kotlin_exc_base(em, cls).is_none() { return Ok(obj); }
@@ -35719,7 +35730,21 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 if matches!(recv_kind_of(em, &args[0]), RecvKind::List) {
                     return emit_expr(em, b, &args[0]);
                 }
-                return Ok(b.const_i64(0));
+                // Unknown static kind (lambda parameter `q -> val (u, v) = q`): decide at runtime —
+                // a list value decomposes as itself; an object reads its component fields.
+                let rv = emit_expr(em, b, &args[0])?;
+                let tk = b.builtin(easy_lang_ir::B::TypeOf, &[rv], Ty::Str);
+                let lk = b.const_str("list");
+                let is_l = b.bin(BinOp::Eq, tk, lk);
+                let dv = b.obj_get(rv, "__dtorv");
+                let dtk = b.builtin(easy_lang_ir::B::TypeOf, &[dv], Ty::Str);
+                let has_dv = b.bin(BinOp::Eq, dtk, lk);
+                let f0 = b.obj_get(rv, "a");
+                let f1 = b.obj_get(rv, "b");
+                let f2 = b.obj_get(rv, "c");
+                let obj_list = b.coll_op(easy_lang_ir::CollOp::NewList, &[f0, f1, f2]);
+                let obj_best = b.if_else_value(has_dv, |_| Ok(dv), |_| Ok(obj_list)).map_err(|e| alloc::format!("{}", e))?;
+                return b.if_else_value(is_l, |_| Ok(rv), |_| Ok(obj_best)).map_err(|e| alloc::format!("{}", e));
             }
             // A generic-class construction that was rewritten to a monomorphized name
             // (`Box<int>(...)` -> `Box__int(...)`) is still a class construction: emit it as
@@ -37915,6 +37940,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     }
                     let obj = if em.kotlin { attach_obj_tostr(em, b, obj, tyname)? } else { obj };
                     let obj = if em.kotlin { attach_exception_defaults(em, b, obj, tyname)? } else { obj };
+                    let obj = if em.kotlin { attach_dtor_list(em, b, obj, tyname)? } else { obj };
                     return Ok(obj);
                 }
                 // A standard exception (`new IllegalArgumentException("msg")`) or another known
@@ -39958,7 +39984,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     for v in emit_ctor_args(em, b, fi, args)? { cav.push(v); }
                     let rt = ret_ty_of(em, fi);
                     b.call(fi, &cav, rt);
-                    if em.kotlin { attach_obj_tostr(em, b, rec, &target)?; attach_exception_defaults(em, b, rec, &target)?; }
+                    if em.kotlin { attach_obj_tostr(em, b, rec, &target)?; attach_exception_defaults(em, b, rec, &target)?; attach_dtor_list(em, b, rec, &target)?; }
                     rec
                 } else {
                     // No constructor: assign positional args to fields in order.
@@ -39971,7 +39997,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                             _ => b.field_set(r, &fnames[i], v),
                         };
                     }
-                    if em.kotlin { attach_obj_tostr(em, b, r, &target)?; attach_exception_defaults(em, b, r, &target)?; }
+                    if em.kotlin { attach_obj_tostr(em, b, r, &target)?; attach_exception_defaults(em, b, r, &target)?; attach_dtor_list(em, b, r, &target)?; }
                     r
                 }
             } else if b.load("this").is_ok() && {
