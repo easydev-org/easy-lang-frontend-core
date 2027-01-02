@@ -6579,6 +6579,11 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             "Object.keys" | "Object.values" | "Object.entries" | "Array.from" => RecvKind::List,
             _ => RecvKind::Unknown,
         },
+        Expr::Field(a, f) if f == "destructured" => {
+            // Kotlin `MatchResult.destructured`: list of groups 1..N.
+            let _ = a;
+            RecvKind::List
+        }
         Expr::Field(_, f) => match f.as_str() {
             "instanceMembers" => RecvKind::Dict,
             "keys" | "values" | "reversed" | "entries" | "range" | "indices" => RecvKind::List,
@@ -43398,6 +43403,39 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         }
                         let code = if fname == "start" { c0 } else { c1 };
                         return Ok(b.builtin(easy_lang_ir::B::RegexMatchField, &[rv, code], Ty::I64));
+                    }
+                }
+                // Kotlin `MatchResult.destructured`: groups 1..groupCount as a list.
+                if fname == "destructured" {
+                    let is_match_like = is_kt_match_expr(em, &**a)
+                        || matches!(&**a, Expr::Var(v) if em.kt_match_vars.borrow().contains(v));
+                    if is_match_like {
+                        let rv = emit_expr(em, b, a)?;
+                        let z = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        let two = b.const_i64(2);
+                        let cnt = b.builtin(easy_lang_ir::B::RegexMatchField, &[rv, two], Ty::I64);
+                        let total = b.bin(BinOp::Add, cnt, one);
+                        let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                        let rn = alloc::format!("__ds_r_{}", b.block_count());
+                        let on = alloc::format!("__ds_o_{}", b.block_count());
+                        b.define(&rn, rv); b.define(&on, out); b.define("__ds_i", one);
+                        let rc = rn.clone(); let oc = on.clone();
+                        b.while_loop(
+                            |bb| { let i = bb.load("__ds_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, total)) },
+                            |bb| {
+                                let i = bb.load("__ds_i").map_err(|e| alloc::format!("{}", e))?;
+                                let mv = bb.load(&rc).map_err(|e| alloc::format!("{}", e))?;
+                                let g = bb.builtin(easy_lang_ir::B::RegexMatchGroup, &[mv, i], Ty::Unit);
+                                let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                                let nx = bb.builtin(easy_lang_ir::B::Append, &[cur, g], Ty::Unit);
+                                bb.define(&oc, nx);
+                                let i1 = bb.bin(BinOp::Add, i, one);
+                                bb.define("__ds_i", i1);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(b.load(&on).map_err(|e| alloc::format!("{}", e))?);
                     }
                 }
                 // Kotlin `MatchResult.value` (group 0) / `.groupValues` (all groups as a list).
