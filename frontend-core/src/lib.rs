@@ -20753,7 +20753,30 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
                     },
                     &[],
                     true,
-                    |bb, exc| { bb.define(&__rc_err, exc); Ok(()) },
+                    |bb, mut exc| {
+                        // Kotlin `runCatching`: a thrown string payload becomes an exception
+                        // object with `message`/`__msg`/`__tostr` (texceptionOrNull().message).
+                        if em.kotlin {
+                            let tk = bb.builtin(easy_lang_ir::B::TypeOf, &[exc], Ty::Str);
+                            let sk = bb.const_str("str");
+                            let is_str = bb.bin(BinOp::Eq, tk, sk);
+                            let etag = bb.load("__etag").unwrap_or_else(|_| bb.const_str("RuntimeException"));
+                            let base = bb.const_str("java.lang.");
+                            let col = bb.const_str(": ");
+                            exc = bb.if_else_value(is_str, |b2| {
+                                let a = b2.bin(BinOp::Add, base, etag);
+                                let pfx = b2.bin(BinOp::Add, a, col);
+                                let tostr = b2.bin(BinOp::Add, pfx, exc);
+                                let obj = b2.new_obj(&["__msg", "message", "__tostr"]);
+                                b2.obj_set(obj, "__msg", exc);
+                                b2.obj_set(obj, "message", exc);
+                                b2.obj_set(obj, "__tostr", tostr);
+                                Ok(obj)
+                            }, |_| Ok(exc)).map_err(|e| alloc::format!("{}", e))?;
+                        }
+                        bb.define(&__rc_err, exc);
+                        Ok(())
+                    },
                     |_bb| Ok(()),
                 ).map_err(|e| alloc::format!("{}", e))?;
                 let resv = b.load(&__rc_res).map_err(|e| alloc::format!("{}", e))?;
@@ -20772,7 +20795,28 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
                 |bb| emit_block(em, bb, &tb).map_err(SsaError::Msg),
                 &tags,
                 has_catch,
-                |bb, exc| {
+                |bb, mut exc| {
+                    // Kotlin: a thrown string payload (division by zero, `require`/`check`/`error`)
+                    // is wrapped into an exception object carrying `message`/`__msg`/`__tostr`
+                    // so `e.message`, `e.toString()` and `runCatching{}.exceptionOrNull()` work.
+                    if em.kotlin {
+                        let tk = bb.builtin(easy_lang_ir::B::TypeOf, &[exc], Ty::Str);
+                        let sk = bb.const_str("str");
+                        let is_str = bb.bin(BinOp::Eq, tk, sk);
+                        let etag = bb.load("__etag").unwrap_or_else(|_| bb.const_str("RuntimeException"));
+                        exc = bb.if_else_value(is_str, |b2| {
+                            let base = b2.const_str("java.lang.");
+                            let col = b2.const_str(": ");
+                            let a = b2.bin(BinOp::Add, base, etag);
+                            let pfx = b2.bin(BinOp::Add, a, col);
+                            let tostr = b2.bin(BinOp::Add, pfx, exc);
+                            let obj = b2.new_obj(&["__msg", "message", "__tostr"]);
+                            b2.obj_set(obj, "__msg", exc);
+                            b2.obj_set(obj, "message", exc);
+                            b2.obj_set(obj, "__tostr", tostr);
+                            Ok(obj)
+                        }, |_| Ok(exc)).map_err(|e| alloc::format!("{}", e))?;
+                    }
                     if let Some(n) = &cvar {
                         if cty.as_deref() == Some("__str") {
                             // Erlang string/atom throw payload: bind the caught variable as a
@@ -20797,7 +20841,13 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
                         // (Java). The payload itself is the exception value for message-only
                         // throws; `__msg` is set when an exception object carries one.
                         bb.define(&alloc::format!("{}__msg", n), exc);
-                        let msg = bb.obj_get(exc, "__msg");
+                        // A thrown string payload (Kotlin `require`/`check`/`error`, C#/JS string
+                        // throws) is itself the message; an exception object carries `__msg`.
+                        let msg_raw = bb.obj_get(exc, "__msg");
+                        let tk = bb.builtin(easy_lang_ir::B::TypeOf, &[exc], Ty::Str);
+                        let sk = bb.const_str("str");
+                        let is_str_payload = bb.bin(BinOp::Eq, tk, sk);
+                        let msg = bb.if_else_value(is_str_payload, |_| Ok(exc), |_| Ok(msg_raw)).map_err(|e| alloc::format!("{}", e))?;
                         bb.define(&alloc::format!("{}__msg_field", n), msg);
                         let st = bb.obj_get(exc, "__sqlstate");
                         bb.define(&alloc::format!("{}__sqlstate", n), st);
@@ -20825,7 +20875,7 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
             // Dart allows throwing any object including a plain string; keep the string payload
             // so `catch (e) { e.toString() }` sees it (Java/C#/Kotlin only throw exception objects,
             // where the message lives in `__msg`).
-            let v = if text_style && !em.dart && matches!(b.ty_of(v0), easy_lang_ir::Ty::Str) { b.const_i64(0) } else { v0 };
+            let v = if text_style && !em.dart && !em.kotlin && matches!(b.ty_of(v0), easy_lang_ir::Ty::Str) { b.const_i64(0) } else { v0 };
             // Erlang `try throw(AtomOrString)` keeps the thrown value; on typed targets (JVM/CLR)
             // the payload is a string handle, so retag it as Str for `io:format("~p", [E])`.
             let v = if em.host_jvm || em.host_clr {
@@ -20979,6 +21029,63 @@ fn attach_obj_tostr(em: &Emitter, b: &mut FnBuilder, obj: u32, cls: &str) -> Res
             break;
         }
         cur = sd.base.clone();
+    }
+    Ok(obj)
+}
+
+/// If a Kotlin class chain derives from a standard exception/error class, return that base
+/// simple name (e.g. `class MyEx(msg: String) : Exception(msg)` -> `Exception`).
+fn kotlin_exc_base(em: &Emitter, cls: &str) -> Option<String> {
+    let mut cur = Some(cls.to_string());
+    let mut guard = 0;
+    while let Some(c) = cur {
+        guard += 1;
+        if guard > 32 { break; }
+        let Some(sd) = em.structs.get(&c) else { break; };
+        if let Some(b) = &sd.base {
+            if !em.structs.contains_key(b) {
+                let simple = b.rsplit('.').next().unwrap_or(b);
+                if is_std_class(simple) && (simple.contains("Exception") || simple.contains("Error") || simple == "Throwable") {
+                    return Some(simple.to_string());
+                }
+            }
+        }
+        cur = sd.base.clone();
+    }
+    None
+}
+
+/// Kotlin user exception class: inherit `message`/`__msg` from its constructor message field and
+/// give it the default `Class: message` `toString()` rendering (unless it overrides `toString`).
+fn attach_exception_defaults(em: &Emitter, b: &mut FnBuilder, obj: u32, cls: &str) -> Result<u32, String> {
+    if !em.kotlin { return Ok(obj); }
+    if kotlin_exc_base(em, cls).is_none() { return Ok(obj); }
+    let Some(sd) = em.structs.get(cls) else { return Ok(obj); };
+    let msg = if sd.fields.iter().any(|(n, _)| n == "msg") {
+        b.obj_get(obj, "msg")
+    } else if sd.fields.iter().any(|(n, _)| n == "message") {
+        b.obj_get(obj, "message")
+    } else {
+        b.const_i64(0)
+    };
+    let msg_s = if matches!(b.ty_of(msg), Ty::Str) { msg } else { b.as_str(msg) };
+    b.obj_set(obj, "message", msg);
+    b.obj_set(obj, "__msg", msg);
+    // Explicit `toString` override keeps precedence (attach_obj_tostr already set __tostr).
+    let mut cur = Some(cls.to_string());
+    let mut has_ts = false;
+    let mut guard = 0;
+    while let Some(c) = cur {
+        guard += 1;
+        if guard > 32 { break; }
+        let Some(sd2) = em.structs.get(&c) else { break; };
+        if sd2.methods.iter().any(|m| m.name == "toString" || m.name == "ToString") { has_ts = true; break; }
+        cur = sd2.base.clone();
+    }
+    if !has_ts {
+        let pfx = b.const_str(&alloc::format!("{}: ", cls));
+        let ts = b.bin(BinOp::Add, pfx, msg_s);
+        b.obj_set(obj, "__tostr", ts);
     }
     Ok(obj)
 }
@@ -34265,9 +34372,22 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let tag = b.const_str(e_name);
                 let msg_e = args.get(1).cloned();
                 return b.if_else_value(is_null, |bb| {
-                    if let Some(me) = &msg_e {
-                        let msgv = emit_expr(em, bb, me)?;
-                        let msg_s = bb.builtin(easy_lang_ir::B::Str, &[msgv], Ty::Str);
+                    let msg_s = if let Some(me) = &msg_e {
+                        let msgv = if matches!(me, Expr::Lambda(..) | Expr::ClosureRef(..)) {
+                            let fv = emit_expr(em, bb, me)?;
+                            bb.call_ind(fv, z)
+                        } else { emit_expr(em, bb, me)? };
+                        bb.builtin(easy_lang_ir::B::Str, &[msgv], Ty::Str)
+                    } else { bb.const_str("") };
+                    if em.kotlin {
+                        let obj = bb.new_obj(&["__msg", "message", "__tostr"]);
+                        bb.obj_set(obj, "__msg", msg_s);
+                        bb.obj_set(obj, "message", msg_s);
+                        let pfx = bb.const_str(&alloc::format!("java.lang.{}: ", e_name));
+                        let tostr = bb.bin(BinOp::Add, pfx, msg_s);
+                        bb.obj_set(obj, "__tostr", tostr);
+                        bb.throw_tagged(obj, tag).map_err(|e| alloc::format!("{}", e))?;
+                    } else if msg_e.is_some() {
                         bb.throw_tagged(msg_s, tag).map_err(|e| alloc::format!("{}", e))?;
                     } else {
                         bb.throw_tagged(z, tag).map_err(|e| alloc::format!("{}", e))?;
@@ -34280,9 +34400,29 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let z = b.const_i64(0);
                 let throw_exc = |em2: &Emitter, b2: &mut FnBuilder, tag_name: &str, msg_e: Option<&Expr>| -> Result<u32, String> {
                     let tag = b2.const_str(tag_name);
-                    if let Some(me) = msg_e {
-                        let msgv = emit_expr(em2, b2, me)?;
-                        let msg_s = b2.builtin(easy_lang_ir::B::Str, &[msgv], Ty::Str);
+                    // Kotlin `require/check/error(msg)` construct an exception object carrying
+                    // `message`/`__msg` and the default `java.lang.Class: msg` toString.
+                    let msg_s = if let Some(me) = msg_e {
+                        // Lazy message lambda (`require(false) { "x" }`): call it.
+                        let msgv = if matches!(me, Expr::Lambda(..) | Expr::ClosureRef(..)) {
+                            let fv = emit_expr(em2, b2, me)?;
+                            b2.call_ind(fv, z)
+                        } else {
+                            emit_expr(em2, b2, me)?
+                        };
+                        b2.builtin(easy_lang_ir::B::Str, &[msgv], Ty::Str)
+                    } else {
+                        b2.const_str("")
+                    };
+                    if em2.kotlin {
+                        let obj = b2.new_obj(&["__msg", "message", "__tostr"]);
+                        b2.obj_set(obj, "__msg", msg_s);
+                        b2.obj_set(obj, "message", msg_s);
+                        let pfx = b2.const_str(&alloc::format!("java.lang.{}: ", tag_name));
+                        let tostr = b2.bin(BinOp::Add, pfx, msg_s);
+                        b2.obj_set(obj, "__tostr", tostr);
+                        b2.throw_tagged(obj, tag).map_err(|e| alloc::format!("{}", e))?;
+                    } else if msg_e.is_some() {
                         b2.throw_tagged(msg_s, tag).map_err(|e| alloc::format!("{}", e))?;
                     } else {
                         b2.throw_tagged(z, tag).map_err(|e| alloc::format!("{}", e))?;
@@ -37752,6 +37892,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         }
                     }
                     let obj = if em.kotlin { attach_obj_tostr(em, b, obj, tyname)? } else { obj };
+                    let obj = if em.kotlin { attach_exception_defaults(em, b, obj, tyname)? } else { obj };
                     return Ok(obj);
                 }
                 // A standard exception (`new IllegalArgumentException("msg")`) or another known
@@ -39795,7 +39936,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     for v in emit_ctor_args(em, b, fi, args)? { cav.push(v); }
                     let rt = ret_ty_of(em, fi);
                     b.call(fi, &cav, rt);
-                    if em.kotlin { attach_obj_tostr(em, b, rec, &target)?; }
+                    if em.kotlin { attach_obj_tostr(em, b, rec, &target)?; attach_exception_defaults(em, b, rec, &target)?; }
                     rec
                 } else {
                     // No constructor: assign positional args to fields in order.
@@ -39808,7 +39949,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                             _ => b.field_set(r, &fnames[i], v),
                         };
                     }
-                    if em.kotlin { attach_obj_tostr(em, b, r, &target)?; }
+                    if em.kotlin { attach_obj_tostr(em, b, r, &target)?; attach_exception_defaults(em, b, r, &target)?; }
                     r
                 }
             } else if b.load("this").is_ok() && {
@@ -41223,6 +41364,8 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         return b.if_else_value(ok, |_| Ok(val), |bb| Ok(bb.const_i64(0))).map_err(|e| alloc::format!("{}", e));
                     }
                     "exceptionOrNull" if margs.is_empty() => {
+                        // Kotlin `Result.exceptionOrNull()`: failure payload (or null). The error
+                        // slot may hold a thrown exception object or a string payload.
                         let rv = emit_expr(em, b, recv)?;
                         let z = b.const_i64(0);
                         let one = b.const_i64(1);
