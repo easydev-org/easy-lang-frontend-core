@@ -11161,6 +11161,39 @@ fn emit_builtin_method(
                         ).map_err(|e| alloc::format!("{}", e))?;
                         return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
                     }
+                    // Kotlin `"hello".slice(3 downTo 1)`: descending range picks chars in order.
+                    if em.kotlin && name == "slice" && av.len() == 1 && margs.first().map(is_desc_range_expr).unwrap_or(false) {
+                        let range = av[0];
+                        let rn = b.coll_op(CollOp::Len, &[range]);
+                        let sn = b.coll_op(CollOp::Len, &[recv]);
+                        let z = b.const_i64(0);
+                        let one = b.const_i64(1);
+                        let on = alloc::format!("__ssd_o_{}", b.block_count());
+                        let empty = b.const_str("");
+                        b.define(&on, empty);
+                        b.define("__ssd_i", z);
+                        let oc = on.clone();
+                        b.while_loop(
+                            |bb| { let i = bb.load("__ssd_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, rn)) },
+                            |bb| {
+                                let i = bb.load("__ssd_i").map_err(|e| alloc::format!("{}", e))?;
+                                let idx = bb.coll_op(CollOp::ListGet, &[range, i]);
+                                let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                                let inr = bb.bin(BO::Lt, idx, sn);
+                                let nonneg = bb.bin(BO::Ge, idx, z);
+                                let ok = bb.bin(BinOp::And, inr, nonneg);
+                                let c1 = bb.bin(BO::Add, idx, one);
+                                let ch = bb.coll_op_ty(CollOp::Slice, &[recv, idx, c1], Ty::Str);
+                                let joined = bb.bin(BinOp::Add, cur, ch);
+                                let nx = bb.if_else_value(ok, |_| Ok(joined), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                                bb.define(&oc, nx);
+                                let i2 = bb.bin(BO::Add, i, one);
+                                bb.define("__ssd_i", i2);
+                                Ok(())
+                            },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                    }
                     // Kotlin `"abc".substring(1..2)` / `substring(1 until 3)` / `slice(1..2)`:
                     // range argument selects a contiguous substring (inclusive end).
                     if av.len() == 1 && matches!(margs.first(), Some(Expr::Call(n, _)) if matches!(n.as_str(), "__range" | "__range_step" | "__down_to" | "__until")) {
@@ -17617,6 +17650,40 @@ fn emit_builtin_method(
                             bb.define(&oc, nx);
                             let i2 = bb.bin(BO::Add, i, one);
                             bb.define("__lsstr_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                }
+                "slice" if em.kotlin && av.len() == 1 && margs.first().map(is_desc_range_expr).unwrap_or(false) && !matches!(margs.first(), Some(Expr::Call(n, _)) if n == "__range_step") => {
+                    // Kotlin `xs.slice(2 downTo 0)`: descending range picks elements in order.
+                    let range = av[0];
+                    let rn = b.coll_op(CollOp::Len, &[range]);
+                    let xn = b.coll_op(CollOp::Len, &[recv]);
+                    let out = b.coll_op(CollOp::NewList, &[]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let on = alloc::format!("__lsd_o_{}", b.block_count());
+                    b.define(&on, out);
+                    b.define("__lsd_i", z);
+                    let oc = on.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__lsd_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, rn)) },
+                        |bb| {
+                            let i = bb.load("__lsd_i").map_err(|e| alloc::format!("{}", e))?;
+                            let idx = bb.coll_op(CollOp::ListGet, &[range, i]);
+                            let inr = bb.bin(BO::Lt, idx, xn);
+                            let nonneg = bb.bin(BO::Ge, idx, z);
+                            let ok = bb.bin(BinOp::And, inr, nonneg);
+                            let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                            bb.if_else(ok, |bb2| {
+                                let x = bb2.coll_op(CollOp::ListGet, &[recv, idx]);
+                                let nx = bb2.builtin(B::Append, &[cur, x], Ty::Unit);
+                                bb2.define(&oc, nx);
+                                Ok(())
+                            }, |_| Ok(())).map_err(|e| alloc::format!("{}", e))?;
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__lsd_i", i2);
                             Ok(())
                         },
                     ).map_err(|e| alloc::format!("{}", e))?;
@@ -26560,6 +26627,14 @@ fn is_step_range_expr(em: &Emitter, e: &Expr) -> bool {
             // Variables bound to a `step` range keep the marker via kt_step_range_vars.
             em.kt_step_range_vars.borrow().contains(v)
         },
+        _ => false,
+    }
+}
+
+/// Descending Kotlin range expression (`a downTo b` or `a downTo b step n`).
+fn is_desc_range_expr(e: &Expr) -> bool {
+    match e {
+        Expr::Call(n, a) => n == "__down_to" || (n == "__range_step" && a.get(1).map(is_desc_range_expr).unwrap_or(false)),
         _ => false,
     }
 }
