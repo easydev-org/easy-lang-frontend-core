@@ -5986,6 +5986,11 @@ fn record_var_class_inner(em: &Emitter, var: &str, rhs: &Expr) {
             if matches!(n.as_str(), "StringBuilder" | "StringBuffer") {
                 em.var_types.borrow_mut().insert(var.to_string(), String::from("StringBuilder"));
             }
+            // Kotlin `val ch = Channel<Int>(4)`: record the channel class so `for (x in ch)`
+            // treats elements as scalars (not List) and channel methods dispatch correctly.
+            if n == "__new_Channel" {
+                em.var_types.borrow_mut().insert(var.to_string(), String::from("KtChannel"));
+            }
         }
     }
     // Kotlin `val q = p.copy(...)` (data class copy): the result keeps the receiver's class.
@@ -6598,6 +6603,10 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
         // Kotlin `"abc".first()` / `.last()` is a Char (code point int here): leave the kind
         // Unknown so the generic Char methods (`.uppercase()`, `.isLetter()`, ...) handle it.
         Expr::Method(r, m, _) if matches!(m.as_str(), "first" | "last") && matches!(recv_kind_of(em, r), RecvKind::Str) => RecvKind::Unknown,
+        // `x.first()` / `x.last()` on a receiver of unknown kind (lambda parameter `it` in
+        // `listOf("abc").map { it.first().uppercase() }`) yields an element/Char: keep Unknown
+        // so both String-Char and List element methods dispatch at runtime.
+        Expr::Method(r, m, _) if matches!(m.as_str(), "first" | "last") && matches!(recv_kind_of(em, r), RecvKind::Unknown) => RecvKind::Unknown,
         // Kotlin scope functions `x.apply { }` / `x.also { }` return the receiver.
         Expr::Method(r, m, _) if matches!(m.as_str(), "apply" | "also") => recv_kind_of(em, r),
         // `asIterable()` / `asSequence()` keep the receiver kind (String stays a Char sequence).
@@ -20929,9 +20938,13 @@ fn emit_foreach(em: &Emitter, b: &mut FnBuilder, var: &str, coll: &Expr, body: &
         let scalar_var_elems = matches!(coll, Expr::Var(v) if matches!(em.list_elem.borrow().get(v), Some(Ty::I64)) && !matches!(recv_kind_of(em, coll), RecvKind::Dict))
             || matches!(coll, Expr::Field(base, f) if (f == "values" || f == "keys") && matches!(recv_kind_of(em, base), RecvKind::Dict))
             || matches!(coll, Expr::Method(base, m, _) if (m == "values" || m == "keys") && matches!(recv_kind_of(em, base), RecvKind::Dict));
+        // Channel iteration (`for (x in ch)`): elements are scalars/strings, not lists.
+        // After coroutine lowering the collection may already be `__kt_chan_items(ch)`.
+        let chan_iter = em.kotlin && (matches!(coll, Expr::Call(n, _) if n == "__kt_chan_items")
+            || matches!(coll, Expr::Var(v) if em.var_types.borrow().get(v).map(|c| c.contains("Channel")).unwrap_or(false)));
         if str_elems && !known_str {
             em.var_kinds.borrow_mut().insert(var.to_string(), RecvKind::Str);
-        } else if !known_str && !scalar_kind && !scalar_ty && !range_iter && !scalar_elems && !scalar_var_elems {
+        } else if !known_str && !scalar_kind && !scalar_ty && !range_iter && !scalar_elems && !scalar_var_elems && !chan_iter {
             em.var_kinds.borrow_mut().insert(var.to_string(), RecvKind::List);
         }
     }
@@ -26579,7 +26592,10 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 return b.if_else_value(is_l, |_| Ok(cat), |_| Ok(cat1)).map_err(|e| alloc::format!("{}", e));
             }
             // Kotlin `elem + list`: prepend the element (or concatenate when the left is a list).
-            if em.kotlin && *op == BinOp::Add && matches!(recv_kind_of(em, r), RecvKind::List) && !matches!(recv_kind_of(em, l), RecvKind::List | RecvKind::Str) && !scalar_accessor(r) {
+            // Only when the left is a value expression (literal, call, string, ...): a plain
+            // variable on the left (`s += x` where x is a loop variable) is numeric/string
+            // accumulation unless the variable itself is a list.
+            if em.kotlin && *op == BinOp::Add && matches!(recv_kind_of(em, r), RecvKind::List) && !matches!(recv_kind_of(em, l), RecvKind::List | RecvKind::Str) && !scalar_accessor(r) && !matches!(l.as_ref(), Expr::Var(_)) {
                 let lv = emit_expr(em, b, l)?;
                 let rv = emit_expr(em, b, r)?;
                 let tk = b.builtin(easy_lang_ir::B::TypeOf, &[lv], Ty::Str);
