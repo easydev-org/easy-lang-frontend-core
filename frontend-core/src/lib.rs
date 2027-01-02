@@ -36410,6 +36410,44 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         }
                     }
                 }
+                // Safe call `x?.f(...)`: the lifted lambda's parameter has no static kind, so
+                // String/List/Dict methods and views (e.g. `s?.get(1)`, `s?.substring(1, 3)`,
+                // `m?.keys`, `m?.entries?.size`) would dispatch on Unknown. Propagate the
+                // receiver's kind/class to the lambda parameter and emit the body inline.
+                let lam_opt: Option<(String, Vec<Stmt>)> = match &args[1] {
+                    Expr::Lambda(ps, body) if ps.len() == 1 => Some((ps[0].clone(), body.clone())),
+                    Expr::ClosureRef(fname, caps) if caps.is_empty() => {
+                        em.funcs.iter().find(|ff| &ff.name == fname && ff.params.len() == 1)
+                            .map(|lf| (lf.params[0].0.clone(), lf.body.clone()))
+                    }
+                    _ => None,
+                };
+                let rk = recv_kind_of(em, &args[0]);
+                let rc = receiver_class_of(em, &args[0]);
+                if let Some((pname, body)) = lam_opt {
+                    if rk != RecvKind::Unknown || rc.is_some() {
+                        let v = emit_expr(em, b, &args[0])?;
+                        let z = b.const_i64(0);
+                        let is_null = b.bin(BinOp::Eq, v, z);
+                        let prev_k = em.var_kinds.borrow_mut().insert(pname.clone(), rk);
+                        let prev_t = em.var_types.borrow().get(&pname).cloned();
+                        if let Some(c) = rc.clone() { em.var_types.borrow_mut().insert(pname.clone(), c); }
+                        let res = b.if_else_value(is_null, |_| Ok(z), |bb| {
+                            bb.define(&pname, v);
+                            let mut val = z;
+                            for st in &body {
+                                match st {
+                                    Stmt::Return(e) => { val = emit_expr(em, bb, e)?; }
+                                    other => emit_stmt(em, bb, other)?,
+                                }
+                            }
+                            Ok(val)
+                        });
+                        match prev_k { Some(k) => { em.var_kinds.borrow_mut().insert(pname.clone(), k); }, None => { em.var_kinds.borrow_mut().remove(&pname); } }
+                        match prev_t { Some(t) => { em.var_types.borrow_mut().insert(pname.clone(), t); }, None => { em.var_types.borrow_mut().remove(&pname); } }
+                        return res.map_err(|e| alloc::format!("{}", e));
+                    }
+                }
                 let v = emit_expr(em, b, &args[0])?;
                 let f = emit_expr(em, b, &args[1])?;
                 let z = b.const_i64(0);
