@@ -2864,7 +2864,13 @@ impl P {
     /// (lazily evaluated only when that arm is selected); otherwise a plain expression.
     fn parse_when_arm_value(&mut self) -> Result<Expr, String> {
         if self.at_op("{") {
-            let b = self.parse_block_as_stmts()?;
+            let mut b = self.parse_block_as_stmts()?;
+            // Kotlin `when` block arm value is its last expression: turn a trailing expression
+            // statement into `return` so `__do(lambda)` yields it.
+            if let Some(Stmt::ExprStmt(e)) = b.last().cloned() {
+                let n = b.len();
+                b[n - 1] = Stmt::Return(e);
+            }
             return Ok(Expr::Call(alloc::string::String::from("__do"), alloc::vec![Expr::Lambda(Vec::new(), b)]));
         }
         // Always wrap arm expressions in a zero-arg thunk so only the selected arm evaluates
