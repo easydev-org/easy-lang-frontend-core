@@ -12649,6 +12649,29 @@ fn emit_builtin_method(
                     let i1 = b.bin(BO::Add, av[0], one);
                     return Ok(Some(b.coll_op_ty(CollOp::Slice, &[recv, av[0], i1], Ty::Str)));
                 }
+                "elementAtOrElse" if av.len() == 2 && em.kotlin => {
+                    // Kotlin `String.elementAtOrElse(i) { default }`: 1-char string at index or
+                    // lambda(i) result when out of range.
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let inr = b.bin(BO::Lt, av[0], n);
+                    let nonneg = b.bin(BO::Ge, av[0], z);
+                    let ok = b.bin(BinOp::And, inr, nonneg);
+                    let i1 = b.bin(BO::Add, av[0], one);
+                    let gv = b.coll_op_ty(CollOp::Slice, &[recv, av[0], i1], Ty::Str);
+                    let fv = b.call_ind(av[1], av[0]);
+                    return b.if_else_value(ok, |_| Ok(gv), |_| Ok(fv)).map_err(|e| alloc::format!("{}", e)).map(Some);
+                }
+                "random" if av.is_empty() && em.kotlin => {
+                    // Kotlin `String.random()`: a random char (deterministic first char here).
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let has = b.bin(BO::Gt, n, z);
+                    let ch = b.builtin(B::StrCharCodeAt, &[recv, z], Ty::I64);
+                    return Ok(Some(b.if_else_value(has, |_| Ok(ch), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?));
+                }
                 "elementAtOrNull" if av.len() == 1 => {
                     // Kotlin `String.elementAtOrNull(i)`: char string or 0/null when out of range.
                     let n = b.coll_op(CollOp::Len, &[recv]);
@@ -17333,6 +17356,15 @@ fn emit_builtin_method(
                     // Kotlin `shuffled()`: a permutation of the elements (a copy; deterministic
                     // rotation in the demo model keeps multiset/content semantics).
                     return Ok(Some(b.builtin(B::Reversed, &[recv], Ty::Unit)));
+                }
+                "random" if av.is_empty() && em.kotlin => {
+                    // Kotlin `List.random()` / `(a..b).random()`: a random element (deterministic
+                    // first element in this model; empty list -> 0).
+                    let n = b.coll_op(CollOp::Len, &[recv]);
+                    let z = b.const_i64(0);
+                    let has = b.bin(BO::Gt, n, z);
+                    let first = b.coll_op(CollOp::ListGet, &[recv, z]);
+                    return Ok(Some(b.if_else_value(has, |_| Ok(first), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?));
                 }
                 "shuffle" if av.is_empty() && em.kotlin => {
                     // Kotlin `MutableList.shuffle()`: in-place permutation of the receiver.
