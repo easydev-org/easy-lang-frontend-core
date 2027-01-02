@@ -4803,31 +4803,6 @@ impl P {
                 l = Expr::Call(alloc::string::String::from("__contains"), alloc::vec![l, r, Expr::Bool(neg)]);
                 continue;
             }
-            if self.at_kw("as") && (matches!(self.peek_n(1), Tk::Id(_)) || (matches!(self.peek_n(1), Tk::Op("?")) && matches!(self.peek_n(2), Tk::Id(_)))) {
-                // Kotlin `x as T` / `x as? T`: type test + identity cast at runtime; the verifier
-                // in the demo subset keeps the operand value (nullable `as?` yields null on mismatch
-                // handled at emit). Skip the type name and any generic args.
-                let is_safe = matches!(self.peek_n(1), Tk::Op("?"));
-                self.i += 1;
-                if is_safe { self.i += 1; }
-                let mut cast_ty = String::new();
-                if let Tk::Id(t) = self.peek().clone() { cast_ty = t; }
-                let _ = self.ident();
-                if self.at_op("<") {
-                    let mut depth = 0i32;
-                    while !matches!(self.peek(), Tk::Eof) {
-                        if self.at_op("<") { depth += 1; } else if self.at_op(">") { depth -= 1; if depth == 0 { self.i += 1; break; } }
-                        self.i += 1;
-                    }
-                }
-                if self.at_op("?") { self.i += 1; }
-                if self.syn.kotlin && is_safe {
-                    l = Expr::Call(alloc::string::String::from("__as_safe"), alloc::vec![l, Expr::Str(cast_ty)]);
-                } else if self.syn.kotlin && !cast_ty.is_empty() {
-                    l = Expr::Call(alloc::string::String::from("__as_type"), alloc::vec![l, Expr::Str(cast_ty)]);
-                }
-                continue;
-            }
             // Java `x instanceof T` / pattern matching `x instanceof T s`.
             if self.at_kw("instanceof") {
                 self.i += 1;
@@ -5011,7 +4986,33 @@ impl P {
         if self.at_op("-") { self.i += 1; return Ok(Expr::Neg(Box::new(self.unary()?))); }
         if self.at_op("!") || self.at_kw("not") { self.i += 1; return Ok(Expr::Not(Box::new(self.unary()?))); }
         if self.at_op("&") || self.at_op("*") || self.at_op("~") { self.i += 1; return self.unary(); }
-        self.postfix()
+        let mut e = self.postfix()?;
+        // Kotlin `x as T` / `x as? T` binds tighter than arithmetic (`x as Int + 1` is
+        // `(x as Int) + 1`): apply in a postfix loop here instead of at comparison level.
+        while self.syn.kotlin && self.at_kw("as")
+            && (matches!(self.peek_n(1), Tk::Id(_)) || (matches!(self.peek_n(1), Tk::Op("?")) && matches!(self.peek_n(2), Tk::Id(_))))
+        {
+            let is_safe = matches!(self.peek_n(1), Tk::Op("?"));
+            self.i += 1;
+            if is_safe { self.i += 1; }
+            let mut cast_ty = String::new();
+            if let Tk::Id(t) = self.peek().clone() { cast_ty = t; }
+            let _ = self.ident();
+            if self.at_op("<") {
+                let mut depth = 0i32;
+                while !matches!(self.peek(), Tk::Eof) {
+                    if self.at_op("<") { depth += 1; } else if self.at_op(">") { depth -= 1; if depth == 0 { self.i += 1; break; } }
+                    self.i += 1;
+                }
+            }
+            if self.at_op("?") { self.i += 1; }
+            if is_safe {
+                e = Expr::Call(alloc::string::String::from("__as_safe"), alloc::vec![e, Expr::Str(cast_ty)]);
+            } else if !cast_ty.is_empty() {
+                e = Expr::Call(alloc::string::String::from("__as_type"), alloc::vec![e, Expr::Str(cast_ty)]);
+            }
+        }
+        Ok(e)
     }
     fn postfix(&mut self) -> Result<Expr, String> {
         let mut e = self.primary()?;
