@@ -35593,6 +35593,22 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             // Kotlin `x in coll` / `x !in coll` -> Contains (or its negation). Range/list/dict/str
             // receivers all support `Contains` in the runtime.
             if name == "__contains" && args.len() == 3 {
+                // Kotlin operator overloading: `x in obj` where obj's class declares
+                // `operator fun contains(x)`.
+                if em.kotlin {
+                    if let Some(cls) = receiver_class_of(em, &args[1]) {
+                        if let Some(owner) = resolve_method_owner(em, &cls, "contains") {
+                            let cv = emit_expr(em, b, &args[0])?;
+                            let ov = emit_expr(em, b, &args[1])?;
+                            if let Some(res) = emit_user_method(em, b, &owner, "contains", ov, &[cv], &[(args[0]).clone()])? {
+                                let neg = emit_expr(em, b, &args[2])?;
+                                let zero = b.const_i64(0);
+                                let nz = b.bin(BinOp::Ne, neg, zero);
+                                return b.if_else_value(nz, |bb| Ok(bb.not(res)), |_| Ok(res)).map_err(|e| alloc::format!("{}", e));
+                            }
+                        }
+                    }
+                }
                 // `__contains(value, container, negated)`: the parser emits `l in r` as this call.
                 let val = emit_expr(em, b, &args[0])?;
                 let coll = emit_expr(em, b, &args[1])?;
