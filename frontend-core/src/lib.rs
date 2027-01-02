@@ -35667,6 +35667,43 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
             if (name == "let" || name == "run" || name == "apply" || name == "also") && args.len() == 2 && em.kotlin
                 && !em.fns.contains_key(name) {
                 let recv = emit_expr(em, b, &args[0])?;
+                // Propagate the receiver's kind/class to the lambda parameter so method chains
+                // inside (`l.toMutableList().also { it.removeAt(0) }`, `s.let { it.substring(1) }`)
+                // dispatch on the right receiver type; the body is emitted inline.
+                let lam_opt: Option<(String, Vec<Stmt>)> = match &args[1] {
+                    Expr::Lambda(ps, body) if ps.len() == 1 => Some((ps[0].clone(), body.clone())),
+                    Expr::ClosureRef(fname, caps) if caps.is_empty() => {
+                        em.funcs.iter().find(|ff| &ff.name == fname && ff.params.len() == 1)
+                            .map(|lf| (lf.params[0].0.clone(), lf.body.clone()))
+                    }
+                    _ => None,
+                };
+                let rk = recv_kind_of(em, &args[0]);
+                let rc = receiver_class_of(em, &args[0]);
+                if let Some((pname, body)) = lam_opt {
+                    if rk != RecvKind::Unknown || rc.is_some() {
+                        let prev_k = em.var_kinds.borrow_mut().insert(pname.clone(), rk);
+                        let prev_t = em.var_types.borrow().get(&pname).cloned();
+                        if let Some(c) = rc.clone() { em.var_types.borrow_mut().insert(pname.clone(), c); }
+                        b.define(&pname, recv);
+                        let mut val = recv;
+                        let res = (|| -> Result<u32, String> {
+                            for st in &body {
+                                match st {
+                                    Stmt::Return(e) => { val = emit_expr(em, b, e)?; }
+                                    other => emit_stmt(em, b, other)?,
+                                }
+                            }
+                            Ok(val)
+                        })();
+                        match prev_k { Some(k) => { em.var_kinds.borrow_mut().insert(pname.clone(), k); }, None => { em.var_kinds.borrow_mut().remove(&pname); } }
+                        match prev_t { Some(t) => { em.var_types.borrow_mut().insert(pname.clone(), t); }, None => { em.var_types.borrow_mut().remove(&pname); } }
+                        let v = res?;
+                        // `apply`/`also` return the (possibly rebound/mutated) receiver.
+                        let after = b.load(&pname).unwrap_or(recv);
+                        return Ok(if name == "apply" || name == "also" { after } else { v });
+                    }
+                }
                 let f = emit_expr(em, b, &args[1])?;
                 if name == "apply" || name == "also" {
                     let _ = b.call_ind(f, recv);
