@@ -26647,6 +26647,25 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     return Ok(if *op == BinOp::Ne { b.not(eq) } else { eq });
                 }
             }
+            // Kotlin `a < b` / `a <= b` / `a > b` / `a >= b` where `a`'s class declares
+            // `operator fun compareTo(other)`: compare the returned Int (<0 / 0 / >0).
+            if em.kotlin && matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+                if let Some(cls) = receiver_class_of(em, l) {
+                    if let Some(owner) = resolve_method_owner(em, &cls, "compareTo") {
+                        let lv = emit_expr(em, b, l)?;
+                        let rv = emit_expr(em, b, r)?;
+                        if let Some(c) = emit_user_method(em, b, &owner, "compareTo", lv, &[rv], &[(**r).clone()])? {
+                            let z = b.const_i64(0);
+                            return Ok(match op {
+                                BinOp::Lt => b.bin(BinOp::Lt, c, z),
+                                BinOp::Le => b.bin(BinOp::Le, c, z),
+                                BinOp::Gt => b.bin(BinOp::Gt, c, z),
+                                _ => b.bin(BinOp::Ge, c, z),
+                            });
+                        }
+                    }
+                }
+            }
             // Kotlin `a == b` where `a`'s class declares `equals(other)`: structural equality.
             if em.kotlin && (*op == BinOp::Eq || *op == BinOp::Ne) {
                 if let Some(cls) = receiver_class_of(em, l) {
