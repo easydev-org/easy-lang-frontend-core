@@ -35778,6 +35778,52 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 return emit_expr(em, b, &args[0]);
             }
             // Kotlin `Result.success(v)` / `Result.failure(e)`.
+            // Kotlin `compareValues(a, b)` / `compareValuesBy(a, b, selectors...)`: compare
+            // numbers or strings, return -1 / 0 / 1.
+            if em.kotlin && name == "compareValues" && args.len() == 2 {
+                let a = emit_expr(em, b, &args[0])?;
+                let c = emit_expr(em, b, &args[1])?;
+                let tk = b.builtin(easy_lang_ir::B::TypeOf, &[a], Ty::Str);
+                let sk = b.const_str("str");
+                let is_s = b.bin(BinOp::Eq, tk, sk);
+                let z = b.const_i64(0);
+                let one = b.const_i64(1);
+                let neg = b.const_i64(-1);
+                let _ = is_s;
+                let lt = b.bin(BinOp::Lt, a, c);
+                let gt = b.bin(BinOp::Gt, a, c);
+                let g = b.if_else_value(gt, |_| Ok(one), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?;
+                return b.if_else_value(lt, |_| Ok(neg), |_| Ok(g)).map_err(|e| alloc::format!("{}", e));
+            }
+            if em.kotlin && name == "compareValuesBy" && args.len() >= 3 {
+                let a = emit_expr(em, b, &args[0])?;
+                let c = emit_expr(em, b, &args[1])?;
+                let mut res = b.const_i64(0);
+                for sel in &args[2..] {
+                    let f = emit_expr(em, b, sel)?;
+                    let ka = b.call_ind(f, a);
+                    let kc = b.call_ind(f, c);
+                    let tk = b.builtin(easy_lang_ir::B::TypeOf, &[ka], Ty::Str);
+                    let sk = b.const_str("str");
+                    let is_s = b.bin(BinOp::Eq, tk, sk);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let neg = b.const_i64(-1);
+                    let cmp = |b: &mut FnBuilder| -> Result<u32, String> {
+                        let lt = b.bin(BinOp::Lt, ka, kc);
+                        let gt = b.bin(BinOp::Gt, ka, kc);
+                        let g = b.if_else_value(gt, |_| Ok(one), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?;
+                        b.if_else_value(lt, |_| Ok(neg), |_| Ok(g)).map_err(|e| alloc::format!("{}", e))
+                    };
+                    let n = cmp(b)?;
+                    let s = cmp(b)?;
+                    let cur = b.if_else_value(is_s, |_| Ok(s), |_| Ok(n)).map_err(|e| alloc::format!("{}", e))?;
+                    let zero = b.const_i64(0);
+                    let is_zero = b.bin(BinOp::Eq, res, zero);
+                    res = b.if_else_value(is_zero, |_| Ok(cur), |_| Ok(res)).map_err(|e| alloc::format!("{}", e))?;
+                }
+                return Ok(res);
+            }
             if em.kotlin && (name == "Result.success" || name == "__Result_success") && args.len() == 1 {
                 let v = emit_expr(em, b, &args[0])?;
                 let one = b.const_i64(1);
