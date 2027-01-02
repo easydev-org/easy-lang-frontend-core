@@ -10544,6 +10544,96 @@ fn emit_ctor_args(em: &Emitter, b: &mut FnBuilder, fi: u16, args: &[Expr]) -> Re
     Ok(vals)
 }
 
+/// Kotlin `String.split(delim, limit)`: keep the first `limit-1` parts and the unsplit
+/// remainder as the final element (`limit <= 0` -> all parts, `limit == 1` -> whole string).
+/// `parts` must be the full split result, `recv` the original receiver, `delim` the delimiter.
+fn kt_split_apply_limit(b: &mut FnBuilder, recv: u32, delim: u32, parts: u32, lim: u32) -> Result<u32, String> {
+    use easy_lang_ir::{BinOp as BO, CollOp, B};
+    let pn = b.coll_op(CollOp::Len, &[parts]);
+    let z = b.const_i64(0);
+    let one = b.const_i64(1);
+    let le0 = b.bin(BO::Le, lim, z);
+    let need_cut = b.bin(BinOp::Gt, pn, lim);
+    let dlen = b.coll_op(CollOp::Len, &[delim]);
+    let out = b.coll_op(CollOp::NewList, &[]);
+    let pn_n = alloc::format!("__slp_n_{}", b.block_count());
+    let on = alloc::format!("__slp_o_{}", b.block_count());
+    let total = alloc::format!("__slp_t_{}", b.block_count());
+    b.define(&pn_n, parts);
+    b.define(&on, out);
+    b.define(&total, z);
+    b.define("__slp_i", z);
+    let pnc = pn_n.clone(); let onc = on.clone(); let tc = total.clone();
+    b.while_loop(
+        |bb| {
+            let i = bb.load("__slp_i").map_err(|e| alloc::format!("{}", e))?;
+            let lm = bb.const_i64(1);
+            let rem = bb.bin(BO::Sub, lim, lm);
+            let ps = bb.load(&pnc).map_err(|e| alloc::format!("{}", e))?;
+            let n = bb.coll_op(CollOp::Len, &[ps]);
+            let a = bb.bin(BO::Lt, i, rem);
+            let c = bb.bin(BO::Lt, i, n);
+            Ok(bb.bin(BinOp::And, a, c))
+        },
+        |bb| {
+            let i = bb.load("__slp_i").map_err(|e| alloc::format!("{}", e))?;
+            let ps = bb.load(&pnc).map_err(|e| alloc::format!("{}", e))?;
+            let piece = bb.coll_op(CollOp::ListGet, &[ps, i]);
+            let cur = bb.load(&onc).map_err(|e| alloc::format!("{}", e))?;
+            let nx = bb.builtin(B::Append, &[cur, piece], Ty::Unit);
+            bb.define(&onc, nx);
+            let pl = bb.coll_op(CollOp::Len, &[piece]);
+            let t0 = bb.load(&tc).map_err(|e| alloc::format!("{}", e))?;
+            let t1 = bb.bin(BO::Add, t0, pl);
+            let t2 = bb.bin(BO::Add, t1, dlen);
+            bb.define(&tc, t2);
+            let i1 = bb.bin(BO::Add, i, one);
+            bb.define("__slp_i", i1);
+            Ok(())
+        },
+    ).map_err(|e| alloc::format!("{}", e))?;
+    let cut = b.load(&total).map_err(|e| alloc::format!("{}", e))?;
+    let rn = b.coll_op(CollOp::Len, &[recv]);
+    let rem = b.coll_op_ty(CollOp::Slice, &[recv, cut, rn], Ty::Str);
+    let res = b.if_else_value(need_cut, |bb2| {
+        let cur = bb2.load(&on).map_err(|e| alloc::format!("{}", e))?;
+        Ok(bb2.builtin(B::Append, &[cur, rem], Ty::Unit))
+    }, |_| Ok(parts)).map_err(|e| alloc::format!("{}", e))?;
+    b.if_else_value(le0, |_| Ok(parts), |_| Ok(res)).map_err(|e| alloc::format!("{}", e))
+}
+
+/// Kotlin `String.split("")` parts: `["", ...chars, ""]` (empty string -> `["", ""]`).
+fn kt_split_empty_delim_parts(b: &mut FnBuilder, recv: u32) -> u32 {
+    use easy_lang_ir::{BinOp as BO, CollOp, B};
+    let empty = b.const_str("");
+    let chars = b.builtin(B::Split, &[recv, empty], Ty::Unit);
+    let re = b.const_str("");
+    let out = b.coll_op(CollOp::NewList, &[re]);
+    let on = alloc::format!("__sple_o_{}", b.block_count());
+    b.define(&on, out);
+    let n = b.coll_op(CollOp::Len, &[chars]);
+    let z = b.const_i64(0);
+    let one = b.const_i64(1);
+    b.define("__sple_i", z);
+    let oc = on.clone();
+    b.while_loop(
+        |bb| { let i = bb.load("__sple_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+        |bb| {
+            let i = bb.load("__sple_i").map_err(|e| alloc::format!("{}", e))?;
+            let ch = bb.coll_op(CollOp::ListGet, &[chars, i]);
+            let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+            let nx = bb.builtin(B::Append, &[cur, ch], Ty::Unit);
+            bb.define(&oc, nx);
+            let i1 = bb.bin(BinOp::Add, i, one);
+            bb.define("__sple_i", i1);
+            Ok(())
+        },
+    ).map_err(|e| alloc::format!("{}", e)).unwrap();
+    let cur = b.load(&on).unwrap();
+    let re2 = b.const_str("");
+    b.builtin(B::Append, &[cur, re2], Ty::Unit)
+}
+
 fn emit_builtin_method(
     em: &Emitter, b: &mut FnBuilder, kind: RecvKind, name: &str,
     recv: u32, recv_expr: &Expr, av: &[u32], margs: &[Expr],
@@ -10773,11 +10863,31 @@ fn emit_builtin_method(
                     return Ok(Some(b.if_else_value(le0, |_| Ok(parts0), |_| Ok(one_or_more)).map_err(|e| alloc::format!("{}", e))?));
                 }
                 "split" | "Split" if em.kotlin && margs.iter().any(|a| matches!(a, Expr::Call(n, aa) if n == "__named" && aa.len() == 2 && matches!(&aa[0], Expr::Str(k) if k == "ignoreCase"))) && av.len() >= 1 => {
-                    // Kotlin `s.split(delim, ignoreCase = true)`: split case-insensitively by
-                    // lowercasing both the receiver and delimiters.
+                    // Kotlin `s.split(delim, ignoreCase = true[, limit = N])`: split
+                    // case-insensitively by lowercasing both the receiver and delimiters.
                     let lrecv = b.builtin(B::Lower, &[recv], Ty::Str);
                     let delim = if matches!(margs.first(), Some(Expr::Str(_))) { av[0] } else { av[av.len() - 1] };
+                    let mut named_limit: Option<Expr> = None;
+                    for a in margs.iter() {
+                        if let Expr::Call(n, aa) = a {
+                            if n == "__named" && aa.len() == 2 {
+                                if let Expr::Str(k) = &aa[0] {
+                                    if k == "limit" { named_limit = Some(aa[1].clone()); }
+                                }
+                            }
+                        }
+                    }
                     let ldelim = b.builtin(B::Lower, &[delim], Ty::Str);
+                    let is_empty_delim = matches!(margs.first(), Some(Expr::Str(t)) if t.is_empty());
+                    if is_empty_delim {
+                        // Empty delimiter: `["", ...chars, ""]` then apply ignoreCase/limit.
+                        let parts = kt_split_empty_delim_parts(b, recv);
+                        if let Some(le) = named_limit {
+                            let limv = emit_expr(em, b, &le)?;
+                            return Ok(Some(kt_split_apply_limit(b, recv, delim, parts, limv)?));
+                        }
+                        return Ok(Some(parts));
+                    }
                     let parts = b.builtin(B::Split, &[lrecv, ldelim], Ty::Unit);
                     // Re-slice the ORIGINAL receiver by the lowercased parts' lengths to restore case.
                     let pn = b.coll_op(CollOp::Len, &[parts]);
@@ -10810,7 +10920,12 @@ fn emit_builtin_method(
                             Ok(())
                         },
                     ).map_err(|e| alloc::format!("{}", e))?;
-                    return Ok(Some(b.load(&on).map_err(|e| alloc::format!("{}", e))?));
+                    let got = b.load(&on).map_err(|e| alloc::format!("{}", e))?;
+                    if let Some(le) = named_limit {
+                        let limv = emit_expr(em, b, &le)?;
+                        return Ok(Some(kt_split_apply_limit(b, recv, delim, got, limv)?));
+                    }
+                    return Ok(Some(got));
                 }
                 "split" | "Split" if em.kotlin && av.len() >= 2 && matches!(margs.get(1), Some(Expr::Str(_))) => {
                     // `s.split(delim, delim2, ...)` with a string first arg: split on any
@@ -10851,6 +10966,11 @@ fn emit_builtin_method(
                 "split" | "Split" if em.kotlin && av.len() == 2 => {
                     // Kotlin `s.split(delim, limit)`: split, then keep the first `limit-1` parts and
                     // the unsplit remainder as the final element (limit <= 0 -> all parts).
+                    let is_empty_sep = matches!(margs.first(), Some(Expr::Str(t)) if t.is_empty());
+                    if is_empty_sep {
+                        let parts = kt_split_empty_delim_parts(b, recv);
+                        return Ok(Some(kt_split_apply_limit(b, recv, av[0], parts, av[1])?));
+                    }
                     let parts = b.builtin(B::Split, &[recv, av[0]], Ty::Unit);
                     let pn = b.coll_op(CollOp::Len, &[parts]);
                     let z = b.const_i64(0);
@@ -11414,6 +11534,9 @@ fn emit_builtin_method(
                     }
                     // C# `s.Split(',')` passes a char literal (encoded as its code point): rebuild
                     // the 1-character separator string at compile time.
+                    if em.kotlin && matches!(margs.first(), Some(Expr::Str(t)) if t.is_empty()) {
+                        return Ok(Some(kt_split_empty_delim_parts(b, recv)));
+                    }
                     let sep = match margs.first() {
                         Some(Expr::Int(cp)) if *cp >= 0 && *cp < 128 => b.const_str(&alloc::string::String::from(*cp as u8 as char)),
                         _ => av[0],
