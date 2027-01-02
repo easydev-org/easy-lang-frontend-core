@@ -276,6 +276,67 @@ fn tokenize_with(src: &str, interp: bool, dart_single: bool) -> Result<Vec<Tk>, 
             out.extend(parts);
             continue;
         }
+        // Kotlin raw (triple-quoted) string `"""..."""`: no escape processing, may span lines and
+        // support `$name` / `${expr}` templates.
+        if c == b'"' && i + 2 < b.len() && b[i + 1] == b'"' && b[i + 2] == b'"' {
+            let mut j = i + 3;
+            let mut found = None;
+            while j + 2 < b.len() {
+                if b[j] == b'"' && b[j + 1] == b'"' && b[j + 2] == b'"' { found = Some(j); break; }
+                j += 1;
+            }
+            let Some(j) = found else { return Err("demo: unterminated raw string".to_string()); };
+            let content = &b[i + 3..j];
+            i = j + 3;
+            if interp && content.contains(&b'$') {
+                // Interpolated raw string: reuse the normal template parser on a synthetic
+                // double-quoted string where `\` and `"` are safe (content is raw, so just scan).
+                let mut parts: Vec<Tk> = Vec::new();
+                let mut lit: Vec<u8> = Vec::new();
+                let mut started = false;
+                macro_rules! join2 { () => { if started { parts.push(Tk::Op("+")); } started = true; } }
+                macro_rules! flush2 { () => { if !lit.is_empty() { join2!(); parts.push(Tk::Str(String::from_utf8_lossy(&lit).into_owned())); lit.clear(); } } }
+                let mut k = 0usize;
+                while k < content.len() {
+                    if content[k] == b'$' && k + 1 < content.len() {
+                        if content[k + 1] == b'{' {
+                            flush2!(); join2!();
+                            k += 2;
+                            let st = k;
+                            let mut depth = 1i32;
+                            while k < content.len() && depth > 0 {
+                                if content[k] == b'{' { depth += 1; } else if content[k] == b'}' { depth -= 1; if depth == 0 { break; } }
+                                k += 1;
+                            }
+                            let inner = core::str::from_utf8(&content[st..k]).map_err(|_| "utf8")?.to_string();
+                            k += 1;
+                            parts.push(Tk::Id(String::from("str"))); parts.push(Tk::Op("("));
+                            for t in tokenize_with(&inner, interp, dart_single)? { if !matches!(t, Tk::Eof) { parts.push(t); } }
+                            parts.push(Tk::Op(")"));
+                            continue;
+                        }
+                        if content[k + 1].is_ascii_alphabetic() || content[k + 1] == b'_' {
+                            flush2!(); join2!();
+                            k += 1;
+                            let st = k;
+                            while k < content.len() && (content[k].is_ascii_alphanumeric() || content[k] == b'_') { k += 1; }
+                            let nm = core::str::from_utf8(&content[st..k]).map_err(|_| "utf8")?.to_string();
+                            parts.push(Tk::Id(String::from("str"))); parts.push(Tk::Op("("));
+                            parts.push(Tk::Id(nm));
+                            parts.push(Tk::Op(")"));
+                            continue;
+                        }
+                    }
+                    lit.push(content[k]);
+                    k += 1;
+                }
+                if !lit.is_empty() || !started { flush2!(); }
+                out.extend(parts);
+                continue;
+            }
+            out.push(Tk::Str(String::from_utf8_lossy(content).into_owned()));
+            continue;
+        }
         if c == b'"' || c == b'\'' {
             let quote = c;
             i += 1;

@@ -6687,13 +6687,14 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             "toString" | "toUpperCase" | "toLowerCase" | "trim" | "substring" | "replace"
             | "charAt" | "upper" | "lower" | "strip" | "uppercase" | "lowercase" | "replaceAll"
             | "uppercaseChar" | "lowercaseChar" | "trimStart" | "trimEnd" | "toInt" | "toDouble"
-            | "repeat" | "removePrefix" | "removeSuffix" | "padStart" | "padEnd" | "lines"
+            | "repeat" | "removePrefix" | "removeSuffix" | "padStart" | "padEnd"
             | "trim" | "maxOrNull" | "minOrNull" | "elementAt" | "elementAtOrNull" | "single" | "singleOrNull" | "joinToString"
             | "replaceAfter" | "replaceBefore" | "replaceAfterLast" | "replaceBeforeLast" | "trimIndent" | "replaceIndent" | "prependIndent" | "toRegex"
             | "replaceRange" | "removeRange" | "subSequence" | "orEmpty"
             | "firstOrNull" | "lastOrNull" | "concatToString"
             => RecvKind::Str,
             "toMutableList" => RecvKind::List,
+            "lines" | "lineSequence" => RecvKind::List,
             "lineSequence" => RecvKind::List,
             "keys" | "Keys" | "instanceMembers" | "associateWith" | "associateBy" | "associate" | "groupBy" | "groupingBy" | "eachCount" | "mapValues" | "mapKeys" | "merge" | "computeIfAbsent" | "replaceAll" | "removeIf" | "filterValues" | "filterKeys" | "getOrNull" | "getOrElse" | "getOrDefault" => RecvKind::Dict,
             "keySet" | "values" | "entrySet" | "toArray" | "asList" | "subList" => RecvKind::List,
