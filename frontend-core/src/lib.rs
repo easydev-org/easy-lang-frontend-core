@@ -20886,6 +20886,30 @@ fn obj_fields_with_tag(sd: &StructDecl) -> Vec<&str> {
     ns
 }
 
+/// For a freshly constructed Kotlin object whose class chain declares `toString()`, snapshot
+/// the rendered string into the hidden `__tostr` field so collections, `joinToString`,
+/// string templates and `println` of containers can render it (instead of `obj#N`).
+fn attach_obj_tostr(em: &Emitter, b: &mut FnBuilder, obj: u32, cls: &str) -> Result<u32, String> {
+    if !em.kotlin { return Ok(obj); }
+    let mut cur = Some(cls.to_string());
+    while let Some(c) = cur {
+        let Some(sd) = em.structs.get(&c) else { break; };
+        let tn = if sd.methods.iter().any(|m| m.name == "toString") {
+            Some("toString")
+        } else if sd.methods.iter().any(|m| m.name == "ToString") {
+            Some("ToString")
+        } else { None };
+        if let Some(tn) = tn {
+            if let Some(r) = emit_user_method(em, b, &c, tn, obj, &[], &[])? {
+                b.obj_set(obj, "__tostr", r);
+            }
+            break;
+        }
+        cur = sd.base.clone();
+    }
+    Ok(obj)
+}
+
 /// True if `class` is `target` or derives from it (walking `class_chain`).
 fn class_is(em: &Emitter, class: &str, target: &str) -> bool {
     em.class_chain.get(class).map(|cs| cs.iter().any(|c| c == target)).unwrap_or(class == target)
@@ -37646,6 +37670,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                             }
                         }
                     }
+                    let obj = if em.kotlin { attach_obj_tostr(em, b, obj, tyname)? } else { obj };
                     return Ok(obj);
                 }
                 // A standard exception (`new IllegalArgumentException("msg")`) or another known
@@ -39689,6 +39714,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     for v in emit_ctor_args(em, b, fi, args)? { cav.push(v); }
                     let rt = ret_ty_of(em, fi);
                     b.call(fi, &cav, rt);
+                    if em.kotlin { attach_obj_tostr(em, b, rec, &target)?; }
                     rec
                 } else {
                     // No constructor: assign positional args to fields in order.
@@ -39701,6 +39727,7 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                             _ => b.field_set(r, &fnames[i], v),
                         };
                     }
+                    if em.kotlin { attach_obj_tostr(em, b, r, &target)?; }
                     r
                 }
             } else if b.load("this").is_ok() && {
