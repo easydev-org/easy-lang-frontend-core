@@ -13477,11 +13477,13 @@ fn emit_builtin_method(
                     let after_start = b.bin(BO::Add, idx, dn);
                     let after = b.coll_op_ty(CollOp::Slice, &[recv, after_start, n], Ty::Str);
                     // Kotlin `substringAfter(delim, missingDelimiterValue)`: the 2nd argument is
-                    // returned when the delimiter is absent (default: `recv` for Before, `""` after).
+                    // returned when the delimiter is absent; the default is `this` (both Before
+                    // and After).
                     let empty = b.const_str("");
-                    let missing = if av.len() == 2 { av[1] } else { empty };
+                    let missing = if av.len() == 2 { av[1] } else { recv };
+                    let _ = empty;
                     let (when_has, when_not) = if name.starts_with("substringBefore") {
-                        (before, if av.len() == 2 { missing } else { recv })
+                        (before, missing)
                     } else { (after, missing) };
                     return Ok(Some(b.if_else_value(has, |_| Ok(when_has), |_| Ok(when_not)).map_err(|e| alloc::format!("{}", e))?));
                 }
@@ -42631,7 +42633,8 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     | "removePrefix" | "removeSuffix" | "repeat" | "toInt" | "toDouble" | "substring"
                     | "isNotEmpty" | "isNotBlank" | "isBlank" | "replaceFirstChar" | "capitalize"
                     | "decapitalize" | "toLongOrNull" | "toIntOrNull" | "toDoubleOrNull"
-                    | "lines" | "lineSequence")
+                    | "lines" | "lineSequence"
+                    | "substringBefore" | "substringAfter" | "substringBeforeLast" | "substringAfterLast")
                 {
                     let rv = emit_expr(em, b, recv)?;
                     let mut av = Vec::new();
