@@ -6675,6 +6675,12 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             RecvKind::Str => RecvKind::Str,
             _ => if m == "concat" { RecvKind::Str } else { RecvKind::List },
         },
+        // `n.toDouble()` on a numeric/unknown receiver yields a number (not a String): keep the
+        // kind Unknown so numeric extensions (`isFinite()`, `isInfinite()`, ...) dispatch.
+        Expr::Method(r, m, _) if m == "toDouble" => match recv_kind_of(em, r) {
+            RecvKind::Str => RecvKind::Str,
+            _ => RecvKind::Unknown,
+        },
         Expr::Method(_, m, args) if m == "collect" && is_joining_collector(args.first()) => RecvKind::Str,
         Expr::Method(r, m, _) if matches!(m.as_str(), "count" | "sum" | "reduce" | "anyMatch" | "allMatch" | "noneMatch") && jamo_stream_class_of(em, r).is_some() => RecvKind::Unknown,
         Expr::Method(_, m, _) => match m.as_str() {
@@ -40116,6 +40122,34 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                             let half = b.const_f64(0.5);
                             let shifted = b.bin(BinOp::Add, fv, half);
                             return Ok(b.builtin(easy_lang_ir::B::NumFloor, &[shifted], Ty::I64));
+                        }
+                        "isNaN" if margs.is_empty() => {
+                            // Kotlin `x.isNaN()`: true only for NaN (Float; integer receivers are never NaN).
+                            let rv = emit_expr(em, b, recv)?;
+                            let fv = if matches!(b.ty_of(rv), Ty::F64 | Ty::F32) { rv } else { b.builtin(easy_lang_ir::B::ToDouble, &[rv], Ty::F64) };
+                            return Ok(b.bin(BinOp::Ne, fv, fv));
+                        }
+                        "isInfinite" if margs.is_empty() => {
+                            // Kotlin `x.isInfinite()`: +Inf or -Inf.
+                            let rv = emit_expr(em, b, recv)?;
+                            let fv = if matches!(b.ty_of(rv), Ty::F64 | Ty::F32) { rv } else { b.builtin(easy_lang_ir::B::ToDouble, &[rv], Ty::F64) };
+                            let pinf = b.const_f64(f64::INFINITY);
+                            let ninf = b.const_f64(f64::NEG_INFINITY);
+                            let a = b.bin(BinOp::Eq, fv, pinf);
+                            let c = b.bin(BinOp::Eq, fv, ninf);
+                            return Ok(b.bin(BinOp::Or, a, c));
+                        }
+                        "isFinite" if margs.is_empty() => {
+                            // Kotlin `x.isFinite()`: neither NaN nor infinite.
+                            let rv = emit_expr(em, b, recv)?;
+                            let fv = if matches!(b.ty_of(rv), Ty::F64 | Ty::F32) { rv } else { b.builtin(easy_lang_ir::B::ToDouble, &[rv], Ty::F64) };
+                            let not_nan = b.bin(BinOp::Eq, fv, fv);
+                            let pinf = b.const_f64(f64::INFINITY);
+                            let ninf = b.const_f64(f64::NEG_INFINITY);
+                            let ne_p = b.bin(BinOp::Ne, fv, pinf);
+                            let ne_n = b.bin(BinOp::Ne, fv, ninf);
+                            let a = b.bin(BinOp::And, not_nan, ne_p);
+                            return Ok(b.bin(BinOp::And, a, ne_n));
                         }
                         "floor" | "ceil" | "round" if margs.is_empty() => {
                             let rv = emit_expr(em, b, recv)?;
