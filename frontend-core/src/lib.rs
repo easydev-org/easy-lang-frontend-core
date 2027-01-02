@@ -27202,6 +27202,13 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     let r_s = b.builtin(easy_lang_ir::B::Str, &[rv], Ty::Str);
                     let l_s2 = b.if_else_value(l_is, |_| Ok(lv), |_| Ok(l_s)).map_err(|e| alloc::format!("{}", e))?;
                     let r_s2 = b.if_else_value(r_is, |_| Ok(rv), |_| Ok(r_s)).map_err(|e| alloc::format!("{}", e))?;
+                    // List operands at runtime (`fold(listOf<Int>()) { acc, x -> acc + x }`):
+                    // both lists -> concat; left list -> append; right list -> prepend.
+                    let lk = b.const_str("list");
+                    let rk = b.const_str("list");
+                    let l_is_l = b.bin(BinOp::Eq, l_tk, lk);
+                    let r_is_l = b.bin(BinOp::Eq, r_tk, rk);
+                    let either_l = b.bin(BinOp::Or, l_is_l, r_is_l);
                     // Float promotion inside the numeric branch (lambda `it` holding a Double,
                     // e.g. `listOf(2.5).map { it + 1 }`): compute the sum as a double and convert
                     // back to an int when neither operand is a float, so the if-else join keeps
@@ -27214,20 +27221,35 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         let l_f = b.bin(BinOp::Eq, l_tk, flk);
                         let r_f = b.bin(BinOp::Eq, r_tk, flk);
                         let any_f = b.bin(BinOp::Or, l_f, r_f);
-                        return b.if_else_value(either,
-                            |bb| Ok(bb.bin(BinOp::Add, l_s2, r_s2)),
-                            |bb| {
-                                bb.if_else_value(any_f, |b2| {
-                                    let l_d = b2.builtin(easy_lang_ir::B::ToDouble, &[lv], Ty::F64);
-                                    let r_d = b2.builtin(easy_lang_ir::B::ToDouble, &[rv], Ty::F64);
-                                    Ok(b2.bin(BinOp::Add, l_d, r_d))
-                                }, |b2| Ok(b2.bin(BinOp::Add, lv, rv)))
-                            },
+                        let l_d = b.builtin(easy_lang_ir::B::ToDouble, &[lv], Ty::F64);
+                        let r_d = b.builtin(easy_lang_ir::B::ToDouble, &[rv], Ty::F64);
+                        let sum_d = b.bin(BinOp::Add, l_d, r_d);
+                        let sum_i = b.bin(BinOp::Add, lv, rv);
+                        let list_arm = b.if_else_value(l_is_l,
+                            |bb| bb.if_else_value(r_is_l,
+                                |b3| Ok(b3.coll_op(easy_lang_ir::CollOp::Concat, &[lv, rv])),
+                                |b3| { let one_r = b3.coll_op(easy_lang_ir::CollOp::NewList, &[rv]); Ok(b3.coll_op(easy_lang_ir::CollOp::Concat, &[lv, one_r])) }),
+                            |b3| { let one_l = b3.coll_op(easy_lang_ir::CollOp::NewList, &[lv]); Ok(b3.coll_op(easy_lang_ir::CollOp::Concat, &[one_l, rv])) },
+                        ).map_err(|e| alloc::format!("{}", e))?;
+                        let num_arm = b.if_else_value(any_f, |_| Ok(sum_d), |_| Ok(sum_i)).map_err(|e| alloc::format!("{}", e))?;
+                        return b.if_else_value(either_l,
+                            |_| Ok(list_arm),
+                            |bb| bb.if_else_value(either,
+                                |b3| Ok(b3.bin(BinOp::Add, l_s2, r_s2)),
+                                |b3| Ok(num_arm)),
                         ).map_err(|e| alloc::format!("{}", e));
                     }
-                    return b.if_else_value(either,
-                        |bb| Ok(bb.bin(BinOp::Add, l_s2, r_s2)),
-                        |bb| Ok(bb.bin(BinOp::Add, lv, rv)),
+                    let list_arm = b.if_else_value(l_is_l,
+                        |bb| bb.if_else_value(r_is_l,
+                            |b3| Ok(b3.coll_op(easy_lang_ir::CollOp::Concat, &[lv, rv])),
+                            |b3| { let one_r = b3.coll_op(easy_lang_ir::CollOp::NewList, &[rv]); Ok(b3.coll_op(easy_lang_ir::CollOp::Concat, &[lv, one_r])) }),
+                        |b3| { let one_l = b3.coll_op(easy_lang_ir::CollOp::NewList, &[lv]); Ok(b3.coll_op(easy_lang_ir::CollOp::Concat, &[one_l, rv])) },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    return b.if_else_value(either_l,
+                        |_| Ok(list_arm),
+                        |bb| bb.if_else_value(either,
+                            |b3| Ok(b3.bin(BinOp::Add, l_s2, r_s2)),
+                            |b3| Ok(b3.bin(BinOp::Add, lv, rv))),
                     ).map_err(|e| alloc::format!("{}", e));
                 }
             }
