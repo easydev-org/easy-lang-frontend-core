@@ -1241,12 +1241,41 @@ impl P {
             name = self.ident()?;
             let (mut p, r) = self.parse_sig()?;
             defs = self.cur_defaults.clone();
+            let is_ext_fn = recv_param.is_some();
             if let Some(rp) = recv_param { p.insert(0, rp); defs.insert(0, None); }
             params = p; ret = r;
+            // Extension function body: record the receiver type so `size`/`length`/`isEmpty`
+            // inside the body resolve to the receiver's properties (`fun List<T>.second()`).
+            if self.syn.kotlin && params.first().map(|(n, _)| n == "this").unwrap_or(false) {
+                self.cur_locals.clear();
+                for (pn, _) in &params { self.cur_locals.push(pn.clone()); }
+            }
             // Kotlin expression-bodied function `fun sq(x: Int): Int = x * x`.
             if self.syn.kotlin && self.at_op("=") {
                 self.i += 1;
-                let expr = self.expr()?;
+                let mut expr = self.expr()?;
+                // Extension receiver property access: `fun String.describe() = "$this:${length}"`
+                // — bare `size`/`length`/`isEmpty`/`isNotEmpty` refer to the receiver.
+                if is_ext_fn {
+                    fn rw_recv_props(e: &mut Expr) {
+                        match e {
+                            Expr::Var(n) if matches!(n.as_str(), "size" | "length" | "isEmpty" | "isNotEmpty") => {
+                                *e = Expr::Field(Box::new(Expr::Var(String::from("this"))), n.clone());
+                            }
+                            Expr::Call(n, a) if a.is_empty() && matches!(n.as_str(), "isEmpty" | "isNotEmpty") => {
+                                *e = Expr::Method(Box::new(Expr::Var(String::from("this"))), n.clone(), Vec::new());
+                            }
+                            Expr::Bin(_, a, b) => { rw_recv_props(a); rw_recv_props(b); }
+                            Expr::Neg(a) | Expr::Not(a) => rw_recv_props(a),
+                            Expr::Call(_, a) | Expr::List(a) => for x in a { rw_recv_props(x); },
+                            Expr::Method(r, _, a) => { rw_recv_props(r); for x in a { rw_recv_props(x); } }
+                            Expr::Index(a, b) => { rw_recv_props(a); rw_recv_props(b); }
+                            Expr::Field(a, _) => rw_recv_props(a),
+                            _ => {}
+                        }
+                    }
+                    rw_recv_props(&mut expr);
+                }
                 self.end_stmt()?;
                 let body = alloc::vec![Stmt::Return(expr)];
                 return Ok(Func { name, tparams, params, ret, body, is_static: false, is_export, defaults: defs.clone() });
@@ -1408,6 +1437,37 @@ impl P {
         if self.at_op("=") { self.i += 1; }
         self.eat_op("{")?;
         let mut body = self.parse_block_body()?;
+        // Extension function block body: bare receiver properties (`size`, `length`, ...) become
+        // `this.<prop>`.
+        if self.syn.kotlin && params.first().map(|(n, _)| n == "this").unwrap_or(false) {
+            fn rw_rp_e(e: &mut Expr) {
+                match e {
+                    Expr::Var(n) if matches!(n.as_str(), "size" | "length" | "isEmpty" | "isNotEmpty") => {
+                        *e = Expr::Field(Box::new(Expr::Var(String::from("this"))), n.clone());
+                    }
+                    Expr::Call(n, a) if a.is_empty() && matches!(n.as_str(), "isEmpty" | "isNotEmpty") => {
+                        *e = Expr::Method(Box::new(Expr::Var(String::from("this"))), n.clone(), Vec::new());
+                    }
+                    Expr::Bin(_, a, b) => { rw_rp_e(a); rw_rp_e(b); }
+                    Expr::Neg(a) | Expr::Not(a) => rw_rp_e(a),
+                    Expr::Call(_, a) | Expr::List(a) => for x in a { rw_rp_e(x); },
+                    Expr::Method(r, _, a) => { rw_rp_e(r); for x in a { rw_rp_e(x); } }
+                    Expr::Index(a, b) => { rw_rp_e(a); rw_rp_e(b); }
+                    Expr::Field(a, _) => rw_rp_e(a),
+                    _ => {}
+                }
+            }
+            fn rw_rp_s(st: &mut Stmt) {
+                match st {
+                    Stmt::Let(_, _, e) | Stmt::Assign(_, e) | Stmt::ExprStmt(e) | Stmt::Return(e) | Stmt::Throw(e) => rw_rp_e(e),
+                    Stmt::If(c, t, e) => { rw_rp_e(c); for x in t { rw_rp_s(x); } for x in e { rw_rp_s(x); } }
+                    Stmt::While(c, b) | Stmt::ForEach(_, c, b) => { rw_rp_e(c); for x in b { rw_rp_s(x); } }
+                    Stmt::Block(b) => for x in b { rw_rp_s(x); },
+                    _ => {}
+                }
+            }
+            for st in body.iter_mut() { rw_rp_s(st); }
+        }
         if self.syn.implicit_return {
             // Groovy/Scala style: the last expression is the function's value. Only convert when the
             // last statement is a bare expression — do NOT pop a non-expression statement (that would
