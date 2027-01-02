@@ -14878,12 +14878,16 @@ fn emit_builtin_method(
                     if let Some(v) = sorted { return Ok(Some(b.builtin(B::Reversed, &[v], Ty::Unit))); }
                     return Ok(None);
                 }
-                "sort" | "Sort" | "sorted" if av.is_empty() || !em.kotlin => {
+                "sort" | "Sort" | "sorted" if (av.is_empty() && !em.kotlin) || (em.kotlin && matches!(name, "sort" | "Sort")) => {
                     // In-place ascending sort: returns the sorted list value and rebinds the receiver
                     // variable (arrays are passed by reference to the same list cell on most targets).
                     let sorted = b.builtin(B::Sorted, &[recv], Ty::Unit);
                     store_recv_value(em, b, recv_expr, sorted);
                     return Ok(Some(sorted));
+                }
+                "sorted" if em.kotlin && av.is_empty() => {
+                    // Kotlin `List.sorted()`: a NEW sorted list; the receiver is not mutated.
+                    return Ok(Some(b.builtin(B::Sorted, &[recv], Ty::Unit)));
                 }
                 "binarySearch" if em.kotlin && (av.len() == 2 || (av.len() == 1 && matches!(margs.first(), Some(Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..)))) ) => {
                     // Kotlin `xs.binarySearch { it.compareTo(key) }` / `binarySearch(key) { cmp }`:
