@@ -20072,6 +20072,20 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
                 };
                 if let Some(t) = et { em.list_elem.borrow_mut().insert(n.clone(), t); }
             }
+            // `val xs = listOf(1, 2, 3)` / `listOf("a", "b")`: record the element type.
+            if let Expr::Call(cn, xs) = e {
+                if matches!(cn.as_str(), "listOf" | "mutableListOf" | "arrayListOf" | "setOf" | "mutableSetOf" | "intArrayOf" | "longArrayOf" | "doubleArrayOf") {
+                    if let Some(first) = xs.first() {
+                        let et = match first {
+                            Expr::Int(_) | Expr::Neg(_) | Expr::Float(_) | Expr::Bool(_) => Some(Ty::I64),
+                            Expr::Str(_) => Some(Ty::Str),
+                            Expr::List(_) => Some(Ty::Unit),
+                            _ => None,
+                        };
+                        if let Some(t) = et { em.list_elem.borrow_mut().insert(n.clone(), t); }
+                    }
+                }
+            }
         }
         Stmt::Assign(n, e) => {
             if let Expr::Record(_) = e { em.obj_literal_aliases.borrow_mut().insert(n.clone(), e.clone()); }
@@ -20113,6 +20127,19 @@ fn emit_stmt(em: &Emitter, b: &mut FnBuilder, s: &Stmt) -> Result<(), String> {
                     _ => None,
                 };
                 if let Some(t) = et { em.list_elem.borrow_mut().insert(n.clone(), t); }
+            }
+            if let Expr::Call(cn, xs) = e {
+                if matches!(cn.as_str(), "listOf" | "mutableListOf" | "arrayListOf" | "setOf" | "mutableSetOf" | "intArrayOf" | "longArrayOf" | "doubleArrayOf") {
+                    if let Some(first) = xs.first() {
+                        let et = match first {
+                            Expr::Int(_) | Expr::Neg(_) | Expr::Float(_) | Expr::Bool(_) => Some(Ty::I64),
+                            Expr::Str(_) => Some(Ty::Str),
+                            Expr::List(_) => Some(Ty::Unit),
+                            _ => None,
+                        };
+                        if let Some(t) = et { em.list_elem.borrow_mut().insert(n.clone(), t); }
+                    }
+                }
             }
         }
         Stmt::ExprStmt(e) => { let _ = emit_expr(em, b, e)?; }
@@ -20871,7 +20898,35 @@ fn emit_foreach(em: &Emitter, b: &mut FnBuilder, var: &str, coll: &Expr, body: &
                 let simple = t.rsplit('.').next().unwrap_or(t);
                 simple == "String" || simple == "string"
             }).unwrap_or(false);
-        if !known_str {
+        // A loop variable already recorded as a numeric/boolean scalar (`for (k in 1..4)`,
+        // `for (i in 0 until n)`) must not be retyped as a List: `s += k` would then append
+        // to a list instead of adding numbers.
+        let scalar_kind = matches!(em.var_kinds.borrow().get(var), Some(RecvKind::Unknown));
+        let scalar_ty = em.var_types.borrow().get(var).map(|t| {
+            let simple = t.rsplit('.').next().unwrap_or(t);
+            matches!(simple, "int" | "long" | "short" | "byte" | "double" | "float" | "boolean" | "Int" | "Long" | "Double" | "Float" | "Boolean")
+        }).unwrap_or(false);
+        // Range loops (`for (i in 1..n)` / `until` / `downTo` / `step`) iterate integers.
+        let range_iter = matches!(coll, Expr::Call(n, _) if matches!(n.as_str(), "__range" | "__range_step" | "__down_to" | "__until"));
+        // Literal lists of numbers/booleans (`for (k in listOf(1, 2, 3))`) iterate scalars;
+        // literal lists of strings iterate strings.
+        let lit_list = match coll {
+            Expr::Call(n, xs) if matches!(n.as_str(), "listOf" | "mutableListOf" | "arrayListOf" | "intArrayOf" | "longArrayOf" | "doubleArrayOf") && !xs.is_empty() => Some(xs),
+            Expr::List(xs) if !xs.is_empty() => Some(xs),
+            _ => None,
+        };
+        let scalar_elems = lit_list.map(|xs| xs.iter().all(|x| matches!(x, Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Neg(_)))).unwrap_or(false);
+        let str_elems = lit_list.map(|xs| xs.iter().all(|x| matches!(x, Expr::Str(_)))).unwrap_or(false)
+            || (matches!(coll, Expr::Var(v) if matches!(em.list_elem.borrow().get(v), Some(Ty::Str)))
+                && !matches!(recv_kind_of(em, coll), RecvKind::Dict));
+        // Numeric collections: `listOf(1,2,3)`, `.values`/`.keys` views of a map of ints, and
+        // numeric-list variables tracked by list_elem.
+        let scalar_var_elems = matches!(coll, Expr::Var(v) if matches!(em.list_elem.borrow().get(v), Some(Ty::I64)) && !matches!(recv_kind_of(em, coll), RecvKind::Dict))
+            || matches!(coll, Expr::Field(base, f) if (f == "values" || f == "keys") && matches!(recv_kind_of(em, base), RecvKind::Dict))
+            || matches!(coll, Expr::Method(base, m, _) if (m == "values" || m == "keys") && matches!(recv_kind_of(em, base), RecvKind::Dict));
+        if str_elems && !known_str {
+            em.var_kinds.borrow_mut().insert(var.to_string(), RecvKind::Str);
+        } else if !known_str && !scalar_kind && !scalar_ty && !range_iter && !scalar_elems && !scalar_var_elems {
             em.var_kinds.borrow_mut().insert(var.to_string(), RecvKind::List);
         }
     }
