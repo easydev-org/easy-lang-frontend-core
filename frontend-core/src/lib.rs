@@ -36483,8 +36483,13 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         match prev_k { Some(k) => { em.var_kinds.borrow_mut().insert(pname.clone(), k); }, None => { em.var_kinds.borrow_mut().remove(&pname); } }
                         match prev_t { Some(t) => { em.var_types.borrow_mut().insert(pname.clone(), t); }, None => { em.var_types.borrow_mut().remove(&pname); } }
                         let v = res?;
-                        // `apply`/`also` return the (possibly rebound/mutated) receiver.
+                        // `apply`/`also` return the (possibly rebound/mutated) receiver; an in-place
+                        // mutation inside (`l.also { it.sort() }`, `l.apply { reverse() }`) rebinds
+                        // `it`, so write the final value back to the receiver variable.
                         let after = b.load(&pname).unwrap_or(recv);
+                        if name == "apply" || name == "also" {
+                            store_recv_value(em, b, &args[0], after);
+                        }
                         return Ok(if name == "apply" || name == "also" { after } else { v });
                     }
                 }
@@ -43387,7 +43392,8 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         | "sorted" | "sortedDescending" | "sortedBy" | "sortedByDescending" | "sortedWith" | "reversed" | "distinct" | "filter" | "filterNot"
                         | "take" | "drop" | "takeLast" | "dropLast" | "takeWhile" | "dropWhile" | "flatten" | "zipWithNext" | "chunked" | "windowed"
                         | "indexOf" | "lastIndexOf" | "indexOfFirst" | "indexOfLast" | "toMutableList" | "toSet" | "joinToString" | "sum" | "average" | "maxOrNull" | "minOrNull"
-                        | "fold" | "reduce" | "reduceOrNull" | "foldRight" | "reduceRight" | "foldIndexed" | "reduceIndexed" | "runningFold" | "runningReduce" | "scan")
+                        | "fold" | "reduce" | "reduceOrNull" | "foldRight" | "reduceRight" | "foldIndexed" | "reduceIndexed" | "runningFold" | "runningReduce" | "scan"
+                        | "sortBy" | "sortByDescending" | "sortWith" | "sortDescending")
                 {
                     let rv = emit_expr(em, b, recv)?;
                     let mut av = Vec::new();
