@@ -39424,6 +39424,12 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                     else { b.apply(fv, &rest) });
             }
             if target == "print" {
+                // Kotlin `println()` (no arguments): print an empty line.
+                if em.kotlin && args.is_empty() {
+                    let empty = b.const_str("");
+                    b.print(empty);
+                    return Ok(b.const_i64(0));
+                }
                 // Multiple arguments: print each in order (Pascal writeln(a, b) etc.). A user
                 // class with its own `toString()` method is formatted via that method.
                 for (k, a) in av.iter().enumerate() {
