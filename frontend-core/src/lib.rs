@@ -12922,22 +12922,31 @@ fn emit_builtin_method(
                 }
                 "toRegex" if em.kotlin => {
                     // Kotlin `String.toRegex([option])`: regex value `[pattern, cs, ml, da, un]`.
-                    let mut cs = b.const_i64(1);
-                    let ml = b.const_i64(0);
-                    let da = b.const_i64(0);
                     let un = b.const_i64(0);
+                    let mut cs = b.const_i64(1);
+                    let mut ml = b.const_i64(0);
+                    let mut da = b.const_i64(0);
                     for a in margs.iter() {
-                        if let Expr::Field(base, f) = a {
-                            if matches!(&**base, Expr::Var(v) if v == "RegexOption") {
-                                match f.as_str() {
-                                    "IGNORE_CASE" => cs = b.const_i64(0),
-                                    "DOT_MATCHES_ALL" => { let _ = &da; }
-                                    _ => {}
+                        fn apply_opt2(opt: &Expr, cs: &mut u32, ml: &mut u32, da: &mut u32, b: &mut FnBuilder) {
+                            if let Expr::Field(base, f) = opt {
+                                if matches!(&**base, Expr::Var(v) if v == "RegexOption") {
+                                    match f.as_str() {
+                                        "IGNORE_CASE" => *cs = b.const_i64(0),
+                                        "MULTILINE" => *ml = b.const_i64(1),
+                                        "DOT_MATCHES_ALL" => *da = b.const_i64(1),
+                                        _ => {}
+                                    }
                                 }
                             }
                         }
+                        apply_opt2(a, &mut cs, &mut ml, &mut da, b);
+                        if let Expr::Call(n2, xs) = a {
+                            if matches!(n2.as_str(), "setOf" | "mutableSetOf" | "listOf" | "hashSetOf") {
+                                for x in xs { apply_opt2(x, &mut cs, &mut ml, &mut da, b); }
+                            }
+                        }
                     }
-                    let _ = ml;
+                    let _ = un;
                     return Ok(Some(b.coll_op(CollOp::NewList, &[recv, cs, ml, da, un])));
                 }
                 "prependIndent" if av.len() == 1 && em.kotlin => {
@@ -34968,14 +34977,23 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let mut da = b.const_i64(0);
                 let un = b.const_i64(0);
                 for a in args.iter().skip(1) {
-                    if let Expr::Field(base, f) = a {
-                        if matches!(&**base, Expr::Var(v) if v == "RegexOption") {
-                            match f.as_str() {
-                                "IGNORE_CASE" => cs = b.const_i64(0),
-                                "MULTILINE" => ml = b.const_i64(1),
-                                "DOT_MATCHES_ALL" => da = b.const_i64(1),
-                                _ => {}
+                    // `Regex(p, RegexOption.X)` and `Regex(p, setOf(RegexOption.X, ...))`.
+                    fn apply_opt(opt: &Expr, cs: &mut u32, ml: &mut u32, da: &mut u32, b: &mut FnBuilder) {
+                        if let Expr::Field(base, f) = opt {
+                            if matches!(&**base, Expr::Var(v) if v == "RegexOption") {
+                                match f.as_str() {
+                                    "IGNORE_CASE" => *cs = b.const_i64(0),
+                                    "MULTILINE" => *ml = b.const_i64(1),
+                                    "DOT_MATCHES_ALL" => *da = b.const_i64(1),
+                                    _ => {}
+                                }
                             }
+                        }
+                    }
+                    apply_opt(a, &mut cs, &mut ml, &mut da, b);
+                    if let Expr::Call(n2, xs) = a {
+                        if matches!(n2.as_str(), "setOf" | "mutableSetOf" | "listOf" | "hashSetOf") {
+                            for x in xs { apply_opt(x, &mut cs, &mut ml, &mut da, b); }
                         }
                     }
                 }
@@ -43231,6 +43249,25 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                         || matches!(&**a, Expr::Var(v) if em.var_types.borrow().get(v).map(|c| c == "Tuple" || c == "ValueTuple").unwrap_or(false));
                     if is_tuple {
                         return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[av, idx]));
+                    }
+                }
+            }
+            // Kotlin `RegexOption.IGNORE_CASE` / `MULTILINE` / `DOT_MATCHES_ALL` option flags
+            // (1/2/4 bitmask; consumers match on the field path, not the value).
+            if em.kotlin {
+                if let Expr::Var(v) = &**a {
+                    if v == "RegexOption" {
+                        let c = match fname.as_str() {
+                            "IGNORE_CASE" => Some(1i64),
+                            "MULTILINE" => Some(2),
+                            "DOT_MATCHES_ALL" => Some(4),
+                            "COMMENTS" => Some(8),
+                            "LITERAL" => Some(16),
+                            "UNIX_LINES" => Some(32),
+                            "CANON_EQ" => Some(64),
+                            _ => None,
+                        };
+                        if let Some(k) = c { return Ok(b.const_i64(k)); }
                     }
                 }
             }
