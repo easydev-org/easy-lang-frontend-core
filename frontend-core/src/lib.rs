@@ -513,6 +513,7 @@ struct Emitter {
     kt_regex_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
     /// Variables known to hold a range (`val r = 1..5`), for `.start` / `.endInclusive`.
     kt_range_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
+    kt_step_range_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
     /// Kotlin variables holding a `Result` box (`runCatching { }` / `Result.success/failure`).
     kt_result_vars: core::cell::RefCell<alloc::collections::BTreeSet<String>>,
     /// Kotlin lifted-lambda parameter -> captured-variable class (from the enclosing scope's
@@ -797,6 +798,7 @@ pub fn emit_program(ast: &Ast) -> Result<Program, String> {
         kt_match_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         kt_regex_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         kt_range_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
+        kt_step_range_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         kt_result_vars: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
         kt_captured_types: core::cell::RefCell::new(BTreeMap::new()),
         sem_hints: BTreeMap::new(),
@@ -6580,7 +6582,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             "setOf" | "mutableSetOf" | "hashSetOf" | "linkedSetOf" | "Pair" | "Triple" | "List" | "MutableList" | "buildList" | "buildSet" => RecvKind::List,
             "buildMap" => RecvKind::Dict,
             "buildString" => RecvKind::Str,
-            "__typed_set" | "__typed_list" | "__range" | "__range_step" | "__down_to" | "__until" => RecvKind::List,
+            "__typed_set" | "__typed_list" | "__range" | "__range_step" | "__down_to" | "__until" | "IntRange" | "IntProgression.fromClosedRange" | "LongProgression.fromClosedRange" => RecvKind::List,
             "__mirror_members" | "__mirror_instance_members" | "keys" | "Keys" => RecvKind::Dict,
             "__mirror_class_symbol" | "__mirror_get_name" | "Symbol" | "__symbol_lit" => RecvKind::Str,
             "Object.keys" | "Object.values" | "Object.entries" | "Array.from" => RecvKind::List,
@@ -6609,6 +6611,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
         // `listOf("abc").map { it.first().uppercase() }`) yields an element/Char: keep Unknown
         // so both String-Char and List element methods dispatch at runtime.
         Expr::Method(r, m, _) if matches!(m.as_str(), "first" | "last") && matches!(recv_kind_of(em, r), RecvKind::Unknown) => RecvKind::Unknown,
+        Expr::Method(_, m, _) if matches!(m.as_str(), "rangeTo" | "downTo" | "until" | "fromClosedRange") => RecvKind::List,
         // Kotlin scope functions `x.apply { }` / `x.also { }` return the receiver.
         Expr::Method(r, m, _) if matches!(m.as_str(), "apply" | "also") => recv_kind_of(em, r),
         // `asIterable()` / `asSequence()` keep the receiver kind (String stays a Char sequence).
@@ -6734,6 +6737,9 @@ fn record_var_kind(em: &Emitter, var: &str, dt: &Option<Ty>, rhs: &Expr) {
     }
     if em.kotlin && is_range_expr(em, rhs) {
         em.kt_range_vars.borrow_mut().insert(alloc::string::String::from(var));
+        if matches!(rhs, Expr::Call(n, _) if n == "__range_step") {
+            em.kt_step_range_vars.borrow_mut().insert(alloc::string::String::from(var));
+        }
     }
     if em.kotlin && is_char_list_expr(em, rhs) {
         em.var_types.borrow_mut().insert(alloc::string::String::from(var), alloc::string::String::from("__charlist"));
@@ -26400,11 +26406,23 @@ fn recv_cls_kind(em: &Emitter, e: &Expr) -> Option<String> {
 /// Is `e` a Kotlin `Regex` value (`Regex(...)` / `__new_Regex(...)` or a var holding one)?
 /// Is `e` a Kotlin range expression (`1..5`, `1 until 5`, `5 downTo 1`, `1..5 step 2`,
 /// `xs.indices`)?
+fn is_step_range_expr(em: &Emitter, e: &Expr) -> bool {
+    match e {
+        Expr::Call(n, _) => n == "__range_step",
+        Expr::Var(v) => em.kt_range_vars.borrow().contains(v) && {
+            // Variables bound to a `step` range keep the marker via kt_step_range_vars.
+            em.kt_step_range_vars.borrow().contains(v)
+        },
+        _ => false,
+    }
+}
+
 fn is_range_expr(em: &Emitter, e: &Expr) -> bool {
     let _ = em;
     match e {
-        Expr::Call(n, _) => matches!(n.as_str(), "__range" | "__range_step" | "__down_to" | "__until"),
+        Expr::Call(n, _) => matches!(n.as_str(), "__range" | "__range_step" | "__down_to" | "__until" | "IntRange"),
         Expr::Field(_, f) if f == "indices" || f == "range" => true,
+        Expr::Method(_, m, _) if matches!(m.as_str(), "rangeTo" | "downTo" | "until" | "fromClosedRange") => true,
         Expr::Var(v) => em.kt_range_vars.borrow().contains(v),
         _ => false,
     }
@@ -34844,6 +34862,57 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 return build(b, &dims, &mut tag);
             }
             // Kotlin `a..b` -> inclusive integer list [a, b].
+            // Kotlin `IntRange(a, b)` / `a.rangeTo(b)` -> [a..=b].
+            if em.kotlin && name == "IntRange" && args.len() == 2 && !em.fns.contains_key("IntRange") {
+                return emit_expr(em, b, &Expr::Call(String::from("__range"), args.clone()));
+            }
+            // Kotlin `a until b` as a method call -> [a, b).
+            if em.kotlin && name == "until" && args.len() == 2 && !em.fns.contains_key("until") {
+                return emit_expr(em, b, &Expr::Call(String::from("__until"), args.clone()));
+            }
+            // Kotlin `a downTo b` as a method call -> [a, b] descending.
+            if em.kotlin && name == "downTo" && args.len() == 2 && !em.fns.contains_key("downTo") {
+                return emit_expr(em, b, &Expr::Call(String::from("__down_to"), args.clone()));
+            }
+            // Kotlin `IntProgression.fromClosedRange(start, end, step)` -> stepped progression
+            // (step < 0 descends).
+            if em.kotlin && (name == "IntProgression.fromClosedRange" || name == "LongProgression.fromClosedRange") && args.len() == 3 {
+                let a = emit_expr(em, b, &args[0])?;
+                let c = emit_expr(em, b, &args[1])?;
+                let st = emit_expr(em, b, &args[2])?;
+                let z = b.const_i64(0);
+                let one = b.const_i64(1);
+                let neg = b.bin(BinOp::Lt, st, z);
+                let c1 = b.bin(BinOp::Add, c, one);
+                let up_rng = b.builtin(easy_lang_ir::B::Range, &[a, c1], Ty::Unit);
+                let a1 = b.bin(BinOp::Add, a, one);
+                let down_rng = b.builtin(easy_lang_ir::B::Range, &[c, a1], Ty::Unit);
+                let down_rev = b.builtin(easy_lang_ir::B::Reversed, &[down_rng], Ty::Unit);
+                let rng = b.if_else_value(neg, |_| Ok(down_rev), |_| Ok(up_rng)).map_err(|e| alloc::format!("{}", e))?;
+                // Apply the step (absolute value) over the full range.
+                let nst = b.neg(st);
+                let abs_st = b.if_else_value(neg, |_| Ok(nst), |_| Ok(st)).map_err(|e| alloc::format!("{}", e))?;
+                let n = b.coll_op(easy_lang_ir::CollOp::Len, &[rng]);
+                let out = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                let on = alloc::format!("__icr_o_{}", b.block_count());
+                b.define(&on, out);
+                b.define("__icr_i", z);
+                let oc = on.clone();
+                b.while_loop(
+                    |bb| { let i = bb.load("__icr_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BinOp::Lt, i, n)) },
+                    |bb| {
+                        let i = bb.load("__icr_i").map_err(|e| alloc::format!("{}", e))?;
+                        let x = bb.coll_op(easy_lang_ir::CollOp::ListGet, &[rng, i]);
+                        let cur = bb.load(&oc).map_err(|e| alloc::format!("{}", e))?;
+                        let nx = bb.builtin(easy_lang_ir::B::Append, &[cur, x], Ty::Unit);
+                        bb.define(&oc, nx);
+                        let i2 = bb.bin(BinOp::Add, i, abs_st);
+                        bb.define("__icr_i", i2);
+                        Ok(())
+                    },
+                ).map_err(|e| alloc::format!("{}", e))?;
+                return Ok(b.load(&on).map_err(|e| alloc::format!("{}", e))?);
+            }
             if name == "__range" && args.len() == 2 {
                 let a = emit_expr(em, b, &args[0])?;
                 let bb = emit_expr(em, b, &args[1])?;
@@ -42299,6 +42368,35 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 cargs.extend(margs.iter().cloned());
                 return emit_expr(em, b, &Expr::Call(String::from("String.format"), cargs));
             }
+            // Kotlin `IntProgression.fromClosedRange(start, end, step)` (companion method).
+            if em.kotlin && mname == "fromClosedRange" && margs.len() == 3 {
+                if let Expr::Var(cls) = &**recv {
+                    if cls == "IntProgression" || cls == "LongProgression" {
+                        let cname = alloc::format!("{}.fromClosedRange", cls);
+                        return emit_expr(em, b, &Expr::Call(cname, margs.clone()));
+                    }
+                }
+            }
+            // Kotlin `a.rangeTo(b)` -> inclusive range [a..=b].
+            if em.kotlin && mname == "rangeTo" && margs.len() == 1 {
+                let a = emit_expr(em, b, recv)?;
+                let c = emit_expr(em, b, &margs[0])?;
+                let one = b.const_i64(1);
+                let c1 = b.bin(BinOp::Add, c, one);
+                return Ok(b.builtin(easy_lang_ir::B::Range, &[a, c1], Ty::Unit));
+            }
+            // Kotlin `a.downTo(b)` / `a.until(b)` as method calls.
+            if em.kotlin && (mname == "downTo" || mname == "until") && margs.len() == 1 {
+                let a = emit_expr(em, b, recv)?;
+                let c = emit_expr(em, b, &margs[0])?;
+                let one = b.const_i64(1);
+                if mname == "until" {
+                    return Ok(b.builtin(easy_lang_ir::B::Range, &[a, c], Ty::Unit));
+                }
+                let up = b.bin(BinOp::Add, a, one);
+                let rng = b.builtin(easy_lang_ir::B::Range, &[c, up], Ty::Unit);
+                return Ok(b.builtin(easy_lang_ir::B::Reversed, &[rng], Ty::Unit));
+            }
             // Kotlin `Regex.escape(s)` parsed as a method on the Regex companion: return `\Q...\E`.
             if em.kotlin && mname == "escape" && margs.len() == 1 {
                 if let Expr::Var(cls) = &**recv {
@@ -44087,14 +44185,33 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let z = b.const_i64(0);
                 return Ok(b.bin(BinOp::Eq, n, z));
             }
-            // Kotlin `IntRange.start` / `.endInclusive` (and stepped ranges): first/last element.
-            if em.kotlin && matches!(fname.as_str(), "start" | "endInclusive")
+            // Kotlin `IntRange.start` / `.endInclusive` / `.step` (and stepped ranges):
+            // first/last element; step = 1 or (second - first) for a stepped range.
+            if em.kotlin && matches!(fname.as_str(), "start" | "endInclusive" | "step")
                 && matches!(recv_kind_of(em, a), RecvKind::List) && is_range_expr(em, a)
             {
                 let base = emit_expr(em, b, a)?;
                 if fname == "start" {
                     let z = b.const_i64(0);
                     return Ok(b.coll_op(easy_lang_ir::CollOp::ListGet, &[base, z]));
+                }
+                if fname == "step" {
+                    // `1..5` (or `1..5 step 1`) -> 1; `1..10 step 3` -> 3.
+                    let n = b.coll_op(easy_lang_ir::CollOp::Len, &[base]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let two = b.const_i64(2);
+                    let has2 = b.bin(BinOp::Ge, n, two);
+                    let a0 = b.coll_op(easy_lang_ir::CollOp::ListGet, &[base, z]);
+                    let a1 = b.coll_op(easy_lang_ir::CollOp::ListGet, &[base, one]);
+                    let diff = b.bin(BinOp::Sub, a1, a0);
+                    let st = b.if_else_value(has2, |_| Ok(diff), |_| Ok(one)).map_err(|e| alloc::format!("{}", e))?;
+                    // Ranges declared with explicit `step` carry it; plain `1..5` has step 1.
+                    let steppy = is_step_range_expr(em, a);
+                    if steppy {
+                        return Ok(st);
+                    }
+                    return Ok(one);
                 }
                 let n = b.coll_op(easy_lang_ir::CollOp::Len, &[base]);
                 let one = b.const_i64(1);
