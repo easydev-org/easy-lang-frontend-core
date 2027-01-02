@@ -14806,7 +14806,10 @@ fn emit_builtin_method(
                     ).map_err(|e| alloc::format!("{}", e))?;
                     let res = b.load(&on).map_err(|e| alloc::format!("{}", e))?;
                     store_recv_value(em, b, recv_expr, res);
-                    return Ok(Some(res));
+                    // Kotlin `removeAll(collection)` returns true when the list changed.
+                    let rn2 = b.coll_op(CollOp::Len, &[res]);
+                    let changed = b.bin(BO::Ne, rn2, n);
+                    return Ok(Some(changed));
                 }
                 "retainAll" if av.len() == 1 && em.kotlin && matches!(margs.first(), Some(Expr::Lambda(..) | Expr::NamedLambda(..) | Expr::ClosureRef(..) | Expr::FnRef(_))) => {
                     // Kotlin `MutableList.retainAll { pred }`: keep only elements matching pred.
@@ -14839,7 +14842,10 @@ fn emit_builtin_method(
                     ).map_err(|e| alloc::format!("{}", e))?;
                     let res = b.load(&on).map_err(|e| alloc::format!("{}", e))?;
                     store_recv_value(em, b, recv_expr, res);
-                    return Ok(Some(res));
+                    // Kotlin `retainAll { pred }` returns true when the list changed.
+                    let rn2 = b.coll_op(CollOp::Len, &[res]);
+                    let changed = b.bin(BO::Ne, rn2, n);
+                    return Ok(Some(changed));
                 }
                 "retainAll" if av.len() == 1 && em.kotlin => {
                     // Kotlin `MutableList.retainAll(collection)`: keep elements contained in it.
@@ -14870,7 +14876,10 @@ fn emit_builtin_method(
                     ).map_err(|e| alloc::format!("{}", e))?;
                     let res = b.load(&on).map_err(|e| alloc::format!("{}", e))?;
                     store_recv_value(em, b, recv_expr, res);
-                    return Ok(Some(res));
+                    // Kotlin `retainAll(collection)` returns true when the list changed.
+                    let rn2 = b.coll_op(CollOp::Len, &[res]);
+                    let changed = b.bin(BO::Ne, rn2, n);
+                    return Ok(Some(changed));
                 }
                 "sortedByDescending" => {
                     if av.len() != 1 { return Ok(None); }
@@ -15348,7 +15357,8 @@ fn emit_builtin_method(
                     ).map_err(|e| alloc::format!("{}", e))?;
                     let res = b.load(&on).map_err(|e| alloc::format!("{}", e))?;
                     store_recv_value(em, b, recv_expr, res);
-                    return Ok(Some(b.const_i64(0)));
+                    // Kotlin `addAll(index, elements)` returns true when the list changed.
+                    return Ok(Some(b.bin(BO::Gt, sn, z)));
                 }
                 "addAll" if av.len() == 1 => {
                     // Kotlin MutableSet.addAll: deduplicate when the receiver variable came from
@@ -15419,7 +15429,8 @@ fn emit_builtin_method(
                     ).map_err(|e| alloc::format!("{}", e))?;
                     let res = b.load(&cur_name).map_err(|e| alloc::format!("{}", e))?;
                     store_recv_value(em, b, recv_expr, res);
-                    return Ok(Some(b.const_i64(0)));
+                    // Kotlin `addAll(elements)` returns true when the list changed.
+                    return Ok(Some(b.bin(BO::Gt, n, zero)));
                 }
                 "clear" => {
                     let empty = b.coll_op(CollOp::NewList, &[]);
@@ -16101,7 +16112,10 @@ fn emit_builtin_method(
                     ).map_err(|e| alloc::format!("{}", e))?;
                     let res = b.load(&on).map_err(|e| alloc::format!("{}", e))?;
                     store_recv_value(em, b, recv_expr, res);
-                    return Ok(Some(b.const_bool(true)));
+                    // Kotlin `removeIf { pred }` returns true when the list changed.
+                    let rn2 = b.coll_op(CollOp::Len, &[res]);
+                    let changed = b.bin(BO::Ne, rn2, n);
+                    return Ok(Some(changed));
                 }
                 "removeFirstOrNull" | "removeLastOrNull" if av.is_empty() && em.kotlin => {
                     // Kotlin `MutableList.removeFirstOrNull()` / `removeLastOrNull()`: pop the end
