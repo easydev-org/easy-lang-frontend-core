@@ -3482,7 +3482,7 @@ fn collect_map_var_names(body: &[Stmt], out: &mut alloc::collections::BTreeSet<S
 fn is_map_recv(em: &Emitter, r: &Expr, map_vars: &alloc::collections::BTreeSet<String>) -> bool {
     match r {
         Expr::Var(v) => map_vars.contains(v) || matches!(recv_kind_of(em, r), RecvKind::Dict),
-        Expr::Call(n, a) => matches!(n.as_str(), "mapOf" | "mutableMapOf" | "hashMapOf" | "linkedMapOf" | "__new_Map" | "__typed_map")
+        Expr::Call(n, a) => matches!(n.as_str(), "mapOf" | "mutableMapOf" | "hashMapOf" | "linkedMapOf" | "emptyMap" | "__new_Map" | "__typed_map")
             || (matches!(n.as_str(), "__map_plus" | "__map_minus") && !a.is_empty() && is_map_recv(em, &a[0], map_vars)),
         Expr::Dict(_) => true,
         Expr::Bin(_, l, _) => is_map_recv(em, l, map_vars),
@@ -6555,6 +6555,8 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
         }
         Expr::Bin(_, a, b) => match (recv_kind_of(em, a), recv_kind_of(em, b)) {
             (RecvKind::Str, _) | (_, RecvKind::Str) => RecvKind::Str,
+            // `map + pair` / `map - key` stays a map.
+            (RecvKind::Dict, _) | (_, RecvKind::Dict) => RecvKind::Dict,
             _ => RecvKind::Unknown,
         },
         Expr::Call(n, _) if n.starts_with("__new_") => {
@@ -6574,7 +6576,7 @@ fn recv_kind_of(em: &Emitter, e: &Expr) -> RecvKind {
             "StringBuilder" | "StringBuffer" | "__new_StringBuilder" | "__new_StringBuffer" => RecvKind::StrBuilder,
             "__zeros" | "__mdzeros" | "listOf" | "mutableListOf" | "arrayListOf" | "emptyList" | "emptySet" | "setOfNotNull" | "listOfNotNull" | "arrayOf" | "intArrayOf" | "longArrayOf" | "doubleArrayOf" | "floatArrayOf" | "booleanArrayOf" | "charArrayOf" | "sequenceOf" | "Array" | "IntArray" | "LongArray" | "DoubleArray" | "FloatArray" | "BooleanArray" | "CharArray" | "arrayOfNulls" | "__new_Array" | "__new_IntArray" | "__new_LongArray" | "__new_DoubleArray" | "__new_FloatArray" | "__new_BooleanArray" | "__new_CharArray" => RecvKind::List,
             "flowOf" | "__flow_of" | "__flow_build" | "emptyFlow" | "__new_emptyFlow" | "sequenceOf" | "__sequence_of" | "emptySequence" | "generateSequence" => RecvKind::List,
-            "mapOf" | "mutableMapOf" | "hashMapOf" | "linkedMapOf" | "__new_Map" | "__typed_map" => RecvKind::Dict,
+            "mapOf" | "mutableMapOf" | "hashMapOf" | "linkedMapOf" | "emptyMap" | "__new_Map" | "__typed_map" | "__map_plus" | "__map_minus" => RecvKind::Dict,
             "setOf" | "mutableSetOf" | "hashSetOf" | "linkedSetOf" | "Pair" | "Triple" | "List" | "MutableList" | "buildList" | "buildSet" => RecvKind::List,
             "buildMap" => RecvKind::Dict,
             "buildString" => RecvKind::Str,
@@ -18268,6 +18270,58 @@ fn emit_builtin_method(
                         },
                     ).map_err(|e| alloc::format!("{}", e))?;
                     return Ok(Some(b.const_i64(0)));
+                }
+                "maxWithOrNull" | "minWithOrNull" | "maxWith" | "minWith" if av.len() == 1 && em.kotlin => {
+                    // Kotlin `Map.maxWithOrNull(compareBy { it.value })`: entries `[key, value]`,
+                    // compare via selector comparator and return the winning entry (or null).
+                    let is_max = name.starts_with("max");
+                    let is_sel = match margs.first() {
+                        Some(Expr::Call(n2, a2)) if (n2 == "compareBy" || n2 == "compareByDescending") && a2.len() == 1 => true,
+                        _ => false,
+                    };
+                    let (f, descending) = match margs.first() {
+                        Some(Expr::Call(n2, a2)) if (n2 == "compareBy" || n2 == "compareByDescending") && a2.len() == 1 => (emit_expr(em, b, &a2[0])?, n2 == "compareByDescending"),
+                        _ => (av[0], false),
+                    };
+                    let ks = b.builtin(B::Keys, &[recv], Ty::Unit);
+                    let n = b.coll_op(CollOp::Len, &[ks]);
+                    let z = b.const_i64(0);
+                    let one = b.const_i64(1);
+                    let has = b.bin(BO::Gt, n, z);
+                    let k0 = b.coll_op(CollOp::ListGet, &[ks, z]);
+                    let v0 = b.coll_op(CollOp::DictGet, &[recv, k0]);
+                    let p0 = b.coll_op(CollOp::NewList, &[k0, v0]);
+                    let rn = alloc::format!("__mwo_r_{}", b.block_count());
+                    b.define(&rn, p0);
+                    b.define("__mwo_i", one);
+                    let rnc = rn.clone();
+                    b.while_loop(
+                        |bb| { let i = bb.load("__mwo_i").map_err(|e| alloc::format!("{}", e))?; Ok(bb.bin(BO::Lt, i, n)) },
+                        |bb| {
+                            let i = bb.load("__mwo_i").map_err(|e| alloc::format!("{}", e))?;
+                            let k = bb.coll_op(CollOp::ListGet, &[ks, i]);
+                            let v = bb.coll_op(CollOp::DictGet, &[recv, k]);
+                            let pr = bb.coll_op(CollOp::NewList, &[k, v]);
+                            let cur = bb.load(&rnc).map_err(|e| alloc::format!("{}", e))?;
+                            let better = if is_sel {
+                                let kx = bb.call_ind(f, pr);
+                                let kc = bb.call_ind(f, cur);
+                                let want_gt = if descending { !is_max } else { is_max };
+                                if want_gt { bb.bin(BO::Gt, kx, kc) } else { bb.bin(BO::Lt, kx, kc) }
+                            } else {
+                                let c = bb.call_ind2(f, pr, cur);
+                                let zz = bb.const_i64(0);
+                                if is_max { bb.bin(BO::Gt, c, zz) } else { bb.bin(BO::Lt, c, zz) }
+                            };
+                            let nr = bb.if_else_value(better, |_| Ok(pr), |_| Ok(cur)).map_err(|e| alloc::format!("{}", e))?;
+                            bb.define(&rnc, nr);
+                            let i2 = bb.bin(BO::Add, i, one);
+                            bb.define("__mwo_i", i2);
+                            Ok(())
+                        },
+                    ).map_err(|e| alloc::format!("{}", e))?;
+                    let res = b.load(&rn).map_err(|e| alloc::format!("{}", e))?;
+                    return Ok(Some(b.if_else_value(has, |_| Ok(res), |_| Ok(z)).map_err(|e| alloc::format!("{}", e))?));
                 }
                 "maxByOrNull" | "minByOrNull" | "maxBy" | "minBy" | "maxOf" | "minOf" | "maxOfOrNull" | "minOfOrNull" if av.len() == 1 && em.kotlin => {
                     // Kotlin `Map.maxByOrNull { entry -> key }` / `minByOrNull` / `maxBy` / `minBy`:
@@ -35360,6 +35414,13 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let mut vals = Vec::new();
                 for a in args { vals.push(emit_expr(em, b, a)?); }
                 return Ok(b.coll_op(easy_lang_ir::CollOp::NewList, &vals));
+            }
+            if em.kotlin && (name == "emptyMap" || name == "mutableMapOf" || name == "hashMapOf" || name == "linkedMapOf") && args.is_empty() {
+                return Ok(b.coll_op(easy_lang_ir::CollOp::NewDict, &[]));
+            }
+            if em.kotlin && (name == "emptySet" || name == "mutableSetOf" || name == "hashSetOf" || name == "linkedSetOf") && args.is_empty() {
+                let empty_list = b.coll_op(easy_lang_ir::CollOp::NewList, &[]);
+                return Ok(b.builtin(easy_lang_ir::B::SetNew, &[empty_list], Ty::Unit));
             }
             if em.kotlin && (name == "MutableStateFlow" || name == "__new_MutableStateFlow" || name == "StateFlow" || name == "__new_StateFlow") {
                 let init = args.first().map(|a| emit_expr(em, b, a)).transpose()?.unwrap_or_else(|| b.const_i64(0));
