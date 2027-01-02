@@ -42362,6 +42362,35 @@ fn emit_expr(em: &Emitter, b: &mut FnBuilder, e: &Expr) -> Result<u32, String> {
                 let r = b.if_else_value(lt, |_| Ok(neg), |_| Ok(ifgt)).map_err(|e| alloc::format!("{}", e))?;
                 return Ok(r);
             }
+            // Kotlin `Pair(1, 2).copy(second = 5)` / `Triple(...).copy(...)`: rebuild the pair
+            // with the named/positional components replaced.
+            if mname == "copy" && em.kotlin && receiver_class_of(em, recv).is_none() {
+                let rv = emit_expr(em, b, recv)?;
+                let z = b.const_i64(0);
+                let one = b.const_i64(1);
+                let two = b.const_i64(2);
+                let a0 = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, z]);
+                let a1 = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, one]);
+                let len = b.coll_op(easy_lang_ir::CollOp::Len, &[rv]);
+                let is3 = b.bin(BinOp::Gt, len, two);
+                let mut named: alloc::collections::BTreeMap<String, Expr> = alloc::collections::BTreeMap::new();
+                let mut pos: Vec<Expr> = Vec::new();
+                for a in margs {
+                    if let Expr::Call(n2, a2) = a {
+                        if n2 == "__named" && a2.len() == 2 {
+                            if let Expr::Str(k) = &a2[0] { named.insert(k.clone(), a2[1].clone()); continue; }
+                        }
+                    }
+                    pos.push(a.clone());
+                }
+                let first = if let Some(e) = named.get("first") { emit_expr(em, b, e)? } else if !pos.is_empty() { emit_expr(em, b, &pos[0])? } else { a0 };
+                let second = if let Some(e) = named.get("second") { emit_expr(em, b, e)? } else if pos.len() > 1 { emit_expr(em, b, &pos[1])? } else { a1 };
+                let pair = b.coll_op(easy_lang_ir::CollOp::NewList, &[first, second]);
+                let a2v = b.coll_op(easy_lang_ir::CollOp::ListGet, &[rv, two]);
+                let third = if let Some(e) = named.get("third") { emit_expr(em, b, e)? } else if pos.len() > 2 { emit_expr(em, b, &pos[2])? } else { a2v };
+                let triple = b.coll_op(easy_lang_ir::CollOp::NewList, &[first, second, third]);
+                return b.if_else_value(is3, |_| Ok(triple), |_| Ok(pair)).map_err(|e| alloc::format!("{}", e));
+            }
             // Kotlin data class `p.copy(x = 5)`: construct a new instance with the named fields
             // replaced (others copied from the receiver).
             if mname == "copy" && em.kotlin {
